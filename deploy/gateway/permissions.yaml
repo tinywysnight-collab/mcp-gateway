@@ -1,0 +1,21 @@
+version: v1
+roles:
+  OrderReader: [order.read]
+services:
+  order:
+    - caller: gateway.business.svc.cluster.local
+      action: catalog.read
+    - caller: gateway.business.svc.cluster.local
+      action: order.read
+  inventory:
+    - caller: gateway.business.svc.cluster.local
+      action: catalog.read
+    - caller: order.business.svc.cluster.local
+      action: inventory.read
+    - caller: order-job.business.svc.cluster.local
+      action: inventory.snapshot.read
+  logistics:
+    - caller: gateway.business.svc.cluster.local
+      action: catalog.read
+    - caller: inventory.business.svc.cluster.local
+      action: shipment.read

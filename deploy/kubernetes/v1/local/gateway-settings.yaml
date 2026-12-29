@@ -1,0 +1,27 @@
+listen: ":8443"
+metrics: ":9090"
+permissions: /etc/permissions/permissions.yaml
+tls:
+  cert: /etc/mtls/tls.crt
+  key: /etc/mtls/tls.key
+  ca: /etc/mtls/ca.crt
+  dns: gateway.business.svc.cluster.local
+  companyDNS: gateway.internal.company.com
+routes: /etc/routes/routes.yaml
+discoveryInterval: 1m
+internal:
+  issuer: https://gateway.example.com/internal
+  kid: internal-1
+  signingKey: /etc/internal/internal.key
+targets:
+  order: {audience: order-fulfillment-api, serverName: order.business.svc.cluster.local}
+  support: {audience: support-api, serverName: support.business.svc.cluster.local}
+local:
+  users: /etc/accounts/users.yaml
+  issuer: https://gateway.example.com/local
+  audience: mcp-gateway
+  kid: local-1
+  signingKey: /etc/local-signing/local.key
+  verify:
+    publicKey: /etc/local-public/local.pem
+    kid: local-1

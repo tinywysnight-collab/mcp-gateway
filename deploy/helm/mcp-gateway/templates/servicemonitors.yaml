@@ -1,0 +1,45 @@
+{{- include "mcp-gateway.validate" . -}}
+{{- if .Values.monitoring.serviceMonitors.enabled }}
+{{- $sm := .Values.monitoring.serviceMonitors -}}
+{{- $targets := list (dict "name" "gateway" "dns" .Values.workloads.gateway.dns) -}}
+{{- if .Values.workloads.order.enabled }}
+{{- $targets = append $targets (dict "name" "order" "dns" .Values.workloads.order.dns) -}}
+{{- end }}
+{{- if .Values.workloads.support.enabled }}
+{{- $targets = append $targets (dict "name" "support" "dns" .Values.workloads.support.dns) -}}
+{{- end }}
+{{- range $i, $t := $targets }}
+{{- if gt $i 0 }}
+---
+{{- end }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ $t.name }}
+  namespace: {{ $.Values.namespaces.observability }}
+  labels:
+    app.kubernetes.io/part-of: mcp-gateway
+    {{- with $sm.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  namespaceSelector:
+    matchNames:
+      - {{ $.Values.namespaces.business }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $t.name }}
+  endpoints:
+    - port: metrics
+      scheme: https
+      path: /metrics
+      interval: {{ $sm.interval }}
+      scrapeTimeout: {{ $sm.scrapeTimeout }}
+      relabelings:
+        - sourceLabels: [__meta_kubernetes_pod_ready]
+          regex: "true"
+          action: keep
+      tlsConfig:
+        {{- include "mcp-gateway.monitorTLSConfig" (dict "root" $ "serverName" $t.dns) | nindent 8 }}
+{{- end }}
+{{- end }}

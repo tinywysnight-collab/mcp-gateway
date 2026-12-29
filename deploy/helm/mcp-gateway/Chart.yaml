@@ -1,0 +1,6 @@
+apiVersion: v2
+name: mcp-gateway
+description: MCP Gateway with optional Orders and Support demo services for Kubernetes (Minikube/self-managed) and AWS EKS
+type: application
+version: 0.1.0
+appVersion: "v1"

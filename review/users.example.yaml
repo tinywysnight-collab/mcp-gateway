@@ -1,0 +1,14 @@
+# Template only. Replace the placeholders with separately salted hashes.
+# Only the Gateway mounts this file. Do not put it in permissions.yaml.
+version: v1
+users:
+  alex:
+    id: u-17
+    enabled: true
+    roles: [OrderReader, SupportReader]
+    passwordHash: "<generated-hash-for-alex>"
+  sam:
+    id: u-23
+    enabled: true
+    roles: [SupportReader]
+    passwordHash: "<generated-hash-for-sam>"

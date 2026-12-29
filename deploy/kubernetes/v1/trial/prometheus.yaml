@@ -1,0 +1,52 @@
+# Optional in a disposable cluster with Prometheus Operator already installed.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gateway-scraper
+  namespace: observability
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: gateway-scraper
+  namespace: business
+rules:
+  - apiGroups: [""]
+    resources: [services, endpoints, pods]
+    verbs: [get, list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: gateway-scraper
+  namespace: business
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: gateway-scraper
+subjects:
+  - kind: ServiceAccount
+    name: gateway-scraper
+    namespace: observability
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Prometheus
+metadata:
+  name: gateway-trial
+  namespace: observability
+spec:
+  replicas: 1
+  serviceAccountName: gateway-scraper
+  serviceDiscoveryRole: EndpointSlice
+  serviceMonitorNamespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: observability
+  serviceMonitorSelector:
+    matchLabels:
+      team: gateway
+  retention: 2h
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}

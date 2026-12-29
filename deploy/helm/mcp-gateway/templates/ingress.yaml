@@ -1,0 +1,110 @@
+{{- $edge := .Values.ingress -}}
+{{- if $edge.enabled }}
+{{- $oauth := .Values.entra.oauth -}}
+{{- $resource := regexReplaceAll ":[0-9]+$" (urlParse $oauth.publicURL).host "" -}}
+{{- $issuer := regexReplaceAll ":[0-9]+$" (urlParse $oauth.issuerURL).host "" -}}
+{{- if or (not $resource) (not $issuer) (eq $resource $issuer) -}}
+{{- fail "split ingress requires two different hosts in entra.oauth.publicURL and issuerURL" -}}
+{{- end -}}
+{{- range $url := list $oauth.publicURL $oauth.issuerURL -}}
+{{- if not (regexMatch "^https://[a-z0-9.-]+(:[0-9]+)?$" $url) -}}
+{{- fail "ingress URLs must be HTTPS origins without paths" -}}
+{{- end -}}
+{{- end -}}
+{{- if and (eq .Values.authMode "entra") (not $oauth.enabled) -}}
+{{- fail "the Entra sign-in ingress needs entra.oauth.enabled" -}}
+{{- end }}
+{{- $api := list (dict "path" "/mcp" "type" "Prefix") -}}
+{{- range $prefix := $edge.restPrefixes -}}
+{{- if or (not (regexMatch "^/[a-zA-Z0-9_-]+$" $prefix)) (has $prefix (list "/oauth" "/auth" "/metrics" "/mcp")) -}}
+{{- fail "ingress.restPrefixes accepts only top-level business paths" -}}
+{{- end -}}
+{{- $api = append $api (dict "path" $prefix "type" "Prefix") -}}
+{{- end -}}
+{{- $auth := list (dict "path" "/auth/login" "type" "Exact") -}}
+{{- if eq .Values.authMode "entra" -}}
+{{- $api = append $api (dict "path" "/.well-known/oauth-protected-resource" "type" "Prefix") -}}
+{{- $auth = list (dict "path" "/.well-known/oauth-authorization-server" "type" "Exact") -}}
+{{- if not (hasKey $oauth "preauthorizedClients") -}}
+{{- $auth = append $auth (dict "path" "/oauth/register" "type" "Exact") -}}
+{{- end -}}
+{{- range $path := list "/oauth/authorize" "/oauth/callback" "/oauth/token" -}}
+{{- $auth = append $auth (dict "path" $path "type" "Exact") -}}
+{{- end -}}
+{{- end }}
+# Keep the ingress controller's Secret access out of the business namespace.
+apiVersion: v1
+kind: Service
+metadata:
+  name: mcp-upstream
+  namespace: {{ $edge.namespace }}
+  annotations:
+    traefik.ingress.kubernetes.io/service.serversscheme: https
+spec:
+  type: ExternalName
+  externalName: gateway.{{ .Values.namespaces.business }}.svc.cluster.local
+  ports:
+    - {name: https, port: 8443, targetPort: 8443}
+{{- range $name, $cfg := dict "api" (dict "host" $resource "paths" $api) "auth" (dict "host" $issuer "paths" $auth) }}
+{{- if include "mcp-gateway.useCertManager" $ }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: mcp-{{ $name }}-tls
+  namespace: {{ $edge.namespace }}
+spec:
+  secretName: mcp-{{ $name }}-tls
+  dnsNames: [{{ $cfg.host | quote }}]
+  usages: [server auth, digital signature]
+  issuerRef:
+    name: {{ $.Values.k8s.certManager.issuerName }}
+    kind: ClusterIssuer
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: mcp-{{ $name }}
+  namespace: {{ $edge.namespace }}
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    traefik.ingress.kubernetes.io/router.tls: "true"
+spec:
+  ingressClassName: {{ $edge.className }}
+  tls:
+    - hosts: [{{ $cfg.host | quote }}]
+      secretName: mcp-{{ $name }}-tls
+  rules:
+    - host: {{ $cfg.host | quote }}
+      http:
+        paths:
+        {{- range $cfg.paths }}
+          - path: {{ .path | quote }}
+            pathType: {{ .type }}
+            backend:
+              service:
+                name: mcp-upstream
+                port: {number: 8443}
+        {{- end }}
+{{- end }}
+{{- if .Values.networkPolicies.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mcp-edge-gateway
+  namespace: {{ .Values.namespaces.business }}
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: gateway}
+  policyTypes: [Ingress]
+  ingress:
+    - ports: [{protocol: TCP, port: https}]
+      from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: {{ $edge.namespace }}}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: {{ $edge.controllerLabel }}}
+{{- end }}
+{{- end }}

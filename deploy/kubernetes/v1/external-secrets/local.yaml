@@ -1,0 +1,41 @@
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: gateway-users
+  namespace: business
+spec:
+  refreshPolicy: Periodic
+  refreshInterval: 1m
+  secretStoreRef: {kind: ClusterSecretStore, name: aws-secrets-manager}
+  target: {name: gateway-users}
+  data:
+    - secretKey: users.yaml
+      remoteRef: {key: mcp/gateway/users}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: gateway-local-signing
+  namespace: business
+spec:
+  refreshPolicy: Periodic
+  refreshInterval: 5m
+  secretStoreRef: {kind: ClusterSecretStore, name: aws-secrets-manager}
+  target: {name: gateway-local-signing}
+  data:
+    - secretKey: local.key
+      remoteRef: {key: mcp/gateway/local-signing}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: gateway-local-public
+  namespace: business
+spec:
+  refreshPolicy: Periodic
+  refreshInterval: 5m
+  secretStoreRef: {kind: ClusterSecretStore, name: aws-secrets-manager}
+  target: {name: gateway-local-public}
+  data:
+    - secretKey: local.pem
+      remoteRef: {key: mcp/gateway/local-public}

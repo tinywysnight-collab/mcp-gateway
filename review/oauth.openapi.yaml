@@ -1,0 +1,77 @@
+openapi: 3.1.0
+info:
+  title: Gateway OAuth endpoints
+  version: 1.0.0
+  description: |
+    These endpoints use OAuth protocol responses. The client starts without
+    a bearer token. A deployment using preauthorized clients disables
+    registration and the consent form. Permission names identify actions in the audit log.
+paths:
+  /.well-known/oauth-protected-resource:
+    get:
+      operationId: resourceMetadata
+      x-permission: oauth.metadata.read
+      x-retry: {allowed: true, maxRetries: 3}
+      responses:
+        '200': {description: Gateway resource metadata}
+  /.well-known/oauth-protected-resource/mcp/{group}:
+    get:
+      operationId: groupMetadata
+      parameters:
+        - {name: group, in: path, required: true, schema: {type: string}}
+      x-permission: oauth.metadata.read
+      x-retry: {allowed: true, maxRetries: 3}
+      responses:
+        '200': {description: Resource metadata for a configured tool group}
+        '404': {description: Unknown group}
+  /.well-known/oauth-authorization-server:
+    get:
+      operationId: authorizationMetadata
+      x-permission: oauth.metadata.read
+      x-retry: {allowed: true, maxRetries: 3}
+      responses:
+        '200': {description: Authorization server metadata}
+  /oauth/register:
+    post:
+      operationId: register
+      x-permission: oauth.client.register
+      x-retry: {allowed: false, maxRetries: 0}
+      responses:
+        '201': {description: Public client registered with validated redirect addresses}
+        '400': {description: Invalid registration}
+        '404': {description: Registration is disabled for preauthorized clients}
+  /oauth/authorize:
+    get:
+      operationId: authorize
+      x-permission: oauth.authorize
+      x-retry: {allowed: false, maxRetries: 0}
+      responses:
+        '200': {description: Show the client and requested resource}
+        '302': {description: Send a preauthorized client directly to Microsoft Entra}
+        '400': {description: Invalid client or request}
+    post:
+      operationId: consent
+      x-permission: oauth.consent
+      x-retry: {allowed: false, maxRetries: 0}
+      responses:
+        '303': {description: Redirect to Entra on approval or return a denial to the client}
+        '400': {description: Invalid consent form or browser session}
+        '405': {description: Preauthorized clients use GET only}
+  /oauth/callback:
+    get:
+      operationId: callback
+      x-permission: oauth.callback
+      x-retry: {allowed: false, maxRetries: 0}
+      responses:
+        '302': {description: Return to the registered client with a code or denial}
+        '400': {description: Invalid browser state}
+  /oauth/token:
+    post:
+      operationId: token
+      x-permission: oauth.token.exchange
+      x-retry: {allowed: false, maxRetries: 0}
+      responses:
+        '200': {description: Access token for the approved resource}
+        '400': {description: Invalid request or grant}
+        '500': {description: Internal error}
+        '502': {description: Identity provider unavailable or response invalid}

@@ -1,0 +1,57 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: order
+  namespace: business
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: order
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: order
+        app.kubernetes.io/part-of: mcp-gateway
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: order
+          image: example.invalid/mcp/orders:v1
+          args: ["--config=/etc/settings/settings.yaml"]
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          ports:
+            - {name: https, containerPort: 8443}
+            - {name: metrics, containerPort: 9090}
+          readinessProbe:
+            tcpSocket: {port: https}
+            periodSeconds: 3
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: settings, mountPath: /etc/settings, readOnly: true}
+            - {name: mtls, mountPath: /etc/mtls, readOnly: true}
+            - {name: jwt, mountPath: /etc/jwt, readOnly: true}
+            - {name: permissions, mountPath: /etc/permissions, readOnly: true}
+      volumes:
+        - name: settings
+          configMap: {name: order-settings}
+        - name: mtls
+          projected:
+            defaultMode: 0440
+            sources:
+              - secret: {name: order-tls-cert, items: [{key: tls.crt, path: tls.crt}]}
+              - secret: {name: order-tls-key, items: [{key: tls.key, path: tls.key}]}
+              - secret: {name: enterprise-ca, items: [{key: ca.crt, path: ca.crt}]}
+        - name: jwt
+          secret: {secretName: internal-jwt-public, defaultMode: 0440}
+        - name: permissions
+          secret: {secretName: gateway-permissions, defaultMode: 0440}

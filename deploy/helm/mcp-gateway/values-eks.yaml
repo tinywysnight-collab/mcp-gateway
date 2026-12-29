@@ -1,0 +1,56 @@
+# Example override values for AWS EKS (External Secrets Operator + AWS Secrets Manager).
+# Replace all placeholder registries, tags, tenant/app IDs, and Secrets Manager paths before deploying.
+platform: eks
+authMode: entra
+
+monitoring:
+  serviceMonitors:
+    enabled: true
+    interval: 30s
+  grafanaDashboard:
+    enabled: true
+
+eks:
+  externalSecrets:
+    enabled: true
+    secretStoreRef:
+      kind: ClusterSecretStore
+      name: aws-secrets-manager
+
+entra:
+  tenant: "11111111-1111-4111-8111-111111111111"
+  application: "22222222-2222-4222-8222-222222222222"
+  scope: "gateway.access"
+  oauth:
+    enabled: true
+    publicURL: "https://gateway.internal.company.com"
+    issuerURL: ""
+    preauthorizedClients:
+      vscode-copilot:
+        - "http://127.0.0.1/"
+        - "https://vscode.dev/redirect"
+    # Exact browser origins for discovery, registration, token and MCP requests.
+    allowedBrowserOrigins: ["https://vscode.dev", "https://insiders.vscode.dev"]
+    allowedRedirectURIs:
+      - "https://vscode.dev/redirect"
+      - "https://insiders.vscode.dev/redirect"
+
+workloads:
+  gateway:
+    replicas: 2
+    image:
+      repository: 123456789012.dkr.ecr.us-east-1.amazonaws.com/mcp-gateway/gateway
+      tag: v1
+      pullPolicy: IfNotPresent
+  order:
+    enabled: true
+    image:
+      repository: 123456789012.dkr.ecr.us-east-1.amazonaws.com/mcp-gateway/orders
+      tag: v1
+      pullPolicy: IfNotPresent
+  support:
+    enabled: true
+    image:
+      repository: 123456789012.dkr.ecr.us-east-1.amazonaws.com/mcp-gateway/support
+      tag: v1
+      pullPolicy: IfNotPresent

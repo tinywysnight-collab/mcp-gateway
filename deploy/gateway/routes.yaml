@@ -1,0 +1,26 @@
+version: v1
+services:
+  order:
+    address: order.business.svc.cluster.local:8443
+    openapi: /openapi.json
+    mcp: /mcp
+  inventory:
+    address: inventory.business.svc.cluster.local:8443
+    openapi: /openapi.json
+  logistics:
+    address: logistics.business.svc.cluster.local:8443
+    openapi: /openapi.json
+routes:
+  - method: GET
+    path: /orders/{orderID}
+    tool: get_order
+    target: order
+    permission: order.read
+  - method: GET
+    path: /orders
+    tool: list_orders
+    target: order
+    permission: order.read
+toolGroups:
+  orders: [get_order, list_orders]
+  support: [get_order]

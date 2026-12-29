@@ -1,0 +1,186 @@
+{{- include "mcp-gateway.validate" . -}}
+{{- $gw := .Values.workloads.gateway -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: {{ .Values.namespaces.business }}
+  labels:
+    app.kubernetes.io/name: gateway
+    app.kubernetes.io/part-of: mcp-gateway
+spec:
+  replicas: {{ $gw.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: gateway
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: gateway
+        app.kubernetes.io/part-of: mcp-gateway
+      annotations:
+        checksum/settings: {{ include (print $.Template.BasePath "/configmaps.yaml") . | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "mcp-gateway.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: gateway
+          image: "{{ $gw.image.repository }}:{{ $gw.image.tag }}"
+          imagePullPolicy: {{ $gw.image.pullPolicy }}
+          args:
+            - "--auth-mode={{ .Values.authMode }}"
+            - "--config=/etc/settings/settings.yaml"
+          securityContext:
+            {{- include "mcp-gateway.containerSecurityContext" . | nindent 12 }}
+          {{- if .Values.tracing.enabled }}
+          env:
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ .Values.tracing.endpoint | quote }}
+            - name: OTEL_EXPORTER_OTLP_CERTIFICATE
+              value: /etc/collector/ca.crt
+          {{- end }}
+          ports:
+            - {name: https, containerPort: 8443}
+            - {name: metrics, containerPort: 9090}
+          readinessProbe:
+            tcpSocket: {port: https}
+            periodSeconds: 3
+          resources:
+            {{- toYaml $gw.resources | nindent 12 }}
+          volumeMounts:
+            - {name: settings, mountPath: /etc/settings, readOnly: true}
+            - {name: mtls, mountPath: /etc/mtls, readOnly: true}
+            - {name: routes, mountPath: /etc/routes, readOnly: true}
+            - {name: internal, mountPath: /etc/internal, readOnly: true}
+            - {name: permissions, mountPath: /etc/permissions, readOnly: true}
+            {{- if eq .Values.authMode "local" }}
+            - {name: accounts, mountPath: /etc/accounts, readOnly: true}
+            - {name: local-signing, mountPath: /etc/local-signing, readOnly: true}
+            - {name: local-public, mountPath: /etc/local-public, readOnly: true}
+            {{- else if .Values.entra.oauth.enabled }}
+            - {name: entra-oauth, mountPath: /etc/entra-oauth, readOnly: true}
+            {{- end }}
+            {{- if .Values.tracing.enabled }}
+            - {name: collector, mountPath: /etc/collector, readOnly: true}
+            {{- end }}
+      volumes:
+        - name: settings
+          configMap: {name: gateway-settings}
+        {{- include "mcp-gateway.mtlsVolume" (dict "root" . "tls" $gw.tls) | nindent 8 }}
+        - name: routes
+          secret: {secretName: {{ .Values.secrets.routes }}, defaultMode: 0440}
+        - name: internal
+          secret: {secretName: {{ .Values.secrets.internalSigning }}, defaultMode: 0440}
+        - name: permissions
+          secret: {secretName: {{ .Values.secrets.permissions }}, defaultMode: 0440}
+        {{- if eq .Values.authMode "local" }}
+        - name: accounts
+          {{- if .Values.localAuth.usersSecret }}
+          secret: {secretName: {{ .Values.localAuth.usersSecret }}, defaultMode: 0440}
+          {{- else }}
+          configMap: {name: {{ .Values.localAuth.usersConfigMap.name }}}
+          {{- end }}
+        - name: local-signing
+          secret: {secretName: {{ .Values.localAuth.signingSecret }}, defaultMode: 0440}
+        - name: local-public
+          secret: {secretName: {{ .Values.localAuth.publicSecret }}, defaultMode: 0440}
+        {{- else if .Values.entra.oauth.enabled }}
+        - name: entra-oauth
+          projected:
+            defaultMode: 0440
+            sources:
+              - secret:
+                  name: {{ .Values.secrets.entraClientSecret }}
+                  items:
+                    - key: client-secret
+                      path: client-secret
+              - secret:
+                  name: {{ .Values.secrets.entraStateKey }}
+                  items:
+                    - key: state-key
+                      path: state-key
+        {{- end }}
+        {{- if .Values.tracing.enabled }}
+        - name: collector
+          secret: {secretName: {{ .Values.tracing.caSecretName }}, defaultMode: 0440}
+        {{- end }}
+{{- range $name, $svc := dict "order" .Values.workloads.order "support" .Values.workloads.support }}
+{{- if $svc.enabled }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Values.namespaces.business }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    app.kubernetes.io/part-of: mcp-gateway
+spec:
+  replicas: {{ $svc.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ $name }}
+        app.kubernetes.io/part-of: mcp-gateway
+      annotations:
+        checksum/settings: {{ include (print $.Template.BasePath "/configmaps.yaml") $ | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with $.Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "mcp-gateway.podSecurityContext" $ | nindent 8 }}
+      containers:
+        - name: {{ $name }}
+          image: "{{ $svc.image.repository }}:{{ $svc.image.tag }}"
+          imagePullPolicy: {{ $svc.image.pullPolicy }}
+          args: ["--config=/etc/settings/settings.yaml"]
+          securityContext:
+            {{- include "mcp-gateway.containerSecurityContext" $ | nindent 12 }}
+          {{- if $.Values.tracing.enabled }}
+          env:
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ $.Values.tracing.endpoint | quote }}
+            - name: OTEL_EXPORTER_OTLP_CERTIFICATE
+              value: /etc/collector/ca.crt
+          {{- end }}
+          ports:
+            - {name: https, containerPort: 8443}
+            - {name: metrics, containerPort: 9090}
+          readinessProbe:
+            tcpSocket: {port: https}
+            periodSeconds: 3
+          resources:
+            {{- toYaml $svc.resources | nindent 12 }}
+          volumeMounts:
+            - {name: settings, mountPath: /etc/settings, readOnly: true}
+            - {name: mtls, mountPath: /etc/mtls, readOnly: true}
+            - {name: jwt, mountPath: /etc/jwt, readOnly: true}
+            - {name: permissions, mountPath: /etc/permissions, readOnly: true}
+            {{- if $.Values.tracing.enabled }}
+            - {name: collector, mountPath: /etc/collector, readOnly: true}
+            {{- end }}
+      volumes:
+        - name: settings
+          configMap: {name: {{ $name }}-settings}
+        {{- include "mcp-gateway.mtlsVolume" (dict "root" $ "tls" $svc.tls) | nindent 8 }}
+        - name: jwt
+          secret: {secretName: {{ $.Values.secrets.internalPublic }}, defaultMode: 0440}
+        - name: permissions
+          secret: {secretName: {{ $.Values.secrets.permissions }}, defaultMode: 0440}
+        {{- if $.Values.tracing.enabled }}
+        - name: collector
+          secret: {secretName: {{ $.Values.tracing.caSecretName }}, defaultMode: 0440}
+        {{- end }}
+{{- end }}
+{{- end }}

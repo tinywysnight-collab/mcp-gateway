@@ -1,0 +1,79 @@
+# Helm values for open-telemetry/opentelemetry-collector 0.185.0.
+mode: deployment
+fullnameOverride: otel-collector
+image:
+  repository: otel/opentelemetry-collector-k8s
+serviceAccount:
+  create: true
+  name: otel-collector
+  automountServiceAccountToken: false
+service:
+  type: ClusterIP
+ports:
+  otlp: {enabled: false}
+  otlp-http: {enabled: true}
+  jaeger-compact: {enabled: false}
+  jaeger-thrift: {enabled: false}
+  jaeger-grpc: {enabled: false}
+  zipkin: {enabled: false}
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  fsGroup: 10001
+  seccompProfile: {type: RuntimeDefault}
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities: {drop: [ALL]}
+resources:
+  requests: {cpu: 100m, memory: 128Mi}
+  limits: {memory: 512Mi}
+extraVolumes:
+  - name: tls
+    secret: {secretName: otel-collector-tls, defaultMode: 0440}
+  - name: tempo-ca
+    secret: {secretName: tempo-ca, defaultMode: 0440}
+extraVolumeMounts:
+  - {name: tls, mountPath: /etc/collector-tls, readOnly: true}
+  - {name: tempo-ca, mountPath: /etc/tempo-ca, readOnly: true}
+# Replace the default pipelines. Do not print spans or receive logs and metrics.
+alternateConfig:
+  extensions:
+    health_check:
+      endpoint: ${env:MY_POD_IP}:13133
+  receivers:
+    otlp:
+      protocols:
+        http:
+          endpoint: ${env:MY_POD_IP}:4318
+          tls:
+            cert_file: /etc/collector-tls/tls.crt
+            key_file: /etc/collector-tls/tls.key
+  processors:
+    memory_limiter:
+      check_interval: 1s
+      limit_mib: 400
+      spike_limit_mib: 100
+  exporters:
+    otlp_http/tempo:
+      endpoint: https://tempo.observability.svc.cluster.local:4318
+      tls:
+        ca_file: /etc/tempo-ca/ca.crt
+      sending_queue:
+        enabled: true
+        sizer: items
+        queue_size: 16384
+        batch:
+          min_size: 512
+          max_size: 1024
+          flush_timeout: 200ms
+      retry_on_failure:
+        enabled: true
+        max_elapsed_time: 5m
+  service:
+    extensions: [health_check]
+    pipelines:
+      traces:
+        receivers: [otlp]
+        processors: [memory_limiter]
+        exporters: [otlp_http/tempo]

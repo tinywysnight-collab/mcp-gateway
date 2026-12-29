@@ -1,0 +1,40 @@
+version: v1
+services:
+  order:
+    address: order.business.svc.cluster.local:8443
+    openapi: /openapi.json
+    mcp: /mcp
+  support:
+    address: support.business.svc.cluster.local:8443
+    openapi: /openapi.json
+    mcp: /mcp
+routes:
+  - method: GET
+    path: /orders/{orderID}
+    tool: get_order
+    loginPrefixedID: orderID
+    target: order
+    permission: order.read
+  - method: GET
+    path: /orders
+    tool: list_orders
+    loginPrefixedID: orderID
+    includeLogin: true
+    target: order
+    permission: order.read
+  - method: GET
+    path: /tickets/{ticketID}
+    tool: get_ticket
+    loginPrefixedID: ticketID
+    target: support
+    permission: ticket.read
+  - method: GET
+    path: /tickets
+    tool: list_tickets
+    loginPrefixedID: ticketID
+    target: support
+    permission: ticket.read
+toolGroups:
+  all: [get_order, list_orders, get_ticket, list_tickets]
+  orders: [get_order, list_orders]
+  support: [get_order, get_ticket, list_tickets]

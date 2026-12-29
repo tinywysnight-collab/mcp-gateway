@@ -1,0 +1,91 @@
+openapi: 3.1.0
+info:
+  title: Gateway local login
+  version: 1.0.0
+paths:
+  /auth/login:
+    post:
+      operationId: login
+      summary: Sign in with a local account
+      description: Only enabled in local mode. The Gateway checks the credentials itself.
+      security: []
+      x-permission: auth.login
+      x-retry: {allowed: false, maxRetries: 0}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [username, password]
+              properties:
+                username: {type: string, minLength: 1}
+                password: {type: string, format: password, writeOnly: true, minLength: 1}
+      responses:
+        '200':
+          description: Signed in
+          headers:
+            X-Trace-Id: {$ref: '#/components/headers/Trace'}
+            Cache-Control:
+              required: true
+              schema: {type: string, const: no-store}
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    required: [accessToken, tokenType, expiresIn]
+                    properties:
+                      accessToken: {type: string, minLength: 1}
+                      tokenType: {const: Bearer}
+                      expiresIn: {type: integer, minimum: 1, examples: [900]}
+                  meta:
+                    type: object
+                    required: [traceId]
+                    properties:
+                      traceId: {$ref: '#/components/schemas/TraceId'}
+        '400':
+          description: Malformed login request
+          headers:
+            X-Trace-Id: {$ref: '#/components/headers/Trace'}
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '401':
+          description: The credentials are invalid or the account is disabled
+          headers:
+            X-Trace-Id: {$ref: '#/components/headers/Trace'}
+            WWW-Authenticate: {required: true, schema: {type: string}}
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+              example:
+                type: urn:mcp-gateway:problem:invalid-credentials
+                title: Unauthorized
+                status: 401
+                code: INVALID_CREDENTIALS
+                detail: Sign-in failed.
+                traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+components:
+  headers:
+    Trace:
+      required: true
+      schema: {$ref: '#/components/schemas/TraceId'}
+  schemas:
+    TraceId:
+      type: string
+      pattern: '^[0-9a-f]{32}$'
+    Problem:
+      type: object
+      required: [type, title, status, code, detail, traceId]
+      properties:
+        type: {type: string}
+        title: {type: string}
+        status: {type: integer, enum: [400, 401]}
+        code: {enum: [INVALID_REQUEST, INVALID_CREDENTIALS]}
+        detail: {type: string}
+        traceId: {$ref: '#/components/schemas/TraceId'}

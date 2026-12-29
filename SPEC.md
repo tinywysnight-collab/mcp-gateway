@@ -1,0 +1,606 @@
+# MCP Gateway specification
+
+**Phase 1 · Internal use in one Kubernetes cluster**
+
+**Review goal**  Check whether the Gateway can expose the right tools to each user, protect every call and show what happened in the logs. See the review questions before the appendix.
+
+The Gateway team manages routes and permissions. Services call each other directly. Each service checks who called it and whether the request is allowed.
+
+The Go Gateway and both demo services run on loopback or in Kubernetes. See [the local demo](docs/Local-Demo.md), [deployment and rollback](deploy/kubernetes/v1/README.md) and [test evidence](docs/Verification.md). A local OpenID issuer exercises the Entra profile. A real Entra test tenant is still required for live sign-in verification.
+
+## Delivery and review scope
+
+Phase 1 ships one Gateway build with both local login and Microsoft Entra ID. Each instance uses one mode. Both protect HTTP APIs (REST) and Model Context Protocol (MCP) tools. The two independent MCP servers live under `demos/orders/` and `demos/support/`. Keep demo business rules and sample records out of Gateway code. Use the same shared authentication and logging packages as other services.
+
+| Decision | Status |
+| --- | --- |
+| Local and Entra authentication, group mapping, internal token issuance, MCP group URLs and two separate demos | Required for Phase 1 |
+| One team, one cluster, file-based configuration and direct service calls | Required for Phase 1 |
+| Embedded Prometheus exporter and ServiceMonitor discovery for each workload | Required for Phase 1 |
+| Shared Go service submodule (`sdk/`) and optional stateless Entra OAuth 2.1 broker for MCP clients | Delivered in Phase 1 |
+| Token lifetimes, sample roles, key names, error codes and retry delays | Defaults for the demo |
+| Active Directory (AD) groups | Read verified groups from the token in Phase 1. Query AD for missing membership in a later change. |
+| Rate limiting | Phase 2 |
+
+Tests cover policy and route reloads, group filtering, mutual TLS (mTLS), JSON Web Token (JWT) verification, metadata, retries, responses and telemetry. The three-process test also exercises login, forwarding, ownership and discovery over HTTPS. Keep live tenant and cluster evidence separate.
+
+### Architecture
+
+```mermaid
+flowchart TD
+    C["REST or MCP client"] -->|HTTPS| G["Gateway"]
+    A["Local accounts"] -.->|Local mode| G
+    E["Entra signing keys"] -.->|Entra mode| G
+    R["Routes"] --> G
+    P["Shared permissions file"] --> G
+    G -->|mTLS and user JWT| O["Orders server"]
+    G -->|mTLS and user JWT| S["Support server"]
+    P --> O
+    P --> S
+    G --> D["JSON logs and OpenTelemetry traces"]
+    O --> D
+    S --> D
+    M["Prometheus"] -->|GET /metrics| G
+    M -->|GET /metrics| O
+    M -->|GET /metrics| S
+```
+
+The Gateway calls each demo server on its own port. Mutual TLS (mTLS) checks the immediate caller using certificates. A JSON Web Token (JWT) carries the verified user identity. A group can include tools from both servers.
+
+## 1. Select one authentication mode
+
+The operator must pass exactly one startup flag. The Gateway fails to start if the selection is missing, repeated, unsupported or incomplete. Changing the mode requires a restart. Requests and configuration reloads cannot change it. Authentication failure never triggers a second provider.
+
+| Startup option | How the client gets a token | How the Gateway finds local roles |
+| --- | --- | --- |
+| `--auth-mode=local` | Send local credentials to `POST /auth/login`. | Look up the current account in `users.yaml`. |
+| `--auth-mode=entra` | Sign in with Entra and request a user access token for the Gateway API. | Map verified AD groups through `entraGroupRoles` in `permissions.yaml`. |
+
+Use the selected token on every REST and MCP request. Both modes check the same local role grants and routes. The URL selects an MCP tool group. It cannot select an identity provider. Service identity still comes from mTLS.
+
+### Local mode
+
+A local instance runs without Entra settings or network calls to Entra. It rejects Entra tokens.
+
+1. The client sends `POST /auth/login` over HTTPS. The JSON body has `username` and `password`. Do not require an existing access token for this request.
+2. The Gateway checks the enabled account and the password hash stored in a Gateway-only Secret. The account has a stable user ID and a list of role names. Role grants stay in `permissions.yaml`.
+3. On success, return a short-lived access token. Store no plaintext password in Git, server logs or Kubernetes manifests. Demo setup generates different random passwords locally. The local password hash uses Argon2id with a unique salt per user. Use a maintained library. Start with 19 MiB of memory, two iterations and one lane.
+4. The client sends `Authorization: Bearer <accessToken>` on each REST or MCP request. In local mode, look up the current account by stable ID and load its current roles for each request. An account removal or disablement takes effect on the next request after the change reaches that Gateway pod.
+5. On expiry the client signs in again. The first release uses no refresh token. A password update affects future logins. To invalidate an existing session before expiry, disable the account and leave it disabled until prior tokens expire.
+
+The login endpoint is a project REST API. A client that supports a preconfigured bearer token can use it. This endpoint alone does not provide automatic OAuth sign-in for OAuth-only MCP clients. No public tool, service doc or route can register another anonymous endpoint. The reserved metadata value `auth.login` identifies only this built-in login action.
+
+```mermaid
+sequenceDiagram
+    participant U as Client
+    participant G as Gateway
+    participant A as Local accounts
+    participant S as Orders
+    U->>G: Sign in over HTTPS
+    G->>A: Check account and password hash
+    A-->>G: Return verified user ID and roles
+    G-->>U: Short-lived access token
+    U->>G: Call get_order for order 42
+    G->>G: Check account, group and permission
+    G->>S: Send a scoped user token over mTLS
+    S->>S: Check Gateway identity, token and order owner
+    S-->>G: Return order 42
+    G-->>U: Return the MCP tool result
+```
+
+**Login success** · HTTP 200, `Cache-Control: no-store`. This example uses a placeholder token. The full contract is in `review/login.openapi.yaml`.
+
+```json
+{
+  "data": {
+    "accessToken": "<signed-access-token>",
+    "tokenType": "Bearer",
+    "expiresIn": 900
+  },
+  "meta": {"traceId": "4bf92f3577b34da6a3ce929d0e0e4736"}
+}
+```
+
+Malformed input returns 400. Unknown account, wrong password and disabled account all return the same 401 with `INVALID_CREDENTIALS`. The login endpoint never retries. Log the trace ID and outcome. Leave user identity blank on a failed login. Never log credentials or the response token.
+
+### Entra mode
+
+Register the Gateway API in the chosen tenant. Configure its tenant ID, application ID and required delegated scope, for example `gateway.access`. Request v2 user access tokens with the `groups` claim. Clients can supply these tokens directly, or MCP clients can authenticate through the optional stateless Entra OAuth 2.1 broker (`entra.oauth`, documented in `docs/Minikube-OAuth.md` and `review/oauth.openapi.yaml`). The Gateway never collects Entra passwords or loads `users.yaml` or local signing keys. `POST /auth/login` returns 404.
+
+1. Use the configured tenant's OpenID Connect metadata and public signing keys. Verify the signature, allowed algorithm, issuer, tenant, audience, version, issue time, expiry and any start time before using claims. The expected audience is the Gateway API application ID. Use only the signing key URL from trusted metadata, including any fixed query. Do not use key URLs from a token.
+2. Require a user object ID (`oid`) and delegated scopes (`scp`). Reject missing, invalid, expired, local, internal, ID and app-only tokens with HTTP 401 and a Bearer challenge. For a valid delegated token without the required scope, return HTTP 403.
+3. Use the verified tenant ID (`tid`) and `oid` as the user key. Match the signed `groups` values exactly within that tenant. Combine the mapped roles and check the current local permissions. Never take roles from the token's `roles` claim, an account with the same name or client headers.
+
+#### Entra mapping in `permissions.yaml`
+
+The existing `roles` and `services` sections stay in place. This example adds a map keyed by tenant ID and then by the exact group value. The sample tenant is synthetic. Only a Gateway started in Entra mode requires the matching tenant entry and uses it for role resolution.
+
+```yaml
+entraGroupRoles:
+  "11111111-1111-4111-8111-111111111111":
+    'CORP\OrderReaders': [OrderReader]
+    'CORP\SupportReaders': [SupportReader]
+```
+
+For example, a token with `CORP\OrderReaders` maps to `OrderReader`, which grants `order.read` in the demo. The group values above are domain-qualified AD account names. If the application emits group object IDs, configure those exact IDs instead. Keep spaces inside a group name and any domain prefix. The Gateway never guesses a group by display name.
+
+| Verified group information | Phase 1 behavior |
+| --- | --- |
+| One or more matches | Combine mapped roles. Ignore unrelated groups. No AD lookup. |
+| Empty array or no match | Give no roles. A complete empty array does not need an AD lookup. |
+| Claim absent, malformed or incomplete, including `hasgroups` or `_claim_names.groups` | Grant no roles and record the reason without recording membership. Never use a partial list. |
+
+With no matching role, a known tool group lists no tools. A direct call to a hidden tool returns the negotiated unknown-tool error. A protected REST read returns 403. No business request reaches the target.
+
+Phase 1 assumes group membership is in the access token. A later change will query AD when group information is missing or exceeds the token limit. That lookup must use the verified user, apply the same mapping and grant nothing if membership cannot be verified. A missing mapping for a known group is a policy decision and never triggers lookup.
+
+### Incoming and internal tokens
+
+| Property | Local access token | Entra access token | Internal user token |
+| --- | --- | --- | --- |
+| Accepted by | Local Gateway | Entra Gateway | Target service |
+| Issuer | `https://gateway.example.com/local` | Configured Entra tenant | `https://gateway.example.com/internal` |
+| Audience | `mcp-gateway` | Gateway application ID | `order-fulfillment-api` or `support-api` |
+| Lifetime | 15 minutes | Set by Entra | Shorter of 60 seconds and remaining client lifetime |
+| Signing key | Gateway local key | Held by Entra | Gateway internal key |
+
+Derive the internal audience from the approved route. Keep local and internal signing keys separate from each other and from TLS keys. A username is only for display.
+
+Never forward the client token to a service. A user with access to both groups can request `get_order` through support, but the target and audience are still the Order service. For list operations return only records visible to that user. A token for one order cannot access another order or a ticket. For the order workflow, resolve downstream item and shipment IDs against the authorized order before returning any data.
+
+### Token contract
+
+Use the configured verification key for the chosen token profile. Select the key by `kid` and pin the expected algorithm. The signing algorithm is RS256. Require `iat` and `exp` in every profile. For Entra, allow up to 30 seconds of clock skew for a future `iat` or `nbf` if present. Always reject at or after `exp`. Ignore any key URL supplied by a caller.
+
+| Field | Local access token | Entra access token | Internal token |
+| --- | --- | --- | --- |
+| `iss`, `aud`, `exp`, `iat` | Local profile | Configured tenant and Gateway API | Target service profile |
+| User key | `tid=local` and stable account `sub` | `tid` and `oid` | Verified tenant in `tid` and user ID in `sub` |
+| Role source | Current account | Verified groups and current mapping | No group or role list |
+| `action`, `operation` | No operation grant | No operation grant | Required, such as `order.read` and `get_order` |
+| `resourceId` | No resource grant | No resource grant | Required for one record. For lists, filter by owner before paging. |
+
+Bind each target to its fixed audience in Gateway configuration. Use the mapping `order → order-fulfillment-api` and `support → support-api` for these demos. An unknown target has no default audience. Use the same operation ID for a REST route and its matching tool. Validate the action and the operation before accessing data. This stops a single-record token from being used to run a list query.
+
+### Configuration ownership
+
+| Configuration | Readers | Behavior |
+| --- | --- | --- |
+| `users.yaml` | Local Gateway only | Holds password hashes, enabled flags, user IDs and role membership. Hot reload the full valid file. |
+| `routes.yaml` | Gateway only | Chooses service addresses, MCP groups and exposed routes. |
+| `permissions.yaml` | Gateway and receiving services, read-only | The Gateway maps verified groups to roles in Entra mode and roles to permissions in both modes. Receivers apply their own caller grants. |
+| Signing keys | Gateway only | Internal key in both modes. A separate client signing key only in local mode. Distribute only public verification keys. |
+| Entra tenant, API audience, scope and issuer metadata | Entra Gateway only | Restrict verification to the configured tenant and API. Refresh trusted public keys on rotation. |
+
+Use synthetic data and loopback listeners for the first demo. Keep local login on a restricted network while request rate limiting is deferred. Treat external exposure and abuse controls as deployment review items.
+
+## 2. Run two separate MCP servers
+
+| Demo server | Methods | Required permission | Sample resource |
+| --- | --- | --- | --- |
+| Orders | `get_order`, `list_orders` | `order.read` | Order 42 belongs to Alex. Order 77 belongs to Sam. |
+| Support | `get_ticket`, `list_tickets` | `ticket.read` | Ticket T9 belongs to Sam. Ticket T8 belongs to Alex. |
+
+Use `orderID` for an order lookup and `ticketID` for a ticket lookup. Lists take an empty object. Each demo also exposes the matching REST GET operations, an OpenAPI document and its MCP endpoint. Bind each server to a separate process and port. The Gateway uses mTLS for both discovery and calls. The two servers never receive the developer’s local password. Use separate working directories and separate certificates. Proposed local ports are 8443 for Gateway, 9441 for Orders and 9442 for Support. Use `127.0.0.1` in the demo URLs and HTTP `Host`. For each service, pin its expected TLS name in the demo transport. Keep certificate verification and the default MCP host check enabled. Service listeners and the separate metrics listeners require a client certificate. The Gateway client entry uses server TLS.
+
+The following table is the local demo. An Entra user with equivalent mapped roles sees the same tools. Use separate synthetic records owned by the Entra tenant and object ID for Entra tests. Equal usernames never imply shared ownership. Each service still checks the resource owner during execution.
+
+| User | Roles | /mcp/orders | /mcp/support |
+| --- | --- | --- | --- |
+| Alex | OrderReader, SupportReader | get_order, list_orders | get_order, get_ticket, list_tickets |
+| Sam | SupportReader | Empty list | get_ticket, list_tickets |
+| Missing or invalid token | None | HTTP 401 | HTTP 401 |
+
+A valid user with no visible tools gets an empty list on a known endpoint. An unknown group returns HTTP 404. For a valid MCP request, a hidden or out-of-group name is unavailable, even if the caller knows it. Return the standard unknown-tool error without listing other groups. An allowed tool whose resource check fails returns a tool execution error with no protected record.
+
+The role and group checks are independent. Alex can use `list_orders` through the orders group only. Sam cannot use `get_order` in either group. The group URL limits the visible tools. It does not by itself restrict which group URLs a user may try. If a client needs an additional group entitlement, define that as a separate future requirement.
+
+## 3. Connect to a tool group
+
+Set the MCP server URL once in the client. For example, use `https://gateway.example.com/mcp/orders`. The URL selects the group. The client sends standard MCP requests without a group parameter.
+
+The Gateway reads the following group section from `review/routes.yaml`.
+
+```yaml
+toolGroups:
+  all: [get_order, list_orders, get_ticket, list_tickets]
+  orders: [get_order, list_orders]
+  support: [get_order, get_ticket, list_tickets]
+```
+
+A tool can belong to more than one group. Both `orders` and `support` can show `get_order`, only `orders` (and the combined `all` group) shows `list_orders`, and `support` (and `all`) includes the two ticket tools. Routes may also configure client-side display options `loginPrefixedID` and `includeLogin` so MCP tools display `<login>-<id>` while canonical IDs still govern internal tokens and REST routes. Adding a group does not create a new service or grant a role.
+
+| Request | Gateway behavior |
+| --- | --- |
+| `tools/list` on `/mcp/orders` | Return only tools in orders that this caller may use. Preserve the full tool definitions. |
+| `tools/list` on a known group with no permitted tools | Return an empty list. |
+| `tools/call` on `/mcp/orders` | Check the current group and permission again. Reject a tool outside the group before calling a service. |
+| Unknown group or missing group | Do not expose a full tool list or forward a call. |
+| A tool is removed from support | After the update loads, old clients cannot call it through support. Its orders entry still works. |
+
+For example, a Codex client can use this entry in `~/.codex/config.toml`. Replace the sample host with your Gateway host. `MCP_GATEWAY_TOKEN` names an environment variable holding a valid access token for the Gateway.
+
+```toml
+[mcp_servers.orders]
+url = "https://gateway.example.com/mcp/orders"
+bearer_token_env_var = "MCP_GATEWAY_TOKEN"
+```
+
+The name after `mcp_servers.` is a local label. The URL path selects the group. A user who knows another URL must still pass the permission checks. Use a different permission for a restricted tool. Both order tools require `order.read` and only return orders the user may read.
+
+Filter before returning results or creating pages. Keep the order stable. Use a unique public name for each tool across the Gateway. Never treat `tools/list` as proof that the next call is allowed.
+
+```mermaid
+flowchart TD
+    C["Client using /mcp/orders"] --> G["Gateway checks identity"]
+    G --> S["Find tools in orders"]
+    R["routes.yaml"] --> S
+    S --> F["Keep tools allowed for this caller"]
+    P["permissions.yaml"] --> F
+    F --> L["tools/list returns visible tools"]
+    F --> Q{"Is the requested tool allowed?"}
+    Q -->|Yes| T["Forward tools/call"]
+    Q -->|No| D["Reject the call"]
+```
+
+## 4. Publish routes and permissions
+
+| File | Who reads it | What it controls |
+| --- | --- | --- |
+| `routes.yaml` | Gateway only | Service addresses, document paths, tool groups, public endpoints and required permission names |
+| `permissions.yaml` | Gateway and receiving services | User role grants at the Gateway and caller grants at each service |
+
+The Gateway verifies the access token for its startup mode. It reads current local roles or maps verified Entra groups before checking permissions. A verified `OrderReader` role allows `order.read`. Both `get_order` and `GET /orders/{orderID}` require this permission. A successful role check still requires a matching route and, for MCP, a matching group.
+
+At startup and once a minute by default, the Gateway reads each configured OpenAPI document and every page of MCP `tools/list` over mutual TLS. It stores the catalog in memory. Reading the catalog never runs tools, changes routing or grants access. An operation must have a matching configured route before it can be exposed. The team needs no CI registration job, database or registration API.
+
+For the MCP list, intersect the group names, configured routes, available service definitions and current role grants. Verify that the advertised permission matches the route. Omit a missing or conflicting tool and reject its direct invocation. On a failed discovery refresh, mark just that upstream catalog unavailable, record the failure, and keep unrelated services available. For REST, block a missing or conflicting operation ID or a permission mismatch. If only `x-retry` is missing or invalid, report it, allow one otherwise approved send and keep other operations available.
+
+## 5. Declare each operation
+
+Every published operation must show its required permission and effective retry policy. The field names below are team conventions. Replace `com.example` with a company prefix.
+
+**REST operation in OpenAPI**
+
+```yaml
+paths:
+  /orders/{orderID}:
+    get:
+      operationId: get_order
+      x-permission: order.read
+      x-retry:
+        allowed: true
+        maxRetries: 3
+```
+
+**MCP tool returned by tools/list**
+
+```json
+{
+  "name": "get_order",
+  "inputSchema": {
+    "type": "object",
+    "properties": {"orderID": {"type": "string"}},
+    "required": ["orderID"]
+  },
+  "_meta": {
+    "com.example/permission": "order.read",
+    "com.example/retry": {"allowed": false, "maxRetries": 0}
+  }
+}
+```
+
+A separate local test must compare every registered method and tool with its published metadata in both directions. Check each method on a shared path. Fail on missing, extra or duplicate entries. Compare each REST `operationId` or MCP tool name, permission and retry policy with its registration. A REST retry defect must fail this test even when the Gateway can send once. Use the service’s actual registration code as the source of expected values.
+
+## 6. Retry a failed call
+
+| Operation | allowed | maxRetries | Maximum sends |
+| --- | --- | --- | --- |
+| GET by default | true | 3 | 4 |
+| GET with retries disabled | false | 0 | 1 |
+| Other HTTP methods | false | 0 | 1 |
+| MCP tool calls, including read-only tools | false | 0 | 1 |
+
+The first send does not count as a retry. An individual GET may set a lower limit. The reference policy retries bodyless GET requests after a transport timeout or HTTP 502, 503 or 504. It waits 100, 200 and 400 milliseconds between attempts. Stop on success, cancellation or the original deadline. Use one trace ID. Do not retry any 4xx response, including 429.
+
+Only the Gateway retries the outbound REST request in this design. Downstream services do not start another retry loop. If retry metadata is missing or inconsistent, do not retry. Log the actual number of retries in `retry_count`. Phase 2 will add rate limiting.
+
+## 7. Protect each call
+
+Each service has its own certificate and key. Mutual TLS (mTLS) verifies the immediate caller. The certificate lists both the company DNS name and the exact Kubernetes service name in its Subject Alternative Name (SAN) field. Check the certificate chain, dates and TLS roles.
+
+The Gateway signs a short-lived JWT for the allowed operation and resource. For the optional order workflow, Order, Inventory and Logistics share the audience `order-fulfillment-api`. Each service checks the signature, issuer, audience, expiry, action and resource. Use the verified tenant and stable subject ID to identify the user. Use the username for display only. Business requests do not call the Kubernetes API.
+
+| Caller | Receiver | Required action | Additional check |
+| --- | --- | --- | --- |
+| Gateway | Support | ticket.read | The user may read this ticket. |
+| Gateway | Order | order.read | The user may read order 42. |
+| Order | Inventory | inventory.read | Return only items for order 42. |
+| Inventory | Logistics | shipment.read | The shipment belongs to order 42. |
+| Order job | Inventory | inventory.snapshot.read | Use the job certificate and the snapshot endpoint only. |
+| Gateway | Each service | catalog.read | Read the OpenAPI document or list tools. Never run a tool with this grant. |
+| Prometheus | Gateway and each service | metrics.read | Scrape only the internal metrics listener with a dedicated client certificate. |
+
+No matching grant means no access. Missing user tokens cannot turn a user request into a scheduled job. If shipment L9 belongs to order 77, Logistics denies the request for order 42 and returns no shipment details.
+
+## 8. Load changes without restarting pods
+
+The team stores source values in AWS Secrets Manager. External Secrets Operator syncs them to Kubernetes Secrets. Mount read-only directories without subPath. Use separate files for the certificate, private key and trusted CA bundle.
+
+For local and internal tokens, read the JWT public key from the mounted file at launch. The alternate mode downloads keys from a fixed HTTPS endpoint. Only the Gateway holds the signing key. Validate each update before swapping it into memory. A certificate and key must match. An invalid update leaves the last valid settings in place and creates an event. Startup requires valid settings.
+
+Only an Entra Gateway requires `entraGroupRoles` and a key for its configured tenant. If either is missing, fail startup or reject the update and keep the previous version. An explicit `{}` for that tenant revokes all mapped access. Local Gateways and services accept files without this section. All readers validate any supplied mapping and reject blank keys, wildcards, control characters and undefined roles.
+
+Publish mappings and grants as one version. Only the Entra Gateway applies the mapping, on every request. Changes to AD membership alone appear in new tokens. A token already issued can still carry the old groups.
+
+Each pod loads changes independently. New TLS connections use the new certificate. Access rules apply to each request after that pod reloads, including calls on an open connection. Check the loaded version on every replica when revoking access.
+
+## 9. Return the result and record the decision
+
+REST uses `data` and `meta.traceId` on success. Errors use HTTP 4xx or 5xx with Problem Details, `code` and `traceId`. Return `X-Trace-Id` even on a 204 with no body. Keep MCP messages in the official format for the negotiated protocol version.
+
+Write one JSON object per line to stdout. Use UTC `time`, `level`, `service`, `log_type`, `event` and `msg` on each record.
+
+- Access logs record user and client IDs, caller, target, group, operation, approved resource ID, permission, policy version, decision, outcome, status, duration, retry count and trace ID. Record denied requests too.
+- Event logs record policy versions, file reloads, key changes and discovery failures. Do not log credentials, raw headers, tool arguments or request bodies.
+- Trace each hop with the same trace ID and its own span ID. Send traces to the OpenTelemetry Collector. Keep user and resource IDs out of metric labels and traces.
+
+### Prometheus metrics
+
+Embed a Prometheus exporter with the official Go client in the Gateway, Orders and Support. Each process serves only its own registry on a separate internal HTTPS port at `GET /metrics`. Keep it outside the REST and MCP interfaces. Check the monitoring certificate and current `metrics.read` grant on each scrape. Add the grant to a copy of the demo policy for monitoring tests. A missing grant denies access.
+
+Use a named `metrics` Service port and a ServiceMonitor per workload. Prometheus scrapes each ready endpoint over mTLS. The application needs no Prometheus URL or separate exporter. Only traces go to the OpenTelemetry Collector. See [the monitoring guide](docs/Observability.md#kubernetes-discovery) for port, selector and certificate examples.
+
+Count each incoming operation once in `gateway_requests_total` and measure its full duration in `gateway_request_duration_seconds`. Include denied requests and execution errors, even when MCP returns HTTP 200. The Gateway counts actual extra sends in `gateway_retries_total`. Exclude scrapes. Use only [bounded labels](docs/Observability.md#request-metrics).
+
+## 10. Acceptance checks
+
+### End-to-end tests required for release
+
+| ID | Test | Expected result |
+| --- | --- | --- |
+| E01 | Start with `--auth-mode=local` and no Entra settings | Local login works with no Entra network calls. |
+| E02 | Try an unknown name, wrong password and disabled account | Same 401 response. No user data, password or token in logs. |
+| E03 | Send an expired token, a service token to the Gateway or a client token directly to a service | Reject each before executing any tool. |
+| E04 | Connect as both users to both URLs | The four lists match the table in section 2. |
+| E05 | Alex calls list_orders through support. Sam calls get_order through support. | Both fail before reaching Orders. |
+| E06 | Alex requests order 42, then 77 | Only 42 returns data. The same applies to REST. |
+| E07 | Remove a group entry, revoke a role and disable an account | After each pod reloads, listings and calls reflect the change without a restart. |
+| E08 | Publish a malformed permission file | Keep the last good rules and emit a structured rejection event. |
+| E09 | Force the upstream GET to return 503 repeatedly | Four requests maximum and one access record with retry_count 3. A tool call gets one attempt. |
+| E10 | Trace a successful call and a denial | Link the user, group, target, resource and decision across the relevant services. No credentials appear. |
+| E11 | Run both services and the Gateway independently | The three processes use distinct identities and directories. Stop one demo and verify the other still serves requests. |
+| E12 | Run the same build with each mode. Omit, repeat or mistype the flag. Present the other mode's token. | Invalid startup fails. A wrong token gets 401 without fallback. Entra mode has no local login and needs no local account file. |
+| E13 | Sign in through Entra with both mapped groups. List both tool groups and read an owned order through REST and MCP. | Both lists match Alex's visibility. Both reads preserve the Entra tenant and user object ID. Only the internal token reaches Orders. |
+| E14 | Try invalid Entra credentials, wrong tenant or API, missing `iat`, insufficient delegated scope and an unresolved signing key. | Invalid credentials get 401. A valid user token with other scopes gets 403. No business calls. A rotated trusted key works after refresh. |
+| E15 | Try empty, absent, malformed, over-limit and unmapped groups, including a token with a matching `roles` claim. | No permissions, no tools, no business calls and no AD lookup in Phase 1. A verified display name alone grants nothing. |
+| E16 | Set the tenant map to `{}`. Retry with an old list and token. Test a missing tenant key and a separate AD membership change. | Each updated pod denies the next affected request. A rejected update preserves the prior mapping. A fresh token reflects changed AD membership. |
+| E17 | Scrape all three processes locally in both modes. Exercise E09, E10 and an allowed tool that fails. | The authorized client sees one count and one duration per incoming operation, three retries on the four-send GET and distinct denial and error results. A revoked caller sees no metrics. No sensitive labels or metric pushes. |
+| E18 | Select the Services with ServiceMonitors in a trial cluster and scale the Gateway. | One healthy target per ready replica. Wrong selectors yield no target. Invalid server names or grants fail the scrape. Non-monitoring pods cannot reach the port. Business calls still work. |
+
+### Automated checks
+
+`TestVisibilityMatrix` checks the four lists and sixteen direct-call decisions in the sample configuration. `TestThreeProcesses` checks the public URLs and actual calls with the Go MCP client, including both protocol versions, page boundaries, denied calls and recovery after restart.
+
+| Scenario | Expected result | Local test |
+| --- | --- | --- |
+| Tool moves out of a group | Listing and direct calls respect the updated group | TestToolGroups |
+| A handler has no matching document entry | The metadata test fails | TestRejectUndocumentedHandler |
+| A permission or retry limit differs | The metadata test fails | TestRejectMismatchedPermission, TestRetryMetadata |
+| GET keeps returning 503 | Four sends and three retries | TestRetryCounts |
+| A role or service grant is revoked | The next request after reload is denied | TestRoutesAndPermissions, TestPolicyRevocationOnOpenConnection |
+| Certificate files arrive separately | Keep the old set until the new one is valid | TestSeparateSecrets |
+| A request fails | The response exposes its trace ID | TestResponseContract |
+| A user accesses an order through the Gateway | Access logs link the user, resource and trace across services | TestEndToEndAudit, TestStructuredEvents |
+
+Run `go test -race -count=1 ./...` in the reference project. Run E01–E11 in local mode. For E12–E16 use a controlled test issuer first and verify actual Entra sign-in separately with a test tenant. Run E17 with a local monitoring client and E18 with Prometheus Operator. Check both modes across replicas, including allowed and denied calls, Secret rotation and logs. Keep credentials out of the evidence.
+
+## Related files
+
+The review package includes `ROADMAP.md`, `AGENTS.md`, `docs/API-Responses.md` and `docs/Observability.md`. See [the architecture](docs/Architecture-EN.md) for both sign-in modes. The extended order workflow is separate from the two demos.
+
+[Codex MCP configuration](https://developers.openai.com/codex/mcp/) describes the sample client settings. Protocol references include [MCP tools](https://modelcontextprotocol.io/specification/2026-07-28/server/tools), [OpenAPI extensions](https://spec.openapis.org/oas/latest.html) and [HTTP Problem Details](https://www.rfc-editor.org/rfc/rfc9457.html).
+
+The demo uses the two-server configuration in `review/`. The order workflow in `deploy/gateway/` remains a separate module fixture.
+
+Security references include [password storage](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html), [token validation profiles](https://www.rfc-editor.org/rfc/rfc8725.html#section-3.12) and [MCP HTTP authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization).
+
+Microsoft documents [finding signing keys](https://learn.microsoft.com/en-us/entra/identity-platform/access-tokens), [validating token claims](https://learn.microsoft.com/en-us/entra/identity-platform/claims-validation), [configuring AD group values](https://learn.microsoft.com/en-us/entra/identity/hybrid/connect/how-to-connect-fed-group-claims) and [group limits](https://learn.microsoft.com/en-us/security/zero-trust/develop/configure-tokens-group-claims-app-roles). Phase 1 denies access when group information is unavailable.
+
+Two gateway designs informed this plan. [Kong's Entra integration](https://developer.konghq.com/cookbooks/secure-mcp-entra-id/) uses delegated user access tokens for MCP. [Amazon Bedrock AgentCore Gateway](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/use-gateway-with-policy.html) filters tool lists and checks each call separately. This Gateway uses the team's own group mapping and permission files.
+
+## Review questions
+
+1. Can a user list or directly call a tool outside the selected group? Does a shared tool keep the correct target and audience?
+2. Can a service or a different account use the wrong type of token? Check access-token and internal-token separation, resource scope and disabled accounts.
+3. Do credentials or sensitive values reach other pods, discovery results, logs or responses?
+4. What is the impact of a stale pod during revocation or rotation? Can a connection keep old permissions after its service reloads?
+5. Are retries bounded to the selected operation? Does a GET allow at most three additional attempts? Is duplication possible across tiers?
+6. Does each ready pod have one scrape target? Can only the monitoring identity read metrics? Do retries and sensitive labels affect the results?
+7. Can a reviewer verify each requirement in E01–E18? Identify missing normal cases and gaps between the examples and the text.
+
+For each finding, give the severity, exact section or file, a short example of the impact, and the smallest fix. Separate confirmed problems from assumptions. Keep rate limiting in Phase 2 and live AD fallback lookups on the roadmap. Do not report the absence of those future features as Phase 1 defects.
+
+## Appendix · Sample configuration and login contract
+
+The following files are included here so the design can be reviewed as one document. The YAML files in the review package have the same content. The credential fields contain placeholders only.
+
+### review/routes.yaml
+
+```yaml
+version: v1
+services:
+  order:
+    address: order.business.svc.cluster.local:8443
+    openapi: /openapi.json
+    mcp: /mcp
+  support:
+    address: support.business.svc.cluster.local:8443
+    openapi: /openapi.json
+    mcp: /mcp
+routes:
+  - method: GET
+    path: /orders/{orderID}
+    tool: get_order
+    loginPrefixedID: orderID
+    target: order
+    permission: order.read
+  - method: GET
+    path: /orders
+    tool: list_orders
+    loginPrefixedID: orderID
+    includeLogin: true
+    target: order
+    permission: order.read
+  - method: GET
+    path: /tickets/{ticketID}
+    tool: get_ticket
+    loginPrefixedID: ticketID
+    target: support
+    permission: ticket.read
+  - method: GET
+    path: /tickets
+    tool: list_tickets
+    loginPrefixedID: ticketID
+    target: support
+    permission: ticket.read
+toolGroups:
+  all: [get_order, list_orders, get_ticket, list_tickets]
+  orders: [get_order, list_orders]
+  support: [get_order, get_ticket, list_tickets]
+```
+
+### review/permissions.yaml
+
+```yaml
+version: v1
+roles:
+  OrderReader: [order.read]
+  SupportReader: [ticket.read]
+services:
+  order:
+    - caller: gateway.business.svc.cluster.local
+      action: catalog.read
+    - caller: gateway.business.svc.cluster.local
+      action: order.read
+  support:
+    - caller: gateway.business.svc.cluster.local
+      action: catalog.read
+    - caller: gateway.business.svc.cluster.local
+      action: ticket.read
+```
+
+### review/users.example.yaml
+
+```yaml
+# Template only. Replace the placeholders with separately salted hashes.
+# Only the Gateway mounts this file. Do not put it in permissions.yaml.
+version: v1
+users:
+  alex:
+    id: u-17
+    enabled: true
+    roles: [OrderReader, SupportReader]
+    passwordHash: "<generated-hash-for-alex>"
+  sam:
+    id: u-23
+    enabled: true
+    roles: [SupportReader]
+    passwordHash: "<generated-hash-for-sam>"
+```
+
+### review/login.openapi.yaml
+
+```yaml
+openapi: 3.1.0
+info:
+  title: Gateway local login
+  version: 1.0.0
+paths:
+  /auth/login:
+    post:
+      operationId: login
+      summary: Sign in with a local account
+      description: Only enabled in local mode. The Gateway checks the credentials itself.
+      security: []
+      x-permission: auth.login
+      x-retry: {allowed: false, maxRetries: 0}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [username, password]
+              properties:
+                username: {type: string, minLength: 1}
+                password: {type: string, format: password, writeOnly: true, minLength: 1}
+      responses:
+        '200':
+          description: Signed in
+          headers:
+            X-Trace-Id: {$ref: '#/components/headers/Trace'}
+            Cache-Control:
+              required: true
+              schema: {type: string, const: no-store}
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    required: [accessToken, tokenType, expiresIn]
+                    properties:
+                      accessToken: {type: string, minLength: 1}
+                      tokenType: {const: Bearer}
+                      expiresIn: {type: integer, minimum: 1, examples: [900]}
+                  meta:
+                    type: object
+                    required: [traceId]
+                    properties:
+                      traceId: {$ref: '#/components/schemas/TraceId'}
+        '400':
+          description: Malformed login request
+          headers:
+            X-Trace-Id: {$ref: '#/components/headers/Trace'}
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '401':
+          description: The credentials are invalid or the account is disabled
+          headers:
+            X-Trace-Id: {$ref: '#/components/headers/Trace'}
+            WWW-Authenticate: {required: true, schema: {type: string}}
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+              example:
+                type: urn:mcp-gateway:problem:invalid-credentials
+                title: Unauthorized
+                status: 401
+                code: INVALID_CREDENTIALS
+                detail: Sign-in failed.
+                traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+components:
+  headers:
+    Trace:
+      required: true
+      schema: {$ref: '#/components/schemas/TraceId'}
+  schemas:
+    TraceId:
+      type: string
+      pattern: '^[0-9a-f]{32}$'
+    Problem:
+      type: object
+      required: [type, title, status, code, detail, traceId]
+      properties:
+        type: {type: string}
+        title: {type: string}
+        status: {type: integer, enum: [400, 401]}
+        code: {enum: [INVALID_REQUEST, INVALID_CREDENTIALS]}
+        detail: {type: string}
+        traceId: {$ref: '#/components/schemas/TraceId'}
+```

@@ -1,0 +1,144 @@
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: mcp-gateway-selfsigned
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: mcp-gateway-root-ca
+  namespace: cert-manager
+spec:
+  isCA: true
+  commonName: MCP Gateway Minikube Root CA
+  secretName: mcp-gateway-root-ca
+  duration: 87600h
+  renewBefore: 8760h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    encoding: PKCS8
+  usages:
+    - cert sign
+    - crl sign
+    - digital signature
+  issuerRef:
+    name: mcp-gateway-selfsigned
+    kind: ClusterIssuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: mcp-gateway-ca
+spec:
+  ca:
+    secretName: mcp-gateway-root-ca
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: gateway-tls
+  namespace: business
+spec:
+  secretName: gateway-tls
+  duration: 2160h
+  renewBefore: 360h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    encoding: PKCS8
+  dnsNames:
+    - gateway.business.svc.cluster.local
+    - gateway.internal.company.com
+    - localhost
+  ipAddresses:
+    - 127.0.0.1
+  usages:
+    - server auth
+    - client auth
+    - digital signature
+    - key encipherment
+  issuerRef:
+    name: mcp-gateway-ca
+    kind: ClusterIssuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: order-tls
+  namespace: business
+spec:
+  secretName: order-tls
+  duration: 2160h
+  renewBefore: 360h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    encoding: PKCS8
+  dnsNames:
+    - order.business.svc.cluster.local
+    - order.internal.company.com
+  usages:
+    - server auth
+    - client auth
+    - digital signature
+    - key encipherment
+  issuerRef:
+    name: mcp-gateway-ca
+    kind: ClusterIssuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: support-tls
+  namespace: business
+spec:
+  secretName: support-tls
+  duration: 2160h
+  renewBefore: 360h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    encoding: PKCS8
+  dnsNames:
+    - support.business.svc.cluster.local
+    - support.internal.company.com
+  usages:
+    - server auth
+    - client auth
+    - digital signature
+    - key encipherment
+  issuerRef:
+    name: mcp-gateway-ca
+    kind: ClusterIssuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: prometheus-scrape-tls
+  namespace: observability
+spec:
+  secretName: prometheus-scrape-tls
+  duration: 2160h
+  renewBefore: 360h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    encoding: PKCS8
+  dnsNames:
+    - prometheus.observability.svc.cluster.local
+  usages:
+    - client auth
+    - server auth
+    - digital signature
+    - key encipherment
+  issuerRef:
+    name: mcp-gateway-ca
+    kind: ClusterIssuer
+    group: cert-manager.io

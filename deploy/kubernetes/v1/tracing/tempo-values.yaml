@@ -1,0 +1,62 @@
+# Helm values for grafana-community/tempo 3.2.2. Supply the S3 settings in the release.
+fullnameOverride: tempo
+replicas: 1
+serviceAccount:
+  create: true
+  name: tempo
+  automountServiceAccountToken: false
+service:
+  type: ClusterIP
+persistence:
+  enabled: false
+extraVolumes:
+  - name: work
+    emptyDir: {}
+  - name: tls
+    secret: {secretName: tempo-tls, defaultMode: 0440}
+tempo:
+  reportingEnabled: false
+  # Example only. Set the approved retention period before deployment.
+  retention: 24h
+  storage:
+    trace:
+      backend: s3
+      local: null
+      wal:
+        path: /var/tempo/wal
+      s3:
+        # Helm --set-string supplies bucket, region and endpoint.
+        insecure: false
+  extraVolumeMounts:
+    - {name: work, mountPath: /var/tempo}
+    - {name: tls, mountPath: /etc/tempo-tls, readOnly: true}
+  receivers:
+    # This chart reads the Jaeger map to build its Service. Keep it on loopback.
+    jaeger:
+      protocols:
+        grpc: {endpoint: "127.0.0.1:14250"}
+        thrift_binary: null
+        thrift_compact: null
+        thrift_http: null
+    otlp:
+      protocols:
+        grpc: null
+        http:
+          endpoint: 0.0.0.0:4318
+          tls:
+            cert_file: /etc/tempo-tls/tls.crt
+            key_file: /etc/tempo-tls/tls.key
+  server:
+    http_listen_port: 3200
+    http_tls_config:
+      cert_file: /etc/tempo-tls/tls.crt
+      key_file: /etc/tempo-tls/tls.key
+  readinessProbe:
+    httpGet: {scheme: HTTPS}
+  livenessProbe:
+    httpGet: {scheme: HTTPS}
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities: {drop: [ALL]}
+securityContext:
+  seccompProfile: {type: RuntimeDefault}

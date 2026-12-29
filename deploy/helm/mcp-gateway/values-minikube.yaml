@@ -1,0 +1,54 @@
+# Example override values for local Minikube (cert-manager + direct Kubernetes Secrets).
+platform: k8s
+authMode: local
+autoDemoRecords: true # Only active when this profile is switched to Entra.
+
+localAuth:
+  usersSecret: gateway-users
+
+ingress:
+  enabled: true
+
+entra:
+  oauth:
+    publicURL: https://gateway.localhost:18443
+    issuerURL: https://auth.localhost:18443
+    enabled: true
+    preauthorizedClients:
+      vscode-copilot:
+        - "http://127.0.0.1/"
+        - "https://vscode.dev/redirect"
+      minikube-check:
+        - "http://127.0.0.1/callback"
+
+monitoring:
+  serviceMonitors:
+    enabled: true
+    interval: 15s
+  grafanaDashboard:
+    enabled: true
+
+k8s:
+  certManager:
+    enabled: true
+    createRootCA: true
+
+workloads:
+  gateway:
+    replicas: 2
+    image:
+      repository: localhost/mcp-gateway/gateway
+      tag: v1
+      pullPolicy: Never
+  order:
+    enabled: true
+    image:
+      repository: localhost/mcp-gateway/orders
+      tag: v1
+      pullPolicy: Never
+  support:
+    enabled: true
+    image:
+      repository: localhost/mcp-gateway/support
+      tag: v1
+      pullPolicy: Never

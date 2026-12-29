@@ -1,0 +1,15 @@
+version: v1
+roles:
+  OrderReader: [order.read]
+  SupportReader: [ticket.read]
+services:
+  order:
+    - caller: gateway.business.svc.cluster.local
+      action: catalog.read
+    - caller: gateway.business.svc.cluster.local
+      action: order.read
+  support:
+    - caller: gateway.business.svc.cluster.local
+      action: catalog.read
+    - caller: gateway.business.svc.cluster.local
+      action: ticket.read

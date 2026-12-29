@@ -1,0 +1,14 @@
+listen: ":8443"
+metrics: ":9090"
+permissions: /etc/permissions/permissions.yaml
+tls:
+  cert: /etc/mtls/tls.crt
+  key: /etc/mtls/tls.key
+  ca: /etc/mtls/ca.crt
+  dns: support.business.svc.cluster.local
+  companyDNS: support.internal.company.com
+issuer: https://gateway.example.com/internal
+audience: support-api
+verify:
+  publicKey: /etc/jwt/internal.pem
+  kid: internal-1

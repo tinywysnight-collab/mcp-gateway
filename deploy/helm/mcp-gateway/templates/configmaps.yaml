@@ -1,0 +1,146 @@
+{{- include "mcp-gateway.validate" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gateway-settings
+  namespace: {{ .Values.namespaces.business }}
+  labels:
+    app.kubernetes.io/name: gateway
+    app.kubernetes.io/part-of: mcp-gateway
+data:
+  settings.yaml: |
+    listen: ":8443"
+    metrics: ":9090"
+    permissions: /etc/permissions/permissions.yaml
+    tls:
+      cert: /etc/mtls/tls.crt
+      key: /etc/mtls/tls.key
+      ca: /etc/mtls/ca.crt
+      dns: {{ .Values.workloads.gateway.dns }}
+      companyDNS: {{ .Values.workloads.gateway.companyDNS }}
+    routes: /etc/routes/routes.yaml
+    discoveryInterval: {{ .Values.workloads.gateway.discoveryInterval }}
+    internal:
+      issuer: {{ .Values.jwt.internalIssuer }}
+      kid: {{ .Values.jwt.internalKid }}
+      signingKey: /etc/internal/internal.key
+    targets:
+    {{- range $name, $target := .Values.workloads.gateway.targets }}
+      {{ $name }}:
+        audience: {{ $target.audience }}
+        serverName: {{ $target.serverName }}
+    {{- end }}
+    {{- if eq .Values.authMode "local" }}
+    local:
+      users: /etc/accounts/users.yaml
+      issuer: {{ .Values.jwt.localIssuer }}
+      audience: {{ .Values.jwt.localAudience }}
+      kid: {{ .Values.jwt.localKid }}
+      signingKey: /etc/local-signing/local.key
+      verify:
+        publicKey: /etc/local-public/local.pem
+        kid: {{ .Values.jwt.localKid }}
+    {{- else }}
+    entra:
+      tenant: {{ .Values.entra.tenant | quote }}
+      application: {{ .Values.entra.application | quote }}
+      scope: {{ .Values.entra.scope | quote }}
+      {{- if .Values.entra.oauth.enabled }}
+      oauth:
+        publicURL: {{ .Values.entra.oauth.publicURL | quote }}
+        {{- if .Values.entra.oauth.issuerURL }}
+        issuerURL: {{ .Values.entra.oauth.issuerURL | quote }}
+        {{- end }}
+        clientSecretFile: /etc/entra-oauth/client-secret
+        stateKeyFile: /etc/entra-oauth/state-key
+        {{- if hasKey .Values.entra.oauth "preauthorizedClients" }}
+        preauthorizedClients: {{ required "preauthorizedClients must contain a client" .Values.entra.oauth.preauthorizedClients | toJson }}
+        {{- end }}
+        {{- with .Values.entra.oauth.allowedBrowserOrigins }}
+        allowedBrowserOrigins: {{ . | toJson }}
+        {{- end }}
+        {{- with .Values.entra.oauth.allowedRedirectURIs }}
+        allowedRedirectURIs:
+          {{- range . }}
+          - {{ . | quote }}
+          {{- end }}
+        {{- end }}
+      {{- end }}
+    {{- end }}
+{{- if .Values.workloads.order.enabled }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: order-settings
+  namespace: {{ .Values.namespaces.business }}
+  labels:
+    app.kubernetes.io/name: order
+    app.kubernetes.io/part-of: mcp-gateway
+data:
+  settings.yaml: |
+    listen: ":8443"
+    metrics: ":9090"
+    permissions: /etc/permissions/permissions.yaml
+    tls:
+      cert: /etc/mtls/tls.crt
+      key: /etc/mtls/tls.key
+      ca: /etc/mtls/ca.crt
+      dns: {{ .Values.workloads.order.dns }}
+      companyDNS: {{ .Values.workloads.order.companyDNS }}
+    {{- with include "mcp-gateway.demoRecords" (dict "values" .Values "service" .Values.workloads.order) }}
+    {{- . | nindent 4 }}
+    {{- end }}
+    issuer: {{ .Values.jwt.internalIssuer }}
+    audience: {{ .Values.workloads.order.audience }}
+    verify:
+      publicKey: /etc/jwt/internal.pem
+      kid: {{ .Values.jwt.internalKid }}
+{{- end }}
+{{- if .Values.workloads.support.enabled }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: support-settings
+  namespace: {{ .Values.namespaces.business }}
+  labels:
+    app.kubernetes.io/name: support
+    app.kubernetes.io/part-of: mcp-gateway
+data:
+  settings.yaml: |
+    listen: ":8443"
+    metrics: ":9090"
+    permissions: /etc/permissions/permissions.yaml
+    tls:
+      cert: /etc/mtls/tls.crt
+      key: /etc/mtls/tls.key
+      ca: /etc/mtls/ca.crt
+      dns: {{ .Values.workloads.support.dns }}
+      companyDNS: {{ .Values.workloads.support.companyDNS }}
+    {{- with include "mcp-gateway.demoRecords" (dict "values" .Values "service" .Values.workloads.support) }}
+    {{- . | nindent 4 }}
+    {{- end }}
+    issuer: {{ .Values.jwt.internalIssuer }}
+    audience: {{ .Values.workloads.support.audience }}
+    verify:
+      publicKey: /etc/jwt/internal.pem
+      kid: {{ .Values.jwt.internalKid }}
+{{- end }}
+{{- if and (eq .Values.authMode "local") .Values.localAuth.usersConfigMap.create }}
+{{- if not .Values.localAuth.usersConfigMap.usersYAML }}
+{{- fail "localAuth.usersConfigMap.usersYAML is required when localAuth.usersConfigMap.create is true" }}
+{{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Values.localAuth.usersConfigMap.name }}
+  namespace: {{ .Values.namespaces.business }}
+  labels:
+    app.kubernetes.io/name: gateway
+    app.kubernetes.io/part-of: mcp-gateway
+data:
+  users.yaml: |
+    {{- .Values.localAuth.usersConfigMap.usersYAML | nindent 4 }}
+{{- end }}

@@ -1,0 +1,62 @@
+# Strategic merge patch for an existing Deployment. 288 is octal 0440.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: order
+  namespace: business
+spec:
+  template:
+    spec:
+      securityContext:
+        fsGroup: 2000
+      containers:
+      - name: order
+        volumeMounts:
+        - name: mtls
+          mountPath: /etc/mtls
+          readOnly: true
+        - name: permissions
+          mountPath: /etc/permissions
+          readOnly: true
+        - name: jwt
+          mountPath: /etc/jwt
+          readOnly: true
+        env:
+        - name: OTEL_SERVICE_NAME
+          value: order
+        - name: OTEL_EXPORTER_OTLP_ENDPOINT
+          value: https://otel-collector.observability.svc.cluster.local:4318
+        - name: OTEL_EXPORTER_OTLP_PROTOCOL
+          value: http/protobuf
+        - name: OTEL_EXPORTER_OTLP_CERTIFICATE
+          value: /etc/mtls/ca.crt
+        - name: OTEL_TRACES_SAMPLER
+          value: parentbased_always_on
+      volumes:
+      - name: mtls
+        projected:
+          defaultMode: 288
+          sources:
+          - secret:
+              name: order-cert
+              items:
+              - key: tls.crt
+                path: tls.crt
+          - secret:
+              name: order-key
+              items:
+              - key: tls.key
+                path: tls.key
+          - secret:
+              name: enterprise-ca
+              items:
+              - key: ca.crt
+                path: ca.crt
+      - name: permissions
+        secret:
+          secretName: gateway-permissions
+          defaultMode: 288
+      - name: jwt
+        secret:
+          secretName: gateway-jwt-public
+          defaultMode: 288

@@ -1,0 +1,66 @@
+{{- include "mcp-gateway.validate" . -}}
+{{- if .Values.networkPolicies.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mcp-metrics
+  namespace: {{ .Values.namespaces.business }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/part-of: mcp-gateway
+  policyTypes: [Ingress]
+  ingress:
+    - ports: [{protocol: TCP, port: metrics}]
+      from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.namespaces.observability }}
+          podSelector:
+            matchLabels:
+              {{ .Values.networkPolicies.prometheusPodLabelKey }}: {{ .Values.networkPolicies.prometheusPodLabelValue | quote }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-clients
+  namespace: {{ .Values.namespaces.business }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: gateway
+  policyTypes: [Ingress]
+  ingress:
+    - ports: [{protocol: TCP, port: https}]
+      from:
+        - podSelector:
+            matchLabels:
+              {{ .Values.networkPolicies.clientLabelKey }}: {{ .Values.networkPolicies.clientLabelValue | quote }}
+{{- if or .Values.workloads.order.enabled .Values.workloads.support.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: demo-services
+  namespace: {{ .Values.namespaces.business }}
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values:
+          {{- if .Values.workloads.order.enabled }}
+          - order
+          {{- end }}
+          {{- if .Values.workloads.support.enabled }}
+          - support
+          {{- end }}
+  policyTypes: [Ingress]
+  ingress:
+    - ports: [{protocol: TCP, port: https}]
+      from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: gateway
+{{- end }}
+{{- end }}

@@ -1,0 +1,53 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mcp-metrics
+  namespace: business
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/part-of: mcp-gateway
+  policyTypes: [Ingress]
+  ingress:
+    - ports: [{protocol: TCP, port: metrics}]
+      from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: observability
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-clients
+  namespace: business
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: gateway
+  policyTypes: [Ingress]
+  ingress:
+    - ports: [{protocol: TCP, port: https}]
+      from:
+        - podSelector:
+            matchLabels:
+              mcp-gateway-client: "true"
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: demo-services
+  namespace: business
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: app.kubernetes.io/name, operator: In, values: [order, support]}
+  policyTypes: [Ingress]
+  ingress:
+    - ports: [{protocol: TCP, port: https}]
+      from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: gateway

@@ -1,0 +1,234 @@
+# Target cluster platform:
+# - "k8s": Self-managed Kubernetes / Minikube (uses cert-manager or direct Kubernetes Secrets, no ExternalSecrets)
+# - "eks": AWS EKS (generates ExternalSecret resources synced from AWS Secrets Manager)
+platform: k8s
+
+# Authentication mode: "local" or "entra"
+authMode: local
+
+namespaces:
+  business: business
+  observability: observability
+  certManager: cert-manager
+
+# Global image defaults
+imagePullSecrets: []
+
+# Dedicated HTTPS ingress controller. Hosts come from the two OAuth URLs.
+ingress:
+  enabled: false
+  namespace: mcp-edge
+  className: mcp-traefik
+  controllerLabel: mcp-traefik
+  restPrefixes: ["/orders", "/tickets"]
+
+# Optional OTLP trace export (requires collector-ca secret when enabled)
+tracing:
+  enabled: false
+  endpoint: https://otel-collector.observability.svc.cluster.local:4318
+  caSecretName: collector-ca
+
+# NetworkPolicies matching deploy/kubernetes/v1/base/network.yaml
+networkPolicies:
+  enabled: true
+  clientLabelKey: mcp-gateway-client
+  clientLabelValue: "true"
+  prometheusPodLabelKey: app.kubernetes.io/name
+  prometheusPodLabelValue: prometheus
+
+# Prometheus Operator ServiceMonitors in namespaces.observability
+monitoring:
+  serviceMonitors:
+    enabled: true
+    labels:
+      team: gateway
+    interval: 30s
+    scrapeTimeout: 10s
+  grafanaDashboard:
+    enabled: true
+    labels:
+      grafana_dashboard: "1"
+
+# Settings used when platform == "k8s"
+k8s:
+  certManager:
+    # When true, creates a self-signed Root CA -> CA ClusterIssuer and Certificates
+    # (gateway-tls, order-tls, support-tls, prometheus-scrape-tls).
+    # When false, workloads expect pre-created Secrets using the 3-secret layout.
+    enabled: true
+    createRootCA: true
+    selfSignedIssuerName: mcp-gateway-selfsigned
+    rootCAName: mcp-gateway-root-ca
+    issuerName: mcp-gateway-ca
+    issuerKind: ClusterIssuer
+    duration: 2160h
+    renewBefore: 360h
+    gatewayExtraDNSNames:
+      - localhost
+    gatewayIPAddresses:
+      - 127.0.0.1
+
+# Settings used when platform == "eks"
+eks:
+  externalSecrets:
+    enabled: true
+    apiVersion: external-secrets.io/v1
+    refreshPolicy: Periodic
+    configRefreshInterval: 1m
+    secretRefreshInterval: 5m
+    secretStoreRef:
+      kind: ClusterSecretStore
+      name: aws-secrets-manager
+    remoteRefs:
+      # Shared configs & internal JWT keys (shared across both entra and local modes)
+      permissions: mcp/gateway/permissions
+      routes: mcp/gateway/routes
+      internalSigning: mcp/gateway/internal-signing
+      internalPublic: mcp/gateway/internal-public
+      # Shared CA & per-service TLS cert/key (3 secrets per service: cert + key + shared ca)
+      enterpriseCA: mcp/tls/ca
+      gatewayCert: mcp/tls/gateway/cert
+      gatewayKey: mcp/tls/gateway/key
+      orderCert: mcp/tls/order/cert
+      orderKey: mcp/tls/order/key
+      supportCert: mcp/tls/support/cert
+      supportKey: mcp/tls/support/key
+      # Prometheus mTLS scrape credentials in observability namespace
+      prometheusCert: mcp/tls/prometheus/cert
+      prometheusKey: mcp/tls/prometheus/key
+      # Optional Entra OAuth 2.1 Broker (only created when authMode == "entra" and entra.oauth.enabled == true)
+      entraClientSecret: mcp/gateway/entra-client-secret
+      entraStateKey: mcp/gateway/entra-state-key
+      # Optional OTLP Collector CA (only created when tracing.enabled == true)
+      collectorCA: mcp/tls/collector/ca
+
+# Local test login settings (used only when authMode == "local").
+# Never synced via AWS Secrets Manager / ExternalSecrets.
+localAuth:
+  usersSecret: "" # Optional Secret containing users.yaml instead of a ConfigMap.
+  usersConfigMap:
+    # Set create: true and populate usersYAML to have Helm manage the ConfigMap,
+    # or leave create: false and supply an existing ConfigMap in namespaces.business.
+    create: false
+    name: gateway-users
+    usersYAML: ""
+  # Separate local JWT key pair (plain Kubernetes Secrets; must differ from internal JWT key).
+  signingSecret: gateway-local-signing
+  publicSecret: gateway-local-public
+
+# Shared Kubernetes Secret names (used by both platform=k8s and platform=eks)
+secrets:
+  permissions: gateway-permissions
+  routes: gateway-routes
+  internalSigning: gateway-internal-signing
+  internalPublic: internal-jwt-public
+  entraClientSecret: gateway-entra-oauth-client-secret
+  entraStateKey: gateway-entra-oauth-state-key
+  enterpriseCA: enterprise-ca
+  prometheusCert: prometheus-scrape-cert
+  prometheusKey: prometheus-scrape-key
+  prometheusCombinedTLS: prometheus-scrape-tls
+
+# Shared JWT issuer/kid defaults
+jwt:
+  internalIssuer: https://gateway.example.com/internal
+  internalKid: internal-1
+  localIssuer: https://gateway.example.com/local
+  localAudience: mcp-gateway
+  localKid: local-1
+
+# Entra ID settings (used only when authMode == "entra")
+entra:
+  tenant: "11111111-1111-4111-8111-111111111111"
+  application: "22222222-2222-4222-8222-222222222222"
+  scope: "gateway.access"
+  # Built-in stateless OAuth 2.1 Entra Broker (RFC 9728 + RFC 8414 + RFC 7591 DCR + PKCE S256)
+  # The Minikube and EKS profiles use preauthorizedClients for direct sign-in.
+  # Omitting that map enables dynamic registration with interactive consent.
+  oauth:
+    enabled: false
+    # External HTTPS base URL for MCP resources (no trailing slash).
+    publicURL: "https://gateway.internal.company.com"
+    # Optional separate HTTPS base URL for /oauth/* when splitting into two Ingresses.
+    # Leave empty to reuse publicURL.
+    issuerURL: ""
+    # Exact browser origins for discovery, registration, token and MCP requests.
+    allowedBrowserOrigins: ["https://vscode.dev", "https://insiders.vscode.dev"]
+    allowedRedirectURIs:
+      - "https://vscode.dev/redirect"
+      - "https://insiders.vscode.dev/redirect"
+
+autoDemoRecords: false # Generate a stable record per verified Entra user in the demo services.
+demoOwners: {} # Optional fixed records take precedence over automatic records.
+
+workloads:
+  gateway:
+    replicas: 1
+    image:
+      repository: localhost/mcp-gateway/gateway
+      tag: v1
+      pullPolicy: IfNotPresent
+    dns: gateway.business.svc.cluster.local
+    companyDNS: gateway.internal.company.com
+    discoveryInterval: 1m
+    tls:
+      certSecret: gateway-tls-cert
+      keySecret: gateway-tls-key
+      combinedSecret: gateway-tls
+    targets:
+      order:
+        audience: order-fulfillment-api
+        serverName: order.business.svc.cluster.local
+      support:
+        audience: support-api
+        serverName: support.business.svc.cluster.local
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        memory: 256Mi
+
+  order:
+    demoOwners: {} # Overrides the shared owners for Order only.
+    enabled: true
+    replicas: 1
+    image:
+      repository: localhost/mcp-gateway/orders
+      tag: v1
+      pullPolicy: IfNotPresent
+    dns: order.business.svc.cluster.local
+    companyDNS: order.internal.company.com
+    audience: order-fulfillment-api
+    tls:
+      certSecret: order-tls-cert
+      keySecret: order-tls-key
+      combinedSecret: order-tls
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        memory: 256Mi
+
+  support:
+    demoOwners: {} # Overrides the shared owners for Support only.
+    enabled: true
+    replicas: 1
+    image:
+      repository: localhost/mcp-gateway/support
+      tag: v1
+      pullPolicy: IfNotPresent
+    dns: support.business.svc.cluster.local
+    companyDNS: support.internal.company.com
+    audience: support-api
+    tls:
+      certSecret: support-tls-cert
+      keySecret: support-tls-key
+      combinedSecret: support-tls
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        memory: 256Mi

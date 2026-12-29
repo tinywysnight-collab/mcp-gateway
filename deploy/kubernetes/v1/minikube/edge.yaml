@@ -1,0 +1,120 @@
+# Dedicated to the Minikube profile. Reads only the two edge TLS Secrets.
+apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata:
+  name: mcp-traefik
+spec:
+  controller: traefik.io/ingress-controller
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mcp-traefik
+  namespace: mcp-edge
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: mcp-traefik
+  namespace: mcp-edge
+rules:
+  - apiGroups: [""]
+    resources: [services, secrets]
+    verbs: [get, list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mcp-traefik
+  namespace: mcp-edge
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: mcp-traefik}
+subjects:
+  - {kind: ServiceAccount, name: mcp-traefik, namespace: mcp-edge}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: mcp-traefik
+rules:
+  - apiGroups: [networking.k8s.io]
+    resources: [ingressclasses]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: mcp-traefik
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: mcp-traefik}
+subjects:
+  - {kind: ServiceAccount, name: mcp-traefik, namespace: mcp-edge}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mcp-traefik
+  namespace: mcp-edge
+spec:
+  selector:
+    matchLabels: {app.kubernetes.io/name: mcp-traefik}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: mcp-traefik}
+    spec:
+      serviceAccountName: mcp-traefik
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: traefik
+          image: docker.io/library/traefik:v3.8.2
+          args:
+            - --global.checknewversion=false
+            - --global.sendanonymoususage=false
+            - --entrypoints.websecure.address=:8443
+            - --entrypoints.websecure.http.tls=true
+            - --providers.kubernetesingress
+            - --providers.kubernetesingress.namespaces=mcp-edge
+            - --providers.kubernetesingress.ingressclass=mcp-traefik
+            - --providers.kubernetesingress.allowexternalnameservices=true
+            - --serverstransport.rootcas=/edge-trust/ca.crt
+            - --log.format=json
+            - --accesslog=false
+          ports:
+            - {name: websecure, containerPort: 8443}
+          readinessProbe:
+            tcpSocket: {port: websecure}
+            periodSeconds: 3
+          resources:
+            requests: {cpu: 25m, memory: 32Mi}
+            limits: {memory: 128Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: trust, mountPath: /edge-trust, readOnly: true}
+      volumes:
+        - name: trust
+          secret:
+            secretName: mcp-api-tls
+            items: [{key: ca.crt, path: ca.crt}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mcp-traefik
+  namespace: mcp-edge
+spec:
+  selector: {app.kubernetes.io/name: mcp-traefik}
+  ports:
+    - {name: https, port: 443, targetPort: websecure}

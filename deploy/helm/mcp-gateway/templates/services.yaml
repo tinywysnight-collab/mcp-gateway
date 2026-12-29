@@ -1,0 +1,36 @@
+{{- include "mcp-gateway.validate" . -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+  namespace: {{ .Values.namespaces.business }}
+  labels:
+    app.kubernetes.io/name: gateway
+    app.kubernetes.io/part-of: mcp-gateway
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: gateway
+  ports:
+    - {name: https, port: 8443, targetPort: https}
+    - {name: metrics, port: 9090, targetPort: metrics}
+{{- range $name, $svc := dict "order" .Values.workloads.order "support" .Values.workloads.support }}
+{{- if $svc.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Values.namespaces.business }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+    app.kubernetes.io/part-of: mcp-gateway
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: {{ $name }}
+  ports:
+    - {name: https, port: 8443, targetPort: https}
+    - {name: metrics, port: 9090, targetPort: metrics}
+{{- end }}
+{{- end }}

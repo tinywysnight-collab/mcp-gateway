@@ -1,0 +1,15 @@
+- op: add
+  path: /spec/template/spec/volumes/-
+  value:
+    name: collector
+    secret: {secretName: collector-ca, defaultMode: 0440}
+- op: add
+  path: /spec/template/spec/containers/0/volumeMounts/-
+  value: {name: collector, mountPath: /etc/collector, readOnly: true}
+- op: add
+  path: /spec/template/spec/containers/0/env
+  value:
+    - name: OTEL_EXPORTER_OTLP_ENDPOINT
+      value: https://otel-collector.observability.svc.cluster.local:4318
+    - name: OTEL_EXPORTER_OTLP_CERTIFICATE
+      value: /etc/collector/ca.crt

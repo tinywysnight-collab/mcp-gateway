@@ -1,0 +1,13 @@
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: collector-ca
+  namespace: business
+spec:
+  refreshPolicy: Periodic
+  refreshInterval: 5m
+  secretStoreRef: {kind: ClusterSecretStore, name: aws-secrets-manager}
+  target: {name: collector-ca}
+  data:
+    - secretKey: ca.crt
+      remoteRef: {key: mcp/tls/collector/ca}

@@ -1,0 +1,84 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../local
+  - grafana-dashboard.yaml
+images:
+  - name: example.invalid/mcp/gateway
+    newName: localhost/mcp-gateway/gateway
+    newTag: v1
+  - name: example.invalid/mcp/orders
+    newName: localhost/mcp-gateway/orders
+    newTag: v1
+  - name: example.invalid/mcp/support
+    newName: localhost/mcp-gateway/support
+    newTag: v1
+patches:
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: gateway
+        namespace: business
+      spec:
+        template:
+          spec:
+            containers:
+              - name: gateway
+                imagePullPolicy: Never
+            volumes:
+              - name: mtls
+                projected: null
+                secret:
+                  secretName: gateway-tls
+                  defaultMode: 0440
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: order
+        namespace: business
+      spec:
+        template:
+          spec:
+            containers:
+              - name: order
+                imagePullPolicy: Never
+            volumes:
+              - name: mtls
+                projected: null
+                secret:
+                  secretName: order-tls
+                  defaultMode: 0440
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: support
+        namespace: business
+      spec:
+        template:
+          spec:
+            containers:
+              - name: support
+                imagePullPolicy: Never
+            volumes:
+              - name: mtls
+                projected: null
+                secret:
+                  secretName: support-tls
+                  defaultMode: 0440
+  - target: {kind: ServiceMonitor, group: monitoring.coreos.com}
+    patch: |-
+      - op: replace
+        path: /spec/endpoints/0/interval
+        value: 15s
+      - op: replace
+        path: /spec/endpoints/0/tlsConfig/ca/secret/name
+        value: prometheus-scrape-tls
+      - op: replace
+        path: /spec/endpoints/0/tlsConfig/cert/secret/name
+        value: prometheus-scrape-tls
+      - op: replace
+        path: /spec/endpoints/0/tlsConfig/keySecret/name
+        value: prometheus-scrape-tls

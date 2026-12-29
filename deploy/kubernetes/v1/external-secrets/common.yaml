@@ -1,0 +1,195 @@
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: gateway-permissions
+  namespace: business
+spec:
+  refreshPolicy: Periodic
+  refreshInterval: 1m
+  secretStoreRef: {kind: ClusterSecretStore, name: aws-secrets-manager}
+  target: {name: gateway-permissions}
+  data:
+    - secretKey: permissions.yaml
+      remoteRef: {key: mcp/gateway/permissions}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: gateway-routes
+  namespace: business
+spec:
+  refreshPolicy: Periodic
+  refreshInterval: 1m
+  secretStoreRef: {kind: ClusterSecretStore, name: aws-secrets-manager}
+  target: {name: gateway-routes}
+  data:
+    - secretKey: routes.yaml
+      remoteRef: {key: mcp/gateway/routes}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: gateway-internal-signing
+  namespace: business
+spec:
+  refreshPolicy: Periodic
+  refreshInterval: 5m
+  secretStoreRef: {kind: ClusterSecretStore, name: aws-secrets-manager}
+  target: {name: gateway-internal-signing}
+  data:
+    - secretKey: internal.key
+      remoteRef: {key: mcp/gateway/internal-signing}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: internal-jwt-public
+  namespace: business
+spec:
+  refreshPolicy: Periodic
+  refreshInterval: 5m
+  secretStoreRef: {kind: ClusterSecretStore, name: aws-secrets-manager}
+  target: {name: internal-jwt-public}
+  data:
+    - secretKey: internal.pem
+      remoteRef: {key: mcp/gateway/internal-public}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: enterprise-ca
+  namespace: business
+spec:
+  refreshPolicy: Periodic
+  refreshInterval: 5m
+  secretStoreRef: {kind: ClusterSecretStore, name: aws-secrets-manager}
+  target: {name: enterprise-ca}
+  data:
+    - secretKey: ca.crt
+      remoteRef: {key: mcp/tls/ca}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: gateway-tls-cert
+  namespace: business
+spec:
+  refreshPolicy: Periodic
+  refreshInterval: 5m
+  secretStoreRef: {kind: ClusterSecretStore, name: aws-secrets-manager}
+  target: {name: gateway-tls-cert}
+  data:
+    - secretKey: tls.crt
+      remoteRef: {key: mcp/tls/gateway/cert}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: gateway-tls-key
+  namespace: business
+spec:
+  refreshPolicy: Periodic
+  refreshInterval: 5m
+  secretStoreRef: {kind: ClusterSecretStore, name: aws-secrets-manager}
+  target: {name: gateway-tls-key}
+  data:
+    - secretKey: tls.key
+      remoteRef: {key: mcp/tls/gateway/key}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: order-tls-cert
+  namespace: business
+spec:
+  refreshPolicy: Periodic
+  refreshInterval: 5m
+  secretStoreRef: {kind: ClusterSecretStore, name: aws-secrets-manager}
+  target: {name: order-tls-cert}
+  data:
+    - secretKey: tls.crt
+      remoteRef: {key: mcp/tls/order/cert}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: order-tls-key
+  namespace: business
+spec:
+  refreshPolicy: Periodic
+  refreshInterval: 5m
+  secretStoreRef: {kind: ClusterSecretStore, name: aws-secrets-manager}
+  target: {name: order-tls-key}
+  data:
+    - secretKey: tls.key
+      remoteRef: {key: mcp/tls/order/key}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: support-tls-cert
+  namespace: business
+spec:
+  refreshPolicy: Periodic
+  refreshInterval: 5m
+  secretStoreRef: {kind: ClusterSecretStore, name: aws-secrets-manager}
+  target: {name: support-tls-cert}
+  data:
+    - secretKey: tls.crt
+      remoteRef: {key: mcp/tls/support/cert}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: support-tls-key
+  namespace: business
+spec:
+  refreshPolicy: Periodic
+  refreshInterval: 5m
+  secretStoreRef: {kind: ClusterSecretStore, name: aws-secrets-manager}
+  target: {name: support-tls-key}
+  data:
+    - secretKey: tls.key
+      remoteRef: {key: mcp/tls/support/key}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: enterprise-ca
+  namespace: observability
+spec:
+  refreshPolicy: Periodic
+  refreshInterval: 5m
+  secretStoreRef: {kind: ClusterSecretStore, name: aws-secrets-manager}
+  target: {name: enterprise-ca}
+  data:
+    - secretKey: ca.crt
+      remoteRef: {key: mcp/tls/ca}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: prometheus-scrape-cert
+  namespace: observability
+spec:
+  refreshPolicy: Periodic
+  refreshInterval: 5m
+  secretStoreRef: {kind: ClusterSecretStore, name: aws-secrets-manager}
+  target: {name: prometheus-scrape-cert}
+  data:
+    - secretKey: tls.crt
+      remoteRef: {key: mcp/tls/prometheus/cert}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: prometheus-scrape-key
+  namespace: observability
+spec:
+  refreshPolicy: Periodic
+  refreshInterval: 5m
+  secretStoreRef: {kind: ClusterSecretStore, name: aws-secrets-manager}
+  target: {name: prometheus-scrape-key}
+  data:
+    - secretKey: tls.key
+      remoteRef: {key: mcp/tls/prometheus/key}

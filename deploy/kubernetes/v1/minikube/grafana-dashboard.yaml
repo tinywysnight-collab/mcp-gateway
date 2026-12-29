@@ -1,0 +1,154 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mcp-gateway-dashboard
+  namespace: observability
+  labels:
+    grafana_dashboard: "1"
+    app.kubernetes.io/part-of: mcp-gateway
+data:
+  mcp-gateway-overview.json: |-
+    {
+      "annotations": {"list": []},
+      "editable": true,
+      "fiscalYearStartMonth": 0,
+      "graphTooltip": 1,
+      "id": null,
+      "links": [],
+      "panels": [
+        {
+          "datasource": {"type": "prometheus", "uid": "prometheus"},
+          "fieldConfig": {
+            "defaults": {
+              "mappings": [
+                {"options": {"0": {"color": "red", "text": "DOWN"}, "1": {"color": "green", "text": "UP"}}, "type": "value"}
+              ],
+              "thresholds": {"mode": "absolute", "steps": [{"color": "red", "value": null}, {"color": "green", "value": 1}]}
+            },
+            "overrides": []
+          },
+          "gridPos": {"h": 5, "w": 8, "x": 0, "y": 0},
+          "id": 1,
+          "options": {"colorMode": "background", "graphMode": "none", "justifyMode": "auto", "orientation": "auto", "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}, "textMode": "auto"},
+          "title": "Scrape Targets Up (mTLS :9090)",
+          "type": "stat",
+          "targets": [
+            {
+              "expr": "up{namespace=\"business\",service=~\"gateway|order|support\"}",
+              "legendFormat": "{{service}} ({{pod}})",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {"type": "prometheus", "uid": "prometheus"},
+          "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+          "gridPos": {"h": 5, "w": 8, "x": 8, "y": 0},
+          "id": 2,
+          "options": {"colorMode": "value", "graphMode": "area", "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}},
+          "title": "Gateway Total Requests (Cumulative)",
+          "type": "stat",
+          "targets": [
+            {
+              "expr": "sum(gateway_requests_total{namespace=\"business\",service=\"gateway\"}) or vector(0)",
+              "legendFormat": "total",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {"type": "prometheus", "uid": "prometheus"},
+          "fieldConfig": {"defaults": {"unit": "short", "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 1}]}}, "overrides": []},
+          "gridPos": {"h": 5, "w": 8, "x": 16, "y": 0},
+          "id": 3,
+          "options": {"colorMode": "value", "graphMode": "area", "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": false}},
+          "title": "Gateway Denied Requests & Retries",
+          "type": "stat",
+          "targets": [
+            {
+              "expr": "sum(gateway_requests_total{namespace=\"business\",service=\"gateway\",decision=\"deny\"}) or vector(0)",
+              "legendFormat": "denied",
+              "refId": "A"
+            },
+            {
+              "expr": "sum(gateway_retries_total{namespace=\"business\",service=\"gateway\"}) or vector(0)",
+              "legendFormat": "retries",
+              "refId": "B"
+            }
+          ]
+        },
+        {
+          "datasource": {"type": "prometheus", "uid": "prometheus"},
+          "fieldConfig": {"defaults": {"unit": "reqps"}, "overrides": []},
+          "gridPos": {"h": 8, "w": 12, "x": 0, "y": 5},
+          "id": 4,
+          "title": "Request Rate by Service, Protocol, Decision & Outcome",
+          "type": "timeseries",
+          "targets": [
+            {
+              "expr": "sum by (service, protocol, decision, outcome) (rate(gateway_requests_total{namespace=\"business\"}[5m]))",
+              "legendFormat": "{{service}} {{protocol}} {{decision}}/{{outcome}}",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {"type": "prometheus", "uid": "prometheus"},
+          "fieldConfig": {"defaults": {"unit": "s"}, "overrides": []},
+          "gridPos": {"h": 8, "w": 12, "x": 12, "y": 5},
+          "id": 5,
+          "title": "Gateway Request Latency (P95 & P50)",
+          "type": "timeseries",
+          "targets": [
+            {
+              "expr": "histogram_quantile(0.95, sum by (le, protocol, operation) (rate(gateway_request_duration_seconds_bucket{namespace=\"business\",service=\"gateway\"}[5m])))",
+              "legendFormat": "p95 {{protocol}} {{operation}}",
+              "refId": "A"
+            },
+            {
+              "expr": "histogram_quantile(0.50, sum by (le, protocol, operation) (rate(gateway_request_duration_seconds_bucket{namespace=\"business\",service=\"gateway\"}[5m])))",
+              "legendFormat": "p50 {{protocol}} {{operation}}",
+              "refId": "B"
+            }
+          ]
+        },
+        {
+          "datasource": {"type": "prometheus", "uid": "prometheus"},
+          "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+          "gridPos": {"h": 7, "w": 12, "x": 0, "y": 13},
+          "id": 6,
+          "title": "Requests by Operation (5m Increase)",
+          "type": "timeseries",
+          "targets": [
+            {
+              "expr": "sum by (service, protocol, operation, outcome) (increase(gateway_requests_total{namespace=\"business\"}[5m]))",
+              "legendFormat": "{{service}} | {{protocol}} {{operation}} ({{outcome}})",
+              "refId": "A"
+            }
+          ]
+        },
+        {
+          "datasource": {"type": "prometheus", "uid": "prometheus"},
+          "fieldConfig": {"defaults": {"unit": "bytes"}, "overrides": []},
+          "gridPos": {"h": 7, "w": 12, "x": 12, "y": 13},
+          "id": 7,
+          "title": "Process Resident Memory (RSS)",
+          "type": "timeseries",
+          "targets": [
+            {
+              "expr": "process_resident_memory_bytes{namespace=\"business\",service=~\"gateway|order|support\"}",
+              "legendFormat": "{{service}} ({{pod}})",
+              "refId": "A"
+            }
+          ]
+        }
+      ],
+      "refresh": "10s",
+      "schemaVersion": 39,
+      "tags": ["mcp-gateway", "prometheus", "mtls"],
+      "templating": {"list": []},
+      "time": {"from": "now-30m", "to": "now"},
+      "title": "MCP Gateway Overview",
+      "uid": "mcp-gateway-overview",
+      "version": 1
+    }

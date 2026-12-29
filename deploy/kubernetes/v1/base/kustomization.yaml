@@ -1,0 +1,16 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - gateway.yaml
+  - order.yaml
+  - support.yaml
+  - services.yaml
+  - network.yaml
+  - monitors.yaml
+configMapGenerator:
+  - name: order-settings
+    namespace: business
+    files: [settings.yaml=order-settings.yaml]
+  - name: support-settings
+    namespace: business
+    files: [settings.yaml=support-settings.yaml]

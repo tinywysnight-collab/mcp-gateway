@@ -1,0 +1,92 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: gateway
+  namespace: observability
+  labels:
+    team: gateway
+spec:
+  namespaceSelector:
+    matchNames: [business]
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: gateway
+  endpoints:
+    - port: metrics
+      scheme: https
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 10s
+      relabelings:
+        - sourceLabels: [__meta_kubernetes_pod_ready]
+          regex: "true"
+          action: keep
+      tlsConfig:
+        serverName: gateway.business.svc.cluster.local
+        ca:
+          secret: {name: enterprise-ca, key: ca.crt}
+        cert:
+          secret: {name: prometheus-scrape-cert, key: tls.crt}
+        keySecret: {name: prometheus-scrape-key, key: tls.key}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: order
+  namespace: observability
+  labels:
+    team: gateway
+spec:
+  namespaceSelector:
+    matchNames: [business]
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: order
+  endpoints:
+    - port: metrics
+      scheme: https
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 10s
+      relabelings:
+        - sourceLabels: [__meta_kubernetes_pod_ready]
+          regex: "true"
+          action: keep
+      tlsConfig:
+        serverName: order.business.svc.cluster.local
+        ca:
+          secret: {name: enterprise-ca, key: ca.crt}
+        cert:
+          secret: {name: prometheus-scrape-cert, key: tls.crt}
+        keySecret: {name: prometheus-scrape-key, key: tls.key}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: support
+  namespace: observability
+  labels:
+    team: gateway
+spec:
+  namespaceSelector:
+    matchNames: [business]
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: support
+  endpoints:
+    - port: metrics
+      scheme: https
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 10s
+      relabelings:
+        - sourceLabels: [__meta_kubernetes_pod_ready]
+          regex: "true"
+          action: keep
+      tlsConfig:
+        serverName: support.business.svc.cluster.local
+        ca:
+          secret: {name: enterprise-ca, key: ca.crt}
+        cert:
+          secret: {name: prometheus-scrape-cert, key: tls.crt}
+        keySecret: {name: prometheus-scrape-key, key: tls.key}

@@ -1,0 +1,60 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: business
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: gateway
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: gateway
+        app.kubernetes.io/part-of: mcp-gateway
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: gateway
+          image: example.invalid/mcp/gateway:v1
+          args: ["--config=/etc/settings/settings.yaml"]
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          ports:
+            - {name: https, containerPort: 8443}
+            - {name: metrics, containerPort: 9090}
+          readinessProbe:
+            tcpSocket: {port: https}
+            periodSeconds: 3
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: settings, mountPath: /etc/settings, readOnly: true}
+            - {name: mtls, mountPath: /etc/mtls, readOnly: true}
+            - {name: routes, mountPath: /etc/routes, readOnly: true}
+            - {name: internal, mountPath: /etc/internal, readOnly: true}
+            - {name: permissions, mountPath: /etc/permissions, readOnly: true}
+      volumes:
+        - name: settings
+          configMap: {name: gateway-settings}
+        - name: mtls
+          projected:
+            defaultMode: 0440
+            sources:
+              - secret: {name: gateway-tls-cert, items: [{key: tls.crt, path: tls.crt}]}
+              - secret: {name: gateway-tls-key, items: [{key: tls.key, path: tls.key}]}
+              - secret: {name: enterprise-ca, items: [{key: ca.crt, path: ca.crt}]}
+        - name: routes
+          secret: {secretName: gateway-routes, defaultMode: 0440}
+        - name: internal
+          secret: {secretName: gateway-internal-signing, defaultMode: 0440}
+        - name: permissions
+          secret: {secretName: gateway-permissions, defaultMode: 0440}

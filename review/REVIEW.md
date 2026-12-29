@@ -1,0 +1,23 @@
+# Phase 1 design review
+
+Review SPEC.md first. Treat review/routes.yaml, review/permissions.yaml, review/users.example.yaml and review/login.openapi.yaml as the local demo inputs. For Entra, review `entraGroupRoles` in `SPEC.md`. Use [the local demo](../docs/Local-Demo.md) to start the three programs. Compare the acceptance table with [the verification record](../docs/Verification.md).
+
+## Review questions
+
+1. Can a user list or directly call a tool outside the selected group? Does a shared tool keep the correct target and audience?
+2. Does each instance accept only the selected login mode? Check cross-mode rejection, separate internal tokens, owner identity, local account disablement and the mapping from verified Entra groups to local roles.
+3. Do credentials or sensitive values reach other pods, discovery results, logs or responses?
+4. What is the impact of a stale pod during revocation or rotation? Can a connection keep old permissions after its service reloads?
+5. Are retries bounded to the selected operation? Does a GET allow at most three additional attempts? Is duplication possible across tiers?
+6. Does each ready pod have one scrape target? Can only the monitoring identity read metrics? Do retries and sensitive labels affect the results?
+7. Can a reviewer verify each requirement in E01–E18? Identify missing normal cases and gaps between the examples and the text.
+
+For each finding, give the severity, exact section or file, a short example of the impact, and the smallest fix. Separate confirmed problems from assumptions. Keep rate limiting in Phase 2 and a shared SDK on the roadmap. Do not report the absence of those future features as Phase 1 defects.
+
+## Verification scope
+
+The reference test reads the three sample YAML files and uses the actual route and role filters. It checks four lists and sixteen direct call decisions. It does not establish that any network endpoint has been deployed. The password hashes are deliberately placeholders. The reference test does not verify local login, Entra sign-in or group mapping. The separate `TestThreeProcesses` test exercises both modes and the group mapping with a local issuer. Record live test tenant sign-in separately. AD lookup for missing groups is follow-up work.
+
+For E17, compare actual Prometheus scrapes with the per-process counts in [the monitoring guide](../docs/Observability.md). For E18, compare discovered targets with ready replicas before and after scaling. A local collector test alone cannot verify either discovery or scrape authorization.
+
+Run `go test -race -count=1 ./review` in the complete Go source package. The standalone review set contains the design documents and configuration only.

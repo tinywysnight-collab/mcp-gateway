@@ -1,0 +1,30 @@
+# OS and IDE files
+.DS_Store
+.idea/
+.vscode/
+
+# Local MCP client configs and local Minikube runtime scratch outputs
+.mcp.json
+output/minikube/
+
+# Secrets, private keys, tokens, and local environment files
+secret.txt
+*secret*.txt
+*secret*.json
+*credentials*
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+users.yaml
+
+# Go build and test artifacts
+/gateway
+/orders
+/support
+/demo-init
+*.test
+*.out
+coverage.*
