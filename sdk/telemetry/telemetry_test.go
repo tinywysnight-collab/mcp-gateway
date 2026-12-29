@@ -15,6 +15,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	coltrace "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/protobuf/proto"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func TestEndToEndAudit(t *testing.T) {
@@ -134,5 +135,77 @@ func TestEndToEndAudit(t *testing.T) {
 	}
 	if rejected["decision"] != "deny" || rejected["trace_id"] == entry["trace_id"] || rejected["outcome"] != "denied" || rejected["http_status"] != float64(200) || rejected["mcp_error"] != float64(-32001) {
 		t.Fatal("did not log RPC denial")
+	}
+}
+
+func TestMCPResourceTelemetryAndRedaction(t *testing.T) {
+	var out bytes.Buffer
+	mon, err := New(t.Context(), "gateway", &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mon.Shutdown(context.Background())
+
+	srv := mcp.NewServer(&mcp.Implementation{Name: "gateway", Version: "1"}, nil)
+	srv.AddResource(&mcp.Resource{URI: "ui://a2ui/shell.html", Name: "Shell", MIMEType: "text/html"}, func(ctx context.Context, _ *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		a := Current(ctx)
+		a.Operation = "resources/read"
+		a.Decision = "allow"
+		a.Target = "a2ui.internal:8443"
+		a.TargetService = "a2ui"
+		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: "ui://a2ui/shell.html", MIMEType: "text/html", Text: "<html>secret-html-body</html>"}}}, nil
+	})
+	handler := mon.HTTP(false, func(w http.ResponseWriter, r *http.Request, a *Access) {
+		a.Caller = "anonymous"
+		a.ToolGroup = "a2ui"
+		a.Decision = "allow"
+		MCPHandler(srv).ServeHTTP(w, r)
+	})
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "client", Version: "1"}, nil)
+	session, err := client.Connect(t.Context(), &mcp.StreamableClientTransport{Endpoint: ts.URL + "/mcp/a2ui", HTTPClient: ts.Client(), DisableStandaloneSSE: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	if _, err := session.ListResources(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := session.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "ui://a2ui/shell.html"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := session.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "ui://a2ui/private-secret-uri"}); err == nil {
+		t.Fatal("expected unknown resource URI error")
+	}
+
+	raw := out.String()
+	if strings.Contains(raw, "private-secret-uri") || strings.Contains(raw, "secret-html-body") {
+		t.Fatalf("sensitive URI or HTML leaked into telemetry logs: %s", raw)
+	}
+	var sawList, sawRead, sawUnknown bool
+	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatal(err)
+		}
+		if entry["log_type"] != "access" {
+			continue
+		}
+		switch entry["operation"] {
+		case "resources/list":
+			sawList = entry["decision"] == "allow" && entry["outcome"] == "success" && entry["caller"] == "anonymous"
+		case "resources/read":
+			sawRead = entry["decision"] == "allow" && entry["outcome"] == "success" && entry["target"] == "a2ui.internal:8443" && entry["caller"] == "anonymous"
+		case "unmatched":
+			if entry["reason"] == "unknown_resource" && entry["decision"] == "deny" && entry["outcome"] == "denied" {
+				sawUnknown = true
+			}
+		}
+	}
+	if !sawList || !sawRead || !sawUnknown {
+		t.Fatalf("missing resource telemetry records (list=%v read=%v unknown=%v):\n%s", sawList, sawRead, sawUnknown, raw)
 	}
 }

@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en" data-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Backend Service Onboarding · MCP Gateway</title>
+  <link rel="stylesheet" href="assets/doc.css">
+  <script src="assets/doc.js"></script>
+</head>
+<body>
+<main>
+  <h1 data-lang="zh">后端服务接入 MCP Gateway 需求规范</h1>
+  <h1 data-lang="en">Backend service onboarding guide</h1>
+
+  <p data-lang="zh">本规范适用于所有挂载在 <code>mcp-gateway</code> 之后的业务服务与平台 Model Context Protocol（MCP）服务（Go / Node.js / Python 通用）。外部客户端统一通过 Gateway 入口（<code>/mcp/{group}</code> 或 REST 路由）访问，<strong>后端服务不创建对外 Ingress</strong>。</p>
+  <p data-lang="en">This guide applies to every business service and platform Model Context Protocol (MCP) server placed behind <code>mcp-gateway</code> (Go, Node.js, or Python). External clients always enter through the Gateway (<code>/mcp/{group}</code> or REST routes). <strong>Backend services never create their own external Ingress.</strong></p>
+
+  <h2 id="modes">
+    <span data-lang="zh">1. 接入模式选择（二选一）</span>
+    <span data-lang="en">1. Choose an onboarding mode</span>
+  </h2>
+  <ul>
+    <li>
+      <span data-lang="zh"><strong>模式 A｜标准业务服务（默认）</strong>：处理用户业务数据，必须同时校验 <strong>双向 TLS（mTLS）调用方身份 + Gateway 内部用户 JSON Web Token（JWT） + 资源归属</strong>。</span>
+      <span data-lang="en"><strong>Mode A — Standard business service (default):</strong> Handles user data. Must verify <strong>mutual TLS (mTLS) caller identity, the Gateway's internal JSON Web Token (JWT), and record ownership</strong>.</span>
+    </li>
+    <li>
+      <span data-lang="zh"><strong>模式 B｜免用户认证的公共 / 渲染类 MCP（如 <code>a2ui</code>）</strong>：无状态、不含用户隐私数据，仅校验 <strong>mTLS 调用方身份与服务级动作权限</strong>，<strong>不要求</strong> <code>Authorization: Bearer</code> 用户令牌（仅允许挂在 Gateway 显式配置 <code>auth: none</code> 的工具组下）。</span>
+      <span data-lang="en"><strong>Mode B — Anonymous stateless MCP service (such as <code>a2ui</code>):</strong> Stateless with no user data. Verifies <strong>mTLS caller identity and service-level action rules only</strong>, and requires <strong>no</strong> <code>Authorization: Bearer</code> user token. Allowed only in Gateway tool groups explicitly configured with <code>auth: none</code>.</span>
+    </li>
+  </ul>
+
+  <h2 id="mtls">
+    <span data-lang="zh">2. 传输安全与 mTLS 要求</span>
+    <span data-lang="en">2. Transport security and mTLS</span>
+  </h2>
+  <ol>
+    <li>
+      <span data-lang="zh"><strong>监听与 TLS</strong>：业务/MCP 端口监听 <strong>HTTPS <code>:8443</code></strong>（Streamable HTTP MCP 路径建议 <code>/mcp</code>），强制 <code>TLS &gt;= 1.2</code> 并开启客户端证书校验。</span>
+      <span data-lang="en"><strong>HTTPS listener:</strong> Listen on <strong>HTTPS <code>:8443</code></strong> (recommended Streamable HTTP path <code>/mcp</code>) with <code>TLS &gt;= 1.2</code> and mandatory client certificate verification.</span>
+    </li>
+    <li>
+      <span data-lang="zh"><strong>证书挂载与热更新</strong>：从只读目录 <code>/etc/mtls</code> 读取 <code>tls.crt</code>（本服务证书）、<code>tls.key</code>（本服务私钥）、<code>ca.crt</code>（集群共用根证书颁发机构 CA 公钥）。<strong>禁止使用 Kubernetes <code>subPath</code> 挂载</strong>。支持目录监听 + 30 秒定时复查热更新；加载失败时记录错误日志并保留旧证书，启动无有效证书则失败退出。</span>
+      <span data-lang="en"><strong>Certificate mount and hot reload:</strong> Read <code>tls.crt</code>, <code>tls.key</code>, and shared certificate authority (CA) file <code>ca.crt</code> from the read-only directory <code>/etc/mtls</code>. <strong>Never use Kubernetes <code>subPath</code>.</strong> Reload on directory change plus a 30-second check. On reload failure, log an error and keep the previous valid bundle; fail startup if no valid bundle exists.</span>
+    </li>
+    <li>
+      <span data-lang="zh"><strong>调用方鉴权（每次请求、含复用连接）</strong>：仅以已验证客户端证书的 DNS Subject Alternative Name（SAN，精确匹配，禁止模糊包含或信任 HTTP 头）作为调用方身份，读取只读挂载的 <code>/etc/permissions/permissions.yaml</code>（<code>services.&lt;本服务名&gt;</code>），未匹配规则一律拒绝：</span>
+      <span data-lang="en"><strong>Per-request caller checks (including reused connections):</strong> Identify the caller only from the verified client certificate's DNS Subject Alternative Name (SAN) using exact matching (never substring match or HTTP headers). Enforce rules from read-only <code>/etc/permissions/permissions.yaml</code> (under <code>services.&lt;service&gt;</code>), denying by default:</span>
+      <ul>
+        <li><span data-lang="zh"><code>initialize</code>、<code>ping</code>、<code>tools/list</code>、<code>resources/list</code>、<code>GET /openapi.json</code> → 校验 <strong><code>catalog.read</code></strong>（默认放行 <code>gateway.business.svc.cluster.local</code>）。</span><span data-lang="en"><code>initialize</code>, <code>ping</code>, <code>tools/list</code>, <code>resources/list</code>, <code>GET /openapi.json</code> → require <strong><code>catalog.read</code></strong> (granted to <code>gateway.business.svc.cluster.local</code>).</span></li>
+        <li><span data-lang="zh"><code>tools/call</code>、<code>resources/read</code>、业务 REST → 校验对应具体权限（如 <code>a2ui.render</code>、<code>order.read</code>）。<strong><code>catalog.read</code> 绝不能放行业务调用。</strong></span><span data-lang="en"><code>tools/call</code>, <code>resources/read</code>, business REST → require the exact action permission (for example, <code>a2ui.render</code> or <code>order.read</code>). <strong><code>catalog.read</code> must never authorize business calls or resource reads.</strong></span></li>
+        <li><span data-lang="zh"><strong>仅模式 A</strong>：额外从 <code>/etc/jwt/internal.pem</code> 验签 Gateway 内部 JWT（算法、签名、issuer、audience、过期时间、action、operation、resourceID 与用户归属）。</span><span data-lang="en"><strong>Mode A only:</strong> Also verify the Gateway internal JWT using <code>/etc/jwt/internal.pem</code> (algorithm, signature, issuer, audience, expiry, action, operation, resource ID, and record ownership).</span></li>
+      </ul>
+    </li>
+  </ol>
+
+  <h2 id="metadata">
+    <span data-lang="zh">3. MCP / REST 公开元数据要求</span>
+    <span data-lang="en">3. Published MCP and REST metadata</span>
+  </h2>
+  <ul>
+    <li>
+      <span data-lang="zh"><strong>每个 MCP 工具</strong>必须在 <code>tools/list</code> 的 <code>_meta</code> 中声明 <code>_meta["com.example/permission"]</code>（非空、无通配符，上线替换公司反向域名前缀）和 <code>_meta["com.example/retry"]</code>（固定为 <code>{"allowed": false, "maxRetries": 0}</code>）。权限声明须与实际处理函数复用同一份注册定义。若为 MCP Apps，可同时保留 <code>_meta.ui.resourceUri</code>，提供 <code>resources/list</code>、<code>resources/read</code> 及 <code>initialize.instructions</code>。</span>
+      <span data-lang="en"><strong>Every MCP tool</strong> must publish <code>_meta["com.example/permission"]</code> (non-empty, no wildcards; replace <code>com.example</code> with your reverse-domain prefix) and <code>_meta["com.example/retry"]</code> set to <code>{"allowed": false, "maxRetries": 0}</code>. Bind handler authorization and metadata from one registration source. MCP Apps servers may also include <code>_meta.ui.resourceUri</code>, <code>resources/list</code>, <code>resources/read</code>, and <code>initialize.instructions</code>.</span>
+    </li>
+    <li>
+      <span data-lang="zh"><strong>每个 REST 操作</strong>（如提供）通过 <code>GET /openapi.json</code> 暴露已展开的 OpenAPI 3 文档，操作级声明 <code>operationId</code>、<code>x-permission</code>、<code>x-retry</code>（GET 默认 <code>{allowed: true, maxRetries: 3}</code>，其余 <code>{allowed: false, maxRetries: 0}</code>），响应遵循 <a href="API-Responses.html">API 响应规范</a>。</span>
+      <span data-lang="en"><strong>Every REST operation</strong> (if any) must publish a resolved OpenAPI 3 document at <code>GET /openapi.json</code> with operation-level <code>operationId</code>, <code>x-permission</code>, and <code>x-retry</code> (GET defaults to <code>{allowed: true, maxRetries: 3}</code>; other methods use <code>{allowed: false, maxRetries: 0}</code>) and follow the <a href="API-Responses.html">API response guide</a>.</span>
+    </li>
+  </ul>
+
+  <h2 id="observability">
+    <span data-lang="zh">4. 可观测性与日志要求</span>
+    <span data-lang="en">4. Observability and logging</span>
+  </h2>
+  <ul>
+    <li><span data-lang="zh">日志按<strong>单行 JSON</strong> 输出到 stdout，固定字段：<code>time</code>（UTC）、<code>level</code>、<code>service</code>、<code>log_type</code>（<code>access</code> 或 <code>event</code>）、<code>event</code>、<code>msg</code>，属性用 <code>snake_case</code>，耗时和状态码用数字。</span><span data-lang="en">Write one JSON object per line to stdout with UTC <code>time</code>, <code>level</code>, <code>service</code>, <code>log_type</code> (<code>access</code> or <code>event</code>), <code>event</code>, and <code>msg</code>. Use <code>snake_case</code> keys and JSON numbers for status codes and durations.</span></li>
+    <li><span data-lang="zh">验证 mTLS 后延续入站 W3C <code>traceparent</code>；每次请求（含拒绝和失败）均写一条 <code>access</code> 日志，区分 <code>decision</code> 与 <code>outcome</code>。严禁记录私钥、令牌、原始请求头、工具参数或资源正文。</span><span data-lang="en">Continue incoming W3C <code>traceparent</code> headers after verifying mTLS. Emit one <code>access</code> log per request (including denials and errors), separating <code>decision</code> and <code>outcome</code>. Never log private keys, tokens, raw headers, tool arguments, or resource HTML bodies.</span></li>
+    <li><span data-lang="zh">（可选）如需接入 Prometheus，在独立内网端口 <code>:9090</code> 暴露 mTLS <code>/metrics</code> 并校验 <code>metrics.read</code>，不要复用 <code>:8443</code>。</span><span data-lang="en">(Optional) Expose Prometheus metrics on a separate internal port <code>:9090</code> at <code>/metrics</code> over mTLS checking <code>metrics.read</code>. Never serve metrics on <code>:8443</code>.</span></li>
+  </ul>
+
+  <h2 id="k8s">
+    <span data-lang="zh">5. Kubernetes 部署清单要求</span>
+    <span data-lang="en">5. Kubernetes manifests</span>
+  </h2>
+  <p data-lang="zh">不要创建外部 Ingress，只创建 ClusterIP <code>Service</code>（端口 <code>8443</code>，端口名 <code>https</code>），并通过集群已有的 <code>ClusterIssuer/mcp-gateway-ca</code> 签发本服务证书（无需拷贝 Gateway 证书，生成的 Secret 自动含 <code>tls.crt</code>、<code>tls.key</code>、<code>ca.crt</code>）：</p>
+  <p data-lang="en">Create an internal ClusterIP <code>Service</code> on port <code>8443</code> (named <code>https</code>) with no external Ingress. Request the service certificate from the existing cluster <code>ClusterIssuer/mcp-gateway-ca</code>; cert-manager automatically populates <code>tls.crt</code>, <code>tls.key</code>, and shared <code>ca.crt</code> in one Secret:</p>
+<pre><code>apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: &lt;service&gt;-tls
+  namespace: &lt;namespace&gt;
+spec:
+  secretName: &lt;service&gt;-tls
+  duration: 2160h
+  renewBefore: 360h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    encoding: PKCS8
+  dnsNames:
+    - &lt;service&gt;.&lt;namespace&gt;.svc.cluster.local
+    - &lt;service&gt;.internal.company.com
+  usages:
+    - server auth
+    - client auth
+    - digital signature
+    - key encipherment
+  issuerRef:
+    name: mcp-gateway-ca
+    kind: ClusterIssuer
+    group: cert-manager.io</code></pre>
+  <ul>
+    <li><span data-lang="zh"><strong>Deployment 挂载</strong>：整目录只读挂载 <code>&lt;service&gt;-tls</code> → <code>/etc/mtls</code>、<code>gateway-permissions</code> → <code>/etc/permissions</code>（模式 A 额外挂载 <code>internal-jwt-public</code> → <code>/etc/jwt</code>）。</span><span data-lang="en"><strong>Deployment mounts:</strong> Mount <code>&lt;service&gt;-tls</code> at <code>/etc/mtls</code> and <code>gateway-permissions</code> at <code>/etc/permissions</code> read-only without <code>subPath</code> (Mode A also mounts <code>internal-jwt-public</code> at <code>/etc/jwt</code>).</span></li>
+    <li><span data-lang="zh"><strong>NetworkPolicy</strong>：仅放行来自 <code>business</code> 命名空间且标签为 <code>app.kubernetes.io/name: gateway</code> 的 Pod 访问本服务 <code>8443</code> 端口。</span><span data-lang="en"><strong>NetworkPolicy:</strong> Allow ingress to port <code>8443</code> only from pods labeled <code>app.kubernetes.io/name: gateway</code> in namespace <code>business</code>.</span></li>
+  </ul>
+
+  <h2 id="tests">
+    <span data-lang="zh">6. 必须交付的本地独立测试</span>
+    <span data-lang="en">6. Required independent local tests</span>
+  </h2>
+  <ul>
+    <li><span data-lang="zh">无需集群或 CI 即可本地运行，双向比对生产注册表与对外 <code>tools/list</code>（全部分页）/ OpenAPI 文档，检查漏报、多报、空权限、权限不一致与重试策略错误。</span><span data-lang="en">Run locally without a cluster or CI. Compare the live production registry against published <code>tools/list</code> (all pages) and OpenAPI in both directions to catch missing, extra, blank, or mismatched permissions and retry fields.</span></li>
+    <li><span data-lang="zh">反向用例至少覆盖：无客户端证书被拒、非授权 SAN 被拒、仅有 <code>catalog.read</code> 尝试执行 <code>tools/call</code> / <code>resources/read</code> 被拒、缺失或冲突权限元数据导致测试失败。</span><span data-lang="en">Include negative tests: missing client certificate rejected, unauthorized SAN rejected, <code>catalog.read</code>-only caller blocked from <code>tools/call</code> and <code>resources/read</code>, and missing or conflicting permission metadata failing the test.</span></li>
+  </ul>
+
+  <h2 id="handoff">
+    <span data-lang="zh">7. 完成后提交给 Gateway 侧的 5 项接入信息</span>
+    <span data-lang="en">7. Five items to hand off to the Gateway team</span>
+  </h2>
+  <ol>
+    <li><span data-lang="zh"><strong>集群内 Service DNS 与端口</strong>：例如 <code>a2ui.business.svc.cluster.local:8443</code></span><span data-lang="en"><strong>Internal Service DNS and port:</strong> for example <code>a2ui.business.svc.cluster.local:8443</code></span></li>
+    <li><span data-lang="zh"><strong>接入模式</strong>：模式 A（附内部 JWT <code>audience</code>）或模式 B（<code>anonymous: true</code>）</span><span data-lang="en"><strong>Mode:</strong> Mode A (include internal JWT <code>audience</code>) or Mode B (<code>anonymous: true</code>)</span></li>
+    <li><span data-lang="zh"><strong>协议路径</strong>：如 <code>mcp: /mcp</code>（如有 REST 再提供 <code>openapi: /openapi.json</code>）</span><span data-lang="en"><strong>Endpoint paths:</strong> for example <code>mcp: /mcp</code> (plus <code>openapi: /openapi.json</code> if serving REST)</span></li>
+    <li><span data-lang="zh"><strong>工具/路由清单与权限名</strong>：如 <code>render_table_view</code>、<code>render_form_card</code>、<code>render_a2ui</code> → <code>a2ui.render</code>，目标工具组 <code>a2ui</code></span><span data-lang="en"><strong>Tools/routes, permissions, and tool group:</strong> e.g. <code>render_table_view</code>, <code>render_form_card</code>, <code>render_a2ui</code> → <code>a2ui.render</code> in group <code>a2ui</code></span></li>
+    <li><span data-lang="zh"><strong>是否提供 <code>:9090/metrics</code></strong>：是 / 否</span><span data-lang="en"><strong>Prometheus <code>:9090/metrics</code> exposed:</strong> yes / no</span></li>
+  </ol>
+</main>
+</body>
+</html>

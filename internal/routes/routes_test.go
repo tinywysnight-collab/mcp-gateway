@@ -193,3 +193,125 @@ func TestTrustedTargetAndReservedPaths(t *testing.T) {
 		t.Fatal("old routes lost")
 	}
 }
+
+func TestAnonymousGroupsMCPOnlyAndSettings(t *testing.T) {
+	p, err := policy.New("../../review/permissions.yaml", "gateway")
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := `version: v2
+services:
+  order:
+    address: order.business.svc.cluster.local:8443
+    openapi: /openapi.json
+    mcp: /mcp
+  a2ui:
+    address: a2ui.business.svc.cluster.local:8443
+    mcp: /mcp
+    anonymous: true
+routes:
+  - method: GET
+    path: /orders/{orderID}
+    tool: get_order
+    target: order
+    permission: order.read
+  - method: GET
+    path: /orders
+    tool: list_orders
+    target: order
+    permission: order.read
+    descriptionSuffix: "Prefer render_table_view if available."
+  - tool: render_table_view
+    target: a2ui
+    permission: a2ui.render
+  - tool: render_a2ui
+    target: a2ui
+    permission: a2ui.render
+toolGroups:
+  orders: [get_order, list_orders]
+  a2ui: [render_table_view, render_a2ui]
+toolGroupSettings:
+  a2ui:
+    auth: none
+  orders:
+    instructions: "Use A2UI tools when present."
+    descriptionSuffix: "Use A2UI if available."
+`
+	f := filepath.Join(t.TempDir(), "routes.yaml")
+	write := func(s string) {
+		if err := os.WriteFile(f, []byte(s), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(valid)
+	targets := map[string]Target{
+		"order": {Audience: "order-api"},
+		"a2ui":  {Anonymous: true},
+	}
+	g, err := NewWithTargets(f, p, targets)
+	if err != nil {
+		t.Fatalf("expected valid config, got: %v", err)
+	}
+	if !g.IsAnonymousGroup("a2ui") || g.IsAnonymousGroup("orders") || g.IsAnonymousGroup("missing") {
+		t.Fatal("unexpected IsAnonymousGroup result")
+	}
+	anon := g.ForAnonymous()
+	if !anon.HasGroup("a2ui") || anon.HasGroup("orders") {
+		t.Fatal("anonymous view should expose only auth:none groups")
+	}
+	if got := strings.Join(anon.ListTools("a2ui"), ","); got != "render_a2ui,render_table_view" {
+		t.Fatalf("unexpected anonymous tools: %q", got)
+	}
+	if len(anon.ListTools("orders")) != 0 {
+		t.Fatal("anonymous view must not list authenticated group tools")
+	}
+	var a telemetry.Access
+	route, ok := anon.Tool("a2ui", "render_table_view", &a)
+	if !ok || route.Service != "a2ui" || route.Permission != "a2ui.render" || a.Decision != "allow" || a.ToolGroup != "a2ui" {
+		t.Fatalf("expected anonymous tool allowed, got ok=%v route=%+v access=%+v", ok, route, a)
+	}
+	if _, ok := anon.Tool("orders", "get_order", &telemetry.Access{}); ok {
+		t.Fatal("anonymous view must reject authenticated group tools")
+	}
+	if _, ok := anon.HTTP(httptest.NewRequest("GET", "/orders/42", nil), &telemetry.Access{}); ok {
+		t.Fatal("anonymous view must reject REST requests")
+	}
+	authView := g.For(p.Grants([]string{"OrderReader"}, nil))
+	if authView.GroupInstructions("orders") != "Use A2UI tools when present." {
+		t.Fatalf("unexpected group instructions: %q", authView.GroupInstructions("orders"))
+	}
+	if authView.GroupDescriptionSuffix("orders") != "Use A2UI if available." {
+		t.Fatalf("unexpected group descriptionSuffix: %q", authView.GroupDescriptionSuffix("orders"))
+	}
+	listRoute, ok := authView.Tool("orders", "list_orders", &telemetry.Access{})
+	if !ok || authView.EffectiveDescriptionSuffix("orders", listRoute) != "Prefer render_table_view if available." {
+		t.Fatalf("expected route descriptionSuffix precedence, got %q", authView.EffectiveDescriptionSuffix("orders", listRoute))
+	}
+	getRoute, ok := authView.Tool("orders", "get_order", &telemetry.Access{})
+	if !ok || authView.EffectiveDescriptionSuffix("orders", getRoute) != "Use A2UI if available." {
+		t.Fatalf("expected group descriptionSuffix fallback, got %q", authView.EffectiveDescriptionSuffix("orders", getRoute))
+	}
+
+	// Negative cases must fail validation and keep previous valid table.
+	for _, tc := range []struct {
+		name, old, repl string
+	}{
+		{"mix authenticated tool in anonymous group", "a2ui: [render_table_view, render_a2ui]", "a2ui: [render_table_view, get_order]"},
+		{"invalid auth mode", "auth: none", "auth: public"},
+		{"unknown group in toolGroupSettings", "  orders:\n    instructions:", "  ghost:\n    instructions:"},
+		{"anonymous mismatch with gateway target", "    anonymous: true\n", ""},
+		{"anonymous service with REST route", "  - tool: render_table_view\n", "  - method: GET\n    path: /render\n    tool: render_table_view\n"},
+		{"partial REST route", "  - method: GET\n    path: /orders/{orderID}\n", "  - method: GET\n"},
+		{"descriptionSuffix without tool", "    tool: list_orders\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			write(strings.Replace(valid, tc.old, tc.repl, 1))
+			if _, err := g.Reload(); err == nil {
+				t.Fatalf("expected reload error for %s", tc.name)
+			}
+		})
+	}
+	if !g.IsAnonymousGroup("a2ui") {
+		t.Fatal("previous valid routes lost after failed reloads")
+	}
+}

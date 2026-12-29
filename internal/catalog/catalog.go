@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -25,8 +26,9 @@ const (
 )
 
 type (
-	Operation  = sdkcatalog.Operation
-	Operations = sdkcatalog.Operations
+	Operation      = sdkcatalog.Operation
+	Operations     = sdkcatalog.Operations
+	ServiceCatalog = sdkcatalog.ServiceCatalog
 )
 
 func Read(ctx context.Context, c *http.Client, s routes.Service) (Operations, error) {
@@ -35,15 +37,34 @@ func Read(ctx context.Context, c *http.Client, s routes.Service) (Operations, er
 
 // Catalog is local to a Gateway replica. No grants, routes or Secrets are written.
 type Catalog struct {
-	mu      sync.RWMutex
-	entries map[string]Operations
-	sources map[string]routes.Service
+	mu       sync.RWMutex
+	services map[string]ServiceCatalog
+	sources  map[string]routes.Service
 }
 
 func (c *Catalog) ForService(name string) Operations {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return maps.Clone(c.entries[name])
+	return maps.Clone(c.services[name].Operations)
+}
+
+// Service returns the discovered operations, resources and instructions for
+// name when the cached catalog still matches source.
+func (c *Catalog) Service(name string, source routes.Service) (ServiceCatalog, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if known, ok := c.sources[name]; !ok || known != source {
+		return ServiceCatalog{}, false
+	}
+	sc, ok := c.services[name]
+	if !ok {
+		return ServiceCatalog{}, false
+	}
+	return ServiceCatalog{
+		Operations:   maps.Clone(sc.Operations),
+		Resources:    slices.Clone(sc.Resources),
+		Instructions: sc.Instructions,
+	}, true
 }
 
 // Lookup never applies an old catalog to a newly configured service address.
@@ -53,7 +74,7 @@ func (c *Catalog) Lookup(name string, source routes.Service, operation string) (
 	if known, ok := c.sources[name]; !ok || known != source {
 		return Operation{}, false
 	}
-	op, ok := c.entries[name][operation]
+	op, ok := c.services[name].Operations[operation]
 	return op, ok
 }
 
@@ -83,13 +104,13 @@ func (c *Catalog) Refresh(ctx context.Context, services map[string]routes.Servic
 }
 
 func (c *Catalog) discover(ctx context.Context, services map[string]routes.Service, clientFor ClientFor, log *slog.Logger, startup bool) {
-	next := map[string]Operations{}
+	next := map[string]ServiceCatalog{}
 	fetch := func(ctx context.Context, name string, s routes.Service) (transient bool) {
 		client := clientFor(name, s)
 		defer client.CloseIdleConnections()
 		readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		ops, err := sdkcatalog.ReadWithWarn(readCtx, client, sdkcatalog.Endpoint{Address: s.Address, OpenAPI: s.OpenAPI, MCP: s.MCP}, func(operation string) {
+		sc, err := sdkcatalog.ReadServiceWithWarn(readCtx, client, sdkcatalog.Endpoint{Address: s.Address, OpenAPI: s.OpenAPI, MCP: s.MCP}, func(operation string) {
 			log.Warn("retry disabled", "event", "invalid_retry", "component", "catalog", "target", name, "operation", operation)
 		})
 		if err != nil {
@@ -97,7 +118,7 @@ func (c *Catalog) discover(ctx context.Context, services map[string]routes.Servi
 			log.Warn("catalog unavailable", "event", "catalog_unavailable", "component", "catalog", "target", name, "reason", reason)
 			return again
 		}
-		next[name] = ops
+		next[name] = sc
 		return false
 	}
 
@@ -129,11 +150,11 @@ func (c *Catalog) discover(ctx context.Context, services map[string]routes.Servi
 	var available []string
 	c.mu.Lock()
 	for name := range next {
-		if c.entries[name] == nil || c.sources[name] != services[name] {
+		if _, exists := c.services[name]; !exists || c.sources[name] != services[name] {
 			available = append(available, name)
 		}
 	}
-	c.entries = next
+	c.services = next
 	c.sources = maps.Clone(services)
 	c.mu.Unlock()
 	for _, name := range available {
@@ -177,7 +198,7 @@ func (c *Catalog) Run(ctx context.Context, g *routes.Gateway, id *mtls.Manager, 
 func (c *Catalog) RetryFor(service string, route routes.Route) retry.Policy {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	op, ok := c.entries[service][route.Method+" "+route.Path]
+	op, ok := c.services[service].Operations[route.Method+" "+route.Path]
 	if !ok || op.Permission != route.Permission || route.Tool != "" && op.ID != route.Tool || !op.Retry.Valid(route.Method) {
 		return retry.Policy{}
 	}

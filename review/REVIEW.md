@@ -1,6 +1,6 @@
 # Phase 1 design review
 
-Review SPEC.md first. Treat review/routes.yaml, review/permissions.yaml, review/users.example.yaml and review/login.openapi.yaml as the local demo inputs. For Entra, review `entraGroupRoles` in `SPEC.md`. Use [the local demo](../docs/Local-Demo.md) to start the three programs. Compare the acceptance table with [the verification record](../docs/Verification.md).
+Review SPEC.md first. Treat review/routes.yaml, review/permissions.yaml, review/users.example.yaml and review/login.openapi.yaml as the local demo inputs. For Entra, review `entraGroupRoles` in `SPEC.md`. Use [the local demo](../docs/Local-Demo.html) to start the three programs. Compare the acceptance table with [the verification record](../docs/Verification.html).
 
 ## Review questions
 
@@ -18,6 +18,6 @@ For each finding, give the severity, exact section or file, a short example of t
 
 The reference test reads the three sample YAML files and uses the actual route and role filters. It checks four lists and sixteen direct call decisions. It does not establish that any network endpoint has been deployed. The password hashes are deliberately placeholders. The reference test does not verify local login, Entra sign-in or group mapping. The separate `TestThreeProcesses` test exercises both modes and the group mapping with a local issuer. Record live test tenant sign-in separately. AD lookup for missing groups is follow-up work.
 
-For E17, compare actual Prometheus scrapes with the per-process counts in [the monitoring guide](../docs/Observability.md). For E18, compare discovered targets with ready replicas before and after scaling. A local collector test alone cannot verify either discovery or scrape authorization.
+For E17, compare actual Prometheus scrapes with the per-process counts in [the monitoring guide](../docs/Observability.html). For E18, compare discovered targets with ready replicas before and after scaling. A local collector test alone cannot verify either discovery or scrape authorization.
 
 Run `go test -race -count=1 ./review` in the complete Go source package. The standalone review set contains the design documents and configuration only.

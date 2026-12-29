@@ -2,7 +2,7 @@
 
 ## Phase 1 · 同一集群内的首版
 
-**当前状态**　Gateway、Orders 和 Support 已实现，支持本地联调与隔离集群验证。Entra 已用本地测试签发方验证，真实测试租户验收仍待完成。详见[验收记录](docs/Verification.md)。功能和验收条件见 [SPEC.md](SPEC.md)。
+**当前状态**　Gateway、Orders 和 Support 已实现，支持本地联调与隔离集群验证。Entra 已用本地测试签发方验证，真实测试租户验收仍待完成。详见[验收记录](docs/Verification.html)。功能和验收条件见 [SPEC.md](SPEC.md)。
 
 | 范围 | 首版约定 | 上线验收 |
 | --- | --- | --- |

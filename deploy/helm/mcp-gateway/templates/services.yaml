@@ -34,3 +34,20 @@ spec:
     - {name: metrics, port: 9090, targetPort: metrics}
 {{- end }}
 {{- end }}
+{{- if .Values.workloads.a2ui.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: a2ui
+  namespace: {{ .Values.namespaces.business }}
+  labels:
+    app.kubernetes.io/name: a2ui
+    app.kubernetes.io/part-of: mcp-gateway
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: a2ui
+  ports:
+    - {name: https, port: {{ .Values.workloads.a2ui.port }}, targetPort: https}
+{{- end }}

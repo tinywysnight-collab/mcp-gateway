@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="en" data-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Architecture &amp; Request Flows · MCP Gateway</title>
+  <link rel="stylesheet" href="assets/doc.css">
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js" defer></script>
+  <script src="assets/doc.js" defer></script>
+</head>
+<body>
+<main>
+  <h1 data-lang="zh">MCP Gateway 架构与请求流程</h1>
+  <h1 data-lang="en">MCP Gateway architecture and request flows</h1>
+
+  <p data-lang="zh">首版运行在同一个 Kubernetes 集群内。同一份 Gateway 二进制同时支持本地账号与 Microsoft Entra ID，每个实例启动时只显式选择一种模式。两种模式都统一承载 HTTP API（REST）和 Model Context Protocol（MCP）工具。</p>
+  <p data-lang="en">Phase 1 runs in one Kubernetes cluster. The same Gateway build accepts local accounts or Microsoft Entra ID. Use exactly one startup flag per instance. Both modes serve HTTP APIs (REST) and Model Context Protocol (MCP) tools.</p>
+
+  <h2 id="section-1">
+    <span data-lang="zh">1. Gateway 如何验证用户</span>
+    <span data-lang="en">1. How the Gateway checks the user</span>
+  </h2>
+  <p data-lang="zh">认证模式在 Gateway 接收流量前由运维通过启动参数固定，客户端无法切换。认证失败立即拒绝，绝不回退到另一种模式。</p>
+  <p data-lang="en">The operator selects the mode before the Gateway accepts traffic. The client cannot switch it. On failure, the request stops. The Gateway never retries authentication in the other mode.</p>
+
+  <div class="mermaid-wrap"><pre class="mermaid">flowchart TD
+    C["Client sends a bearer token"] --&gt; M{"Mode set at startup"}
+    M --&gt;|"--auth-mode=local"| L["Verify local token and read current account"]
+    M --&gt;|"--auth-mode=entra"| E["Verify Entra user token for this Gateway"]
+    L --&gt; A["Read local roles from users.yaml"]
+    E --&gt; B["Map verified AD groups to local roles"]
+    A --&gt; P["Check permissions, route and MCP tool group"]
+    B --&gt; P
+    P --&gt; D{"Allowed?"}
+    D --&gt;|No| X["Stop before any business call"]
+    D --&gt;|Yes| G["Sign a scoped internal user token"]
+    G --&gt;|mTLS| O["Orders or Support checks caller and owner"]</pre></div>
+
+  <p data-lang="zh"><strong>本地模式：</strong>客户端调用 <code>POST /auth/login</code> 获取短期令牌，每次请求按账号当前状态与角色授权，不依赖 Entra。</p>
+  <p data-lang="en"><strong>Local mode.</strong> The client first calls <code>POST /auth/login</code>. The Gateway verifies the password and returns a short-lived token. Each request uses the current account and roles. This mode works without Entra.</p>
+
+  <p data-lang="zh"><strong>Entra 模式：</strong>用户通过 Entra 登录，Gateway 校验面向本 API 的访问令牌，按 <code>permissions.yaml</code> 的 <code>entraGroupRoles</code> 将已验证 Active Directory（AD）组映射为本地角色。空组列表、缺失或超限组信息均不授予权限，也不发起目录补查。</p>
+  <p data-lang="en"><strong>Entra mode.</strong> The client signs in with Entra. The Gateway checks an access token for its own API. It maps Active Directory (AD) group values from <code>groups</code> using the tenant's <code>entraGroupRoles</code> in <code>permissions.yaml</code>. An empty, missing or incomplete group list grants no roles in Phase 1.</p>
+
+  <p data-lang="zh"><strong>服务间调用：</strong>双向 TLS（mTLS）校验双方证书，短期内部 JSON Web Token（JWT）绑定批准的操作、资源范围与原始用户主键（本地模式 <code>local + account ID</code>，Entra 模式 <code>tid + oid</code>），业务服务绝不收到客户端入口令牌。</p>
+  <p data-lang="en"><strong>Service calls.</strong> Mutual TLS (mTLS) checks both peers' certificates. A JSON Web Token (JWT) carries the approved operation, record scope and verified user. The user key is <code>local</code> and the account ID in local mode, or the tenant and user object IDs in Entra mode. The service never receives the client token.</p>
+
+  <p data-lang="zh"><strong>匿名 MCP 工具组：</strong>默认所有 REST 路由和 MCP 工具组均需登录。运维可在 <code>routes.yaml</code> 为无状态 MCP 组显式配置 <code>auth: none</code>（如 <code>a2ui</code>）；配置校验会拒绝把任何非匿名业务服务混入匿名组。匿名组到上游仍走 mTLS、正常输出 <code>caller: "anonymous"</code> 访问日志，并在 OAuth 受保护资源发现路径返回 HTTP 404（详见第 10 节）。</p>
+  <p data-lang="en"><strong>Anonymous MCP groups.</strong> Every REST route and MCP group requires a signed-in user by default. An operator may mark a stateless MCP group with <code>auth: none</code> in <code>routes.yaml</code> (for example, <code>a2ui</code>). Validation rejects any <code>auth: none</code> group that includes a user-authenticated service. Anonymous groups still use mTLS to the upstream service, emit access logs with <code>caller: "anonymous"</code>, and return HTTP 404 on OAuth protected-resource discovery so clients do not prompt for login. See Section 10.</p>
+
+  <div class="mermaid-wrap"><pre class="mermaid">flowchart TD
+    A["AWS Secrets Manager"] --&gt; E["External Secrets Operator"]
+    E --&gt; K["Kubernetes Secrets"]
+    K --&gt; T["Three TLS files per service"]
+    K --&gt; F["JWT public key file at launch"]
+    K --&gt; D["routes.yaml for the Gateway only"]
+    K --&gt; U["users.yaml and local signing key for local mode only"]
+    K --&gt; P["One shared permissions.yaml file"]
+    P --&gt; R["Each service checks its own rules"]
+    T --&gt; M["Local mTLS checks"]
+    F --&gt; V["Local JWT checks"]
+    H["Optional HTTPS key source"] -.-&gt; V</pre></div>
+
+  <p data-lang="zh">每个服务持有独立私钥，仅 Gateway 持有内部 JWT 签名私钥。证书服务名保存在 Subject Alternative Name（SAN）DNS 字段，由共用证书颁发机构（CA）签发，服务在本地完成全部校验，不调用 Kubernetes API。</p>
+  <p data-lang="en">Each service has its own private key. Only the Gateway holds the internal JWT signing key. Entra keeps its own signing keys. The service name in a certificate is a DNS name in the Subject Alternative Name (SAN) field. A CA is a certificate authority. Services check requests locally, without calling the Kubernetes API.</p>
+
+  <h2 id="section-2">
+    <span data-lang="zh">2. Gateway 如何自动发现权限与 MCP 元数据</span>
+    <span data-lang="en">2. How the Gateway finds required permissions</span>
+  </h2>
+  <p data-lang="zh">Gateway 在启动时及默认每分钟通过 mTLS 读取已配置服务的 OpenAPI 文档和全部 <code>tools/list</code> 分页，从不执行工具本身。当上游 MCP 服务声明 <code>resources</code> 能力或 <code>instructions</code>（例如 MCP Apps UI 渲染器）时，发现流程还会拉取全部 <code>resources/list</code> 分页和服务端 <code>instructions</code>，并完整保留 <code>_meta.ui.resourceUri</code> 等扩展字段。</p>
+  <p data-lang="en">The Gateway reads API documents and all pages of <code>tools/list</code> at startup and once a minute over mTLS. It never runs a tool to learn its permissions. When an MCP server advertises resources capability or server <code>instructions</code> (for example, an MCP Apps User Interface (UI) renderer), discovery also reads all pages of <code>resources/list</code> and records the server instructions while keeping extra tool metadata such as <code>_meta.ui.resourceUri</code>.</p>
+
+  <div class="mermaid-wrap"><pre class="mermaid">sequenceDiagram
+    autonumber
+    participant P0 as Route file
+    participant P1 as Gateway
+    participant P2 as Order REST API
+    participant P3 as Order MCP server
+    participant P4 as Local catalog
+    P1-&gt;&gt;P0: Read service addresses and paths
+    P0--&gt;&gt;P1: Return the Order endpoints
+    P1-&gt;&gt;P2: Get /openapi.json over mTLS
+    P2--&gt;&gt;P1: GET /orders/{orderID} requires order.read
+    P1-&gt;&gt;P3: Request all pages of tools/list over mTLS
+    P3--&gt;&gt;P1: The get_order tool requires order.read
+    Note over P1: Check that every listed operation names a permission
+    P1-&gt;&gt;P4: Record both operations under order.read
+    Note over P1: Keep the configured routes and grants unchanged</pre></div>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th><span data-lang="zh">来源</span><span data-lang="en">Source</span></th>
+          <th><span data-lang="zh">操作</span><span data-lang="en">Operation</span></th>
+          <th><span data-lang="zh">团队约定字段</span><span data-lang="en">Team field</span></th>
+          <th><span data-lang="zh">示例权限</span><span data-lang="en">Required permission</span></th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>OpenAPI</td><td><code>GET /orders/{orderID}</code></td><td><code>x-permission</code></td><td><code>order.read</code></td></tr>
+        <tr><td>MCP <code>tools/list</code></td><td><code>get_order</code></td><td><code>_meta["com.example/permission"]</code></td><td><code>order.read</code></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p data-lang="zh">REST 操作同时声明 <code>x-retry</code>（GET 默认允许重试 3 次），MCP 工具声明 <code>_meta["com.example/retry"]</code>（固定关闭重试）。<code>catalog.read</code> 仅允许发现目录，绝不能执行业务工具。每个服务都必须自带本地独立元数据测试进行双向校验。</p>
+  <p data-lang="en">REST operations also publish <code>x-retry</code> (GET allows three retries by default). Each MCP tool publishes <code>com.example/retry</code> with retries disabled. <code>catalog.read</code> allows catalog discovery only and never runs business tools. Each service maintains an independent local metadata test comparing live registrations against published catalogs.</p>
+
+  <h2 id="section-3">
+    <span data-lang="zh">3. 用户查询订单 42（多跳内部调用示意）</span>
+    <span data-lang="en">3. How a user checks order 42</span>
+  </h2>
+  <p data-lang="zh">以下多跳示例展示 Order、Inventory 与 Logistics 协作流程；每跳更换直连调用方证书，但传递同一已验证用户与订单范围 JWT。</p>
+  <p data-lang="en">This multi-hop example illustrates Order, Inventory, and Logistics. The caller certificate changes at each step while the verified user and order scope remain bound in the internal JWT.</p>
+  <div class="mermaid-wrap"><pre class="mermaid">sequenceDiagram
+    autonumber
+    participant P0 as Client
+    participant P1 as Gateway
+    participant P2 as Order
+    participant P3 as Inventory
+    participant P4 as Logistics
+    P0-&gt;&gt;P1: Get order 42 with the selected mode's access token
+    Note over P1: Verify the user, resolve roles and require order.read
+    Note over P1: Sign a short-lived JWT for order 42
+    P1-&gt;&gt;P2: Read order 42 over mTLS with the JWT
+    Note over P2: Check Gateway's access, the JWT and the order owner
+    P2-&gt;&gt;P3: Find items for order 42 over mTLS with the same JWT
+    Note over P3: Check Order's access and the JWT. Find shipment L9.
+    P3-&gt;&gt;P4: Track L9 over mTLS with the same JWT
+    Note over P4: Check Inventory's access, the JWT and the order for L9
+    P4--&gt;&gt;P3: Return delivery status
+    P3--&gt;&gt;P2: Return items and delivery status
+    P2--&gt;&gt;P1: Return allowed order details
+    P1--&gt;&gt;P0: Show the order status</pre></div>
+
+  <h2 id="section-4">
+    <span data-lang="zh">4. 定时任务读取库存快照（独立任务身份）</span>
+    <span data-lang="en">4. How the order job reads a stock snapshot</span>
+  </h2>
+  <p data-lang="zh">定时任务使用独立证书访问专用快照接口，不需要用户 JWT；普通用户请求缺令牌时绝不能回退到任务策略。</p>
+  <p data-lang="en">The scheduled job uses a separate certificate and needs no user token. A user request with a missing token must never fall back to the job policy.</p>
+  <div class="mermaid-wrap"><pre class="mermaid">sequenceDiagram
+    autonumber
+    participant P0 as Scheduler
+    participant P1 as Order job
+    participant P2 as Inventory
+    participant P3 as Stock records
+    P0-&gt;&gt;P1: Start the scheduled job
+    Note over P1: Load the job certificate, private key and trusted CA file
+    P1-&gt;&gt;P2: Request the stock snapshot over mTLS
+    Note over P2: Check the job certificate and its exact service name
+    Note over P2: Allow this job to read the snapshot only
+    P2-&gt;&gt;P3: Read the fields needed for the report
+    P3--&gt;&gt;P2: Return the stock counts
+    P2--&gt;&gt;P1: Return the snapshot
+    Note over P1: Record the result and exit</pre></div>
+
+  <h2 id="section-5">
+    <span data-lang="zh">5. 跨订单越权拦截（运单 L9 归属订单 77）</span>
+    <span data-lang="en">5. Why shipment L9 is blocked</span>
+  </h2>
+  <p data-lang="zh">即便 Inventory 误将订单 42 关联到运单 L9，Logistics 仍会核对运单真实归属订单 77 与内部 JWT 里的订单 42 不一致，直接返回 403 且不泄露运单数据。</p>
+  <p data-lang="en">Even if Inventory links order 42 to shipment L9 by mistake, Logistics sees L9 belongs to order 77 while the JWT only covers order 42, and returns 403 Forbidden with no shipment data.</p>
+  <div class="mermaid-wrap"><pre class="mermaid">sequenceDiagram
+    autonumber
+    participant P0 as Client
+    participant P1 as Gateway
+    participant P2 as Order
+    participant P3 as Inventory
+    participant P4 as Logistics
+    P0-&gt;&gt;P1: Ask for order 42
+    P1-&gt;&gt;P2: Send the signed JWT for order 42
+    P2-&gt;&gt;P3: Find the items for order 42
+    P3-&gt;&gt;P4: Request shipment L9 with the same JWT
+    Note over P4: The caller and token are valid
+    Note over P4: L9 belongs to order 77. The token only covers order 42.
+    P4--&gt;&gt;P3: 403 Forbidden. Return no shipment data.
+    P3--&gt;&gt;P2: Stop and return the error
+    P2--&gt;&gt;P1: Return access denied
+    P1--&gt;&gt;P0: Show a generic error</pre></div>
+
+  <h2 id="section-6">
+    <span data-lang="zh">6. Pod 证书三文件热更新</span>
+    <span data-lang="en">6. How a pod loads a new certificate</span>
+  </h2>
+  <p data-lang="zh">整目录挂载（不用 <code>subPath</code>），监听目录变更并每 30 秒复查。证书、私钥和 CA 必须成套校验通过后才在内存中原子切换，用于新连接。</p>
+  <p data-lang="en">Mount the directory without <code>subPath</code>. Watch directory changes and recheck every 30 seconds. Switch certificate, key and CA in memory together only after full validation.</p>
+  <div class="mermaid-wrap"><pre class="mermaid">sequenceDiagram
+    autonumber
+    participant P0 as Team
+    participant P1 as Secrets Manager
+    participant P2 as Operator
+    participant P3 as Pod volume
+    participant P4 as Service
+    P0-&gt;&gt;P1: Publish the updated certificate and key
+    P2-&gt;&gt;P1: Read the latest values on a schedule
+    P1--&gt;&gt;P2: Return the current versions
+    P2-&gt;&gt;P3: Update Kubernetes Secrets. Kubelet refreshes the files.
+    P3-&gt;&gt;P4: A directory change triggers a reload
+    Note over P4: Read the certificate chain, private key and trusted CA file
+    Note over P4: If the key does not match, keep the valid set and wait
+    P3-&gt;&gt;P4: The matching file arrives
+    Note over P4: Check the key, chain, service names, dates and TLS roles
+    Note over P4: Switch all three in memory at once
+    Note over P4: Use the new files for new connections</pre></div>
+
+  <h2 id="section-7">
+    <span data-lang="zh">7. 业务服务如何获取内部 JWT 验签公钥</span>
+    <span data-lang="en">7. Where each service gets the public key</span>
+  </h2>
+  <p data-lang="zh">首发从挂载文件读取 PEM 或 JSON Web Key Set（JWKS），也支持切换为 HTTPS 端点每 5 分钟刷新；轮换期间在 JWKS 中同时发布新旧公钥即可平滑过渡。</p>
+  <p data-lang="en">Services load a PEM or JSON Web Key Set (JWKS) from a mounted file at launch or optionally refresh over HTTPS every five minutes. Publish both old and new keys during rotation.</p>
+  <div class="mermaid-wrap"><pre class="mermaid">sequenceDiagram
+    autonumber
+    participant P0 as Mounted file
+    participant P1 as HTTPS endpoint
+    participant P2 as Service
+    participant P3 as Request handler
+    Note over P0,P3: A / FILE MODE AT LAUNCH
+    P2-&gt;&gt;P0: Read the public key when the service starts
+    P0--&gt;&gt;P2: Return a PEM public key or a JWKS file
+    Note over P2: Watch the folder and check again every 30 seconds
+    Note over P0,P3: B / HTTPS MODE IF CONFIGURED
+    P2-&gt;&gt;P1: Fetch keys on startup and every five minutes
+    P1--&gt;&gt;P2: Return the public key or key set over HTTPS
+    Note over P0,P3: BOTH MODES / REQUEST CHECKS
+    P3-&gt;&gt;P2: Check the JWT using the key ID in its header
+    Note over P2: Check signature, issuer, audience and expiry locally
+    P2--&gt;&gt;P3: Return the verified user details or reject the token
+    Note over P3: Check the user's access to this resource</pre></div>
+
+  <h2 id="section-8">
+    <span data-lang="zh">8. 单一 <code>permissions.yaml</code> 跨服务撤权</span>
+    <span data-lang="en">8. How one file controls access across services</span>
+  </h2>
+  <p data-lang="zh">Gateway 团队统一维护 <code>permissions.yaml</code>，各服务只读挂载并热加载自己的规则段。新版本生效后，即便在复用连接上的下一次请求也会立即拒绝。</p>
+  <p data-lang="en">The Gateway team manages <code>permissions.yaml</code>. Each service mounts it read-only and checks its own section on every request, including reused connections.</p>
+  <div class="mermaid-wrap"><pre class="mermaid">sequenceDiagram
+    autonumber
+    participant P0 as Gateway team
+    participant P1 as Secrets Manager
+    participant P2 as Operator
+    participant P3 as Inventory
+    participant P4 as Order
+    P4-&gt;&gt;P3: Read stock for order 42
+    P3--&gt;&gt;P4: Policy v1 allows the request. Return 200.
+    P0-&gt;&gt;P1: Publish v2 without the inventory.read rule for Order
+    P2-&gt;&gt;P1: Check for an update
+    P1--&gt;&gt;P2: Return permissions.yaml v2
+    P2-&gt;&gt;P3: Update the Secret. Kubernetes refreshes the file.
+    Note over P3: Check the file and load the Inventory rules for v2
+    P4-&gt;&gt;P3: Try again on the same connection
+    Note over P3: Order no longer has permission to read stock
+    P3--&gt;&gt;P4: Return 403 Forbidden</pre></div>
+
+  <h2 id="section-9">
+    <span data-lang="zh">9. 跨服务追踪与 Prometheus 指标抓取</span>
+    <span data-lang="en">9. End-to-end audit tracing and Prometheus scraping</span>
+  </h2>
+  <p data-lang="zh">访问日志通过 <code>trace_id</code> 串联 Gateway 与下游每一跳，并完整保留（不跟随采样丢弃）；Prometheus Operator 通过 ServiceMonitor 经 mTLS 拉取各副本私有 <code>:9090/metrics</code> 端口。</p>
+  <p data-lang="en">Access logs correlate every hop by <code>trace_id</code> without trace sampling loss. Prometheus Operator configures mTLS scraping of each ready pod's private <code>:9090/metrics</code> port via ServiceMonitor resources.</p>
+
+  <div class="mermaid-wrap"><pre class="mermaid">sequenceDiagram
+    autonumber
+    participant P0 as Client
+    participant P1 as Gateway
+    participant P2 as Order
+    participant P3 as Access logs
+    participant P4 as OpenTelemetry Collector
+    P0-&gt;&gt;P1: GET /orders/42
+    Note over P1: Verify the user and check order.read
+    P1-&gt;&gt;P2: Send the user JWT and trace context over mTLS
+    Note over P2: Check the caller and the order owner
+    P2-&gt;&gt;P3: Log user u-17, caller Gateway, order 42 and result
+    P2--&gt;&gt;P1: Return the order and the trace ID
+    P1-&gt;&gt;P3: Log the user, client app, target, decision and result
+    P1--&gt;&gt;P0: Return the order with meta.traceId
+    P1-&gt;&gt;P4: Export the Gateway span
+    P2-&gt;&gt;P4: Export the Order span</pre></div>
+
+  <div class="mermaid-wrap"><pre class="mermaid">flowchart TD
+    M["ServiceMonitor per workload"] --&gt;|Select Services by label| S["Internal Services with a metrics port"]
+    M --&gt; O["Prometheus Operator"]
+    O --&gt;|Configure discovery| P["Prometheus"]
+    S -.-&gt;|Identify pod endpoints| P
+    P --&gt;|GET /metrics over mTLS| A["Gateway replica 1"]
+    P --&gt;|GET /metrics over mTLS| B["Gateway replica 2"]
+    P --&gt;|GET /metrics over mTLS| C["Orders"]
+    P --&gt;|GET /metrics over mTLS| D["Support"]</pre></div>
+
+  <h2 id="section-10">
+    <span data-lang="zh">10. MCP Apps 与免认证 UI 渲染器（如 A2UI）</span>
+    <span data-lang="en">10. How MCP Apps and anonymous UI renderers work</span>
+  </h2>
+  <p data-lang="zh">无状态 UI 渲染器（如 <code>a2ui</code>）作为集群内 ClusterIP Service 运行在 Gateway 之后，不创建独立 Ingress。客户端通过与 <code>/mcp/orders</code>、<code>/mcp/support</code> 相同的 Gateway 入口访问 <code>/mcp/a2ui</code>。</p>
+  <p data-lang="en">A stateless UI renderer such as <code>a2ui</code> runs as an internal ClusterIP Service behind the Gateway with no separate Ingress. Clients reach it at <code>/mcp/a2ui</code> through the same Gateway entry point used for <code>/mcp/orders</code> and <code>/mcp/support</code>.</p>
+
+  <div class="mermaid-wrap"><pre class="mermaid">sequenceDiagram
+    autonumber
+    participant P0 as MCP Client (Copilot)
+    participant P1 as Gateway
+    participant P2 as Orders (mTLS + JWT)
+    participant P3 as A2UI Renderer (mTLS only)
+    P0-&gt;&gt;P1: Initialize /mcp/orders with user token
+    P1--&gt;&gt;P0: Return Orders tools, merged instructions and optional description hints
+    P0-&gt;&gt;P1: Call list_orders with user token
+    P1-&gt;&gt;P2: Forward list_orders over mTLS with scoped user JWT
+    P2--&gt;&gt;P1: Return order records for this user
+    P1--&gt;&gt;P0: Return order JSON
+    P0-&gt;&gt;P1: Call render_table_view on /mcp/a2ui (no user token)
+    Note over P1: a2ui group has auth: none. Skip user JWT. Keep trace and audit log.
+    P1-&gt;&gt;P3: Forward tools/call over mTLS (no Authorization header)
+    Note over P3: Check Gateway client cert SAN and a2ui.render rule
+    P3--&gt;&gt;P1: Return text summary and structuredContent.a2ui
+    P1--&gt;&gt;P0: Preserve native structuredContent and _meta.ui
+    P0-&gt;&gt;P1: Call resources/read for ui://company-a2ui/shell.html on /mcp/a2ui
+    P1-&gt;&gt;P3: Proxy resources/read over mTLS
+    P3--&gt;&gt;P1: Return HTML UI shell and Content Security Policy (CSP) metadata
+    P1--&gt;&gt;P0: Deliver UI shell to render interactive card</pre></div>
+
+  <ul>
+    <li><span data-lang="zh"><strong>禁止混装</strong>：<code>auth: none</code> 分组只能包含在 Gateway <code>targets</code> 和 <code>routes.yaml</code> 中同时标记 <code>anonymous: true</code> 的服务，且匿名服务不能暴露 REST 路由。</span><span data-lang="en"><strong>No mixed groups:</strong> An <code>auth: none</code> group may only reference services marked <code>anonymous: true</code> in both Gateway <code>targets</code> and <code>routes.yaml</code>. Anonymous services cannot expose REST routes.</span></li>
+    <li><span data-lang="zh"><strong>免 OAuth 弹窗</strong>：<code>/.well-known/oauth-protected-resource/mcp/a2ui</code> 返回 HTTP 404，其余业务组继续返回 OAuth 元数据与 401 质询。</span><span data-lang="en"><strong>No OAuth prompt:</strong> <code>/.well-known/oauth-protected-resource/mcp/a2ui</code> returns HTTP 404 while protected groups continue to return OAuth metadata and HTTP 401 challenges.</span></li>
+    <li><span data-lang="zh"><strong>按组隔离资源与指令合成</strong>：<code>resources/list</code> 和 <code>resources/read</code> 仅暴露当前分组有可见工具的服务资源（<code>/mcp/orders</code> 看不到 <code>a2ui</code> 资源）；Gateway 自动合并上游与 <code>toolGroupSettings.&lt;group&gt;.instructions</code>，并可按路由或分组浅拷贝追加 <code>descriptionSuffix</code>。</span><span data-lang="en"><strong>Group-scoped resources and instructions:</strong> <code>resources/list</code> and <code>resources/read</code> expose only resources from services with at least one visible tool in the active group. Gateway merges upstream and <code>toolGroupSettings.&lt;group&gt;.instructions</code> and optionally appends <code>descriptionSuffix</code> without mutating the cached catalog.</span></li>
+    <li><span data-lang="zh"><strong>安全日志</strong>：匿名请求记录 <code>caller: "anonymous"</code>、空用户字段和共享 <code>trace_id</code>；未知资源 URI 与 HTML 正文严禁写入日志、Span 或指标。</span><span data-lang="en"><strong>Safe logging:</strong> Anonymous requests log <code>caller: "anonymous"</code> with empty user fields and a shared <code>trace_id</code>. Unknown resource URIs and HTML payloads never appear in logs, spans or metrics.</span></li>
+  </ul>
+</main>
+</body>
+</html>

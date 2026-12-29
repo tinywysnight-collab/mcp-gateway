@@ -82,7 +82,8 @@ type Entra struct {
 }
 
 type Target struct {
-	Audience string
+	Audience  string
+	Anonymous bool `yaml:"anonymous,omitempty"`
 	// ServerName pins the service's DNS identity for loopback demos.
 	ServerName string `yaml:"serverName"`
 }
@@ -154,7 +155,16 @@ func GatewayArgs(args []string) (Gateway, error) {
 		return c, sdkconfig.Invalid("internal_signer", "separate TLS and signing keys required")
 	}
 	for name, t := range c.Targets {
-		if name == "" || strings.TrimSpace(t.Audience) == "" {
+		if name == "" {
+			return c, sdkconfig.Invalid("targets", "target name required")
+		}
+		if t.Anonymous {
+			if strings.TrimSpace(t.Audience) != "" {
+				return c, sdkconfig.Invalid("targets", "anonymous target must not set audience")
+			}
+			continue
+		}
+		if strings.TrimSpace(t.Audience) == "" {
 			return c, sdkconfig.Invalid("targets", "target audience required")
 		}
 	}

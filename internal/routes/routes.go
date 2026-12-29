@@ -23,42 +23,72 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-type Service struct{ Address, OpenAPI, MCP string }
+type Service struct {
+	Address, OpenAPI, MCP string
+	Anonymous             bool `yaml:"anonymous,omitempty"`
+}
+
+type Target struct {
+	Audience  string
+	Anonymous bool
+}
 
 type Route struct {
 	Method, Path, Tool, Target, Permission string
 	IncludeLogin                           bool   `yaml:"includeLogin,omitempty"`
 	LoginPrefixedID                        string `yaml:"loginPrefixedID,omitempty"`
+	DescriptionSuffix                      string `yaml:"descriptionSuffix,omitempty"`
 	Service                                string `yaml:"-"`
 }
+
+type ToolGroupSettings struct {
+	Auth              string `yaml:"auth,omitempty"`
+	Instructions      string `yaml:"instructions,omitempty"`
+	DescriptionSuffix string `yaml:"descriptionSuffix,omitempty"`
+}
+
 type table struct {
-	version     string
-	raw         []byte
-	mux         *http.ServeMux
-	http, tools map[string]Route
-	services    map[string]Service
-	groups      map[string][]string
+	version       string
+	raw           []byte
+	mux           *http.ServeMux
+	http, tools   map[string]Route
+	services      map[string]Service
+	groups        map[string][]string
+	groupSettings map[string]ToolGroupSettings
 }
 
 type Gateway struct {
 	file        string
 	permissions *policy.Store
-	audiences   map[string]string
+	targets     map[string]Target
 	mu          sync.Mutex
 	current     atomic.Pointer[table]
 }
 
 func New(file string, permissions *policy.Store) (*Gateway, error) {
-	return NewWithAudiences(file, permissions, nil)
+	return NewWithTargets(file, permissions, nil)
 }
 
 // NewWithAudiences checks each target against the operator's trusted settings at
 // startup and on every reload. A nil map is for metadata-only callers.
 func NewWithAudiences(file string, permissions *policy.Store, audiences map[string]string) (*Gateway, error) {
+	var targets map[string]Target
+	if audiences != nil {
+		targets = make(map[string]Target, len(audiences))
+		for name, aud := range audiences {
+			targets[name] = Target{Audience: aud}
+		}
+	}
+	return NewWithTargets(file, permissions, targets)
+}
+
+// NewWithTargets validates configured services against operator target settings
+// (audience and anonymous mode) at startup and on every reload.
+func NewWithTargets(file string, permissions *policy.Store, targets map[string]Target) (*Gateway, error) {
 	if permissions == nil {
 		return nil, errors.New("permissions required")
 	}
-	g := &Gateway{file: file, permissions: permissions, audiences: maps.Clone(audiences)}
+	g := &Gateway{file: file, permissions: permissions, targets: maps.Clone(targets)}
 	if _, err := g.Reload(); err != nil {
 		return nil, err
 	}
@@ -87,23 +117,41 @@ func (g *Gateway) Reload() (bool, error) {
 		return false, nil
 	}
 	var doc struct {
-		Version  string
-		Services map[string]Service
-		Routes   []Route
-		Groups   map[string][]string `yaml:"toolGroups"`
+		Version       string
+		Services      map[string]Service
+		Routes        []Route
+		Groups        map[string][]string          `yaml:"toolGroups"`
+		GroupSettings map[string]ToolGroupSettings `yaml:"toolGroupSettings"`
 	}
 	d := yaml.NewDecoder(bytes.NewReader(b))
 	d.KnownFields(true)
 	if d.Decode(&doc) != nil || d.Decode(new(any)) != io.EOF || doc.Version == "" || doc.Routes == nil {
 		return false, errors.New("expected a version and a list of routes")
 	}
-	t := &table{version: doc.Version, raw: b, mux: http.NewServeMux(), http: map[string]Route{}, tools: map[string]Route{}, services: doc.Services}
+	t := &table{
+		version:       doc.Version,
+		raw:           b,
+		mux:           http.NewServeMux(),
+		http:          map[string]Route{},
+		tools:         map[string]Route{},
+		services:      doc.Services,
+		groupSettings: map[string]ToolGroupSettings{},
+	}
 	if doc.Services == nil {
 		return false, errors.New("missing service addresses")
 	}
 	for name, svc := range doc.Services {
-		if g.audiences != nil && strings.TrimSpace(g.audiences[name]) == "" {
-			return false, errors.New("unmapped service audience")
+		if g.targets != nil {
+			target, ok := g.targets[name]
+			if !ok {
+				return false, errors.New("unmapped service audience")
+			}
+			if svc.Anonymous != target.Anonymous {
+				return false, errors.New("service anonymous mode does not match gateway target")
+			}
+			if !svc.Anonymous && strings.TrimSpace(target.Audience) == "" {
+				return false, errors.New("unmapped service audience")
+			}
 		}
 		addr := svc.Address
 		for _, path := range []string{svc.OpenAPI, svc.MCP} {
@@ -117,25 +165,49 @@ func (g *Gateway) Reload() (bool, error) {
 		}
 	}
 	for _, r := range doc.Routes {
-		if field := r.LoginPrefixedID; field != "" {
-			if r.Tool == "" || strings.ContainsAny(field, " /{}\t\n\r") ||
-				(strings.Contains(r.Path, "{") && !strings.Contains(r.Path, "{"+field+"}")) {
-				return false, errors.New("loginPrefixedID requires a tool and a matching ID field")
-			}
-		}
-		if strings.ContainsAny(r.Permission, "* \t\r\n") || r.Permission == "auth.login" || r.Permission == "catalog.read" || r.Permission == "metrics.read" || r.Path == "/auth/login" || r.Path == "/metrics" || r.Path == "/mcp" || strings.HasPrefix(r.Path, "/mcp/") {
+		if strings.ContainsAny(r.Permission, "* \t\r\n") || r.Permission == "" || r.Permission == "auth.login" || r.Permission == "catalog.read" || r.Permission == "metrics.read" {
 			return false, errors.New("invalid or reserved business route")
 		}
 		r.Service = r.Target
-		r.Target = doc.Services[r.Service].Address
-		if r.Target == "" || r.Method == "" || !strings.HasPrefix(r.Path, "/") || r.Permission == "" {
-			return false, errors.New("each route needs method, path, service and permission")
+		svc, ok := doc.Services[r.Service]
+		if !ok || svc.Address == "" {
+			return false, errors.New("each route needs a configured service")
 		}
-		pattern := r.Method + " " + r.Path
-		if err := register(t.mux, pattern); err != nil {
-			return false, err
+		r.Target = svc.Address
+		r.DescriptionSuffix = strings.TrimSpace(r.DescriptionSuffix)
+		if r.DescriptionSuffix != "" && r.Tool == "" {
+			return false, errors.New("descriptionSuffix requires a tool")
 		}
-		t.http[pattern] = r
+		hasREST := r.Method != "" || r.Path != ""
+		if hasREST {
+			if svc.Anonymous {
+				return false, errors.New("anonymous services cannot expose REST routes")
+			}
+			if r.Method == "" || !strings.HasPrefix(r.Path, "/") {
+				return false, errors.New("each REST route needs method and path")
+			}
+			if r.Path == "/auth/login" || r.Path == "/metrics" || r.Path == "/mcp" || strings.HasPrefix(r.Path, "/mcp/") {
+				return false, errors.New("invalid or reserved business route")
+			}
+		} else if r.Tool == "" {
+			return false, errors.New("each route needs REST method/path or an MCP tool")
+		}
+		if field := r.LoginPrefixedID; field != "" {
+			if svc.Anonymous || r.Tool == "" || strings.ContainsAny(field, " /{}\t\n\r") ||
+				(strings.Contains(r.Path, "{") && !strings.Contains(r.Path, "{"+field+"}")) {
+				return false, errors.New("loginPrefixedID requires a non-anonymous tool and a matching ID field")
+			}
+		}
+		if r.IncludeLogin && (svc.Anonymous || r.Tool == "") {
+			return false, errors.New("includeLogin requires a non-anonymous tool")
+		}
+		if hasREST {
+			pattern := r.Method + " " + r.Path
+			if err := register(t.mux, pattern); err != nil {
+				return false, err
+			}
+			t.http[pattern] = r
+		}
 		if r.Tool != "" {
 			if _, exists := t.tools[r.Tool]; exists {
 				return false, errors.New("duplicate tool name")
@@ -154,6 +226,25 @@ func (g *Gateway) Reload() (bool, error) {
 		}
 		slices.Sort(names)
 		doc.Groups[group] = slices.Compact(names)
+	}
+	for group, cfg := range doc.GroupSettings {
+		if _, exists := doc.Groups[group]; !exists {
+			return false, errors.New("toolGroupSettings references an unknown group")
+		}
+		switch cfg.Auth {
+		case "", "required":
+		case "none":
+			for _, name := range doc.Groups[group] {
+				if !doc.Services[t.tools[name].Service].Anonymous {
+					return false, errors.New("anonymous tool group cannot include authenticated service tools")
+				}
+			}
+		default:
+			return false, errors.New("invalid tool group auth mode")
+		}
+		cfg.Instructions = strings.TrimSpace(cfg.Instructions)
+		cfg.DescriptionSuffix = strings.TrimSpace(cfg.DescriptionSuffix)
+		t.groupSettings[group] = cfg
 	}
 	t.groups = doc.Groups
 	g.current.Store(t)
@@ -180,13 +271,37 @@ func (g *Gateway) Watch(ctx context.Context, log *slog.Logger) {
 
 // View keeps route selection and role checks stable for one request.
 type View struct {
-	t      *table
-	grants policy.Grants
+	t         *table
+	grants    policy.Grants
+	anonymous bool
 }
 
-func (g *Gateway) For(grants policy.Grants) View { return View{g.current.Load(), grants} }
-func (v View) HasGroup(name string) bool         { _, ok := v.t.groups[name]; return ok }
-func (v View) Service(name string) Service       { return v.t.services[name] }
+func (g *Gateway) For(grants policy.Grants) View { return View{t: g.current.Load(), grants: grants} }
+func (g *Gateway) ForAnonymous() View            { return View{t: g.current.Load(), anonymous: true} }
+func (v View) HasGroup(name string) bool {
+	if _, ok := v.t.groups[name]; !ok {
+		return false
+	}
+	if v.anonymous {
+		return v.t.groupSettings[name].Auth == "none"
+	}
+	return true
+}
+func (v View) IsAnonymousGroup(name string) bool {
+	_, ok := v.t.groups[name]
+	return ok && v.t.groupSettings[name].Auth == "none"
+}
+func (v View) GroupInstructions(name string) string { return v.t.groupSettings[name].Instructions }
+func (v View) GroupDescriptionSuffix(name string) string {
+	return v.t.groupSettings[name].DescriptionSuffix
+}
+func (v View) EffectiveDescriptionSuffix(group string, route Route) string {
+	if route.DescriptionSuffix != "" {
+		return route.DescriptionSuffix
+	}
+	return v.t.groupSettings[group].DescriptionSuffix
+}
+func (v View) Service(name string) Service { return v.t.services[name] }
 
 // HTTP and Tool fill audit fields even when an authenticated caller is denied.
 // Always use a new Access record per request. Caller identity comes from the host.
@@ -194,6 +309,13 @@ func (g *Gateway) HTTP(r *http.Request, roles []string, a *telemetry.Access) (Ro
 	return g.For(g.permissions.Grants(roles, nil)).HTTP(r, a)
 }
 func (v View) HTTP(r *http.Request, a *telemetry.Access) (Route, bool) {
+	if v.anonymous {
+		a.Protocol = "REST"
+		a.Decision = "deny"
+		a.Outcome = "denied"
+		a.Reason = "anonymous_denied"
+		return Route{}, false
+	}
 	t := v.t
 	_, pattern := t.mux.Handler(r)
 	route := t.http[pattern]
@@ -215,6 +337,17 @@ func (g *Gateway) ListTools(group string, roles []string) []string {
 func (v View) ListTools(group string) []string {
 	t := v.t
 	visible := []string{}
+	if v.anonymous {
+		if t.groupSettings[group].Auth != "none" {
+			return visible
+		}
+		for _, name := range t.groups[group] {
+			if route, ok := t.tools[name]; ok && t.services[route.Service].Anonymous {
+				visible = append(visible, name)
+			}
+		}
+		return visible
+	}
 	for _, name := range t.groups[group] {
 		if v.grants.Allows(t.tools[name].Permission) {
 			visible = append(visible, name)
@@ -234,6 +367,12 @@ func (v View) Tool(group, name string, a *telemetry.Access) (Route, bool) {
 	if _, ok := t.groups[group]; ok {
 		a.ToolGroup = group
 	}
+	if v.anonymous && t.groupSettings[group].Auth != "none" {
+		a.Decision = "deny"
+		a.Outcome = "denied"
+		a.Reason = "anonymous_denied"
+		return Route{}, false
+	}
 	if !slices.Contains(t.groups[group], name) {
 		a.Decision = "deny"
 		a.Outcome = "denied"
@@ -246,7 +385,21 @@ func (v View) Tool(group, name string, a *telemetry.Access) (Route, bool) {
 		a.PolicyVersion = v.grants.Version
 		return Route{}, false
 	}
-	return v.check(t.tools[name], a)
+	route := t.tools[name]
+	if v.anonymous {
+		a.Target = route.Target
+		a.TargetService = route.Service
+		a.Permission = route.Permission
+		if route.Target == "" || !t.services[route.Service].Anonymous {
+			a.Decision = "deny"
+			a.Outcome = "denied"
+			a.Reason = "anonymous_denied"
+			return Route{}, false
+		}
+		a.Decision = "allow"
+		return route, true
+	}
+	return v.check(route, a)
 }
 
 func (v View) check(route Route, a *telemetry.Access) (Route, bool) {
@@ -276,4 +429,11 @@ func (g *Gateway) Services() map[string]Service { return maps.Clone(g.current.Lo
 func (g *Gateway) HasGroup(group string) bool {
 	_, ok := g.current.Load().groups[group]
 	return ok
+}
+
+// IsAnonymousGroup reports whether group is explicitly configured with auth: none.
+func (g *Gateway) IsAnonymousGroup(group string) bool {
+	t := g.current.Load()
+	_, ok := t.groups[group]
+	return ok && t.groupSettings[group].Auth == "none"
 }

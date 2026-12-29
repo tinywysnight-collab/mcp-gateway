@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en" data-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>REST API Response Guide · MCP Gateway</title>
+  <link rel="stylesheet" href="assets/doc.css">
+  <script src="assets/doc.js"></script>
+</head>
+<body>
+<main>
+  <h1 data-lang="zh">REST 与 MCP 响应规范</h1>
+  <h1 data-lang="en">REST API response guide</h1>
+
+  <p data-lang="zh">本指南适用于 Gateway 与各内部服务的 JSON 业务接口。Gateway 对有效响应只透传一次，绝不二次包装。OpenAPI 文档、文件、流式响应和 Model Context Protocol（MCP）消息保持各自原生格式。</p>
+  <p data-lang="en">This guide covers JSON business APIs at the Gateway and in internal services. The Gateway forwards a valid response once. It never adds a second wrapper. OpenAPI documents, files, streams and Model Context Protocol (MCP) messages keep their native formats.</p>
+
+  <h2 id="one-request-one-trace-id">
+    <span data-lang="zh">一次请求，一个 Trace ID</span>
+    <span data-lang="en">One request, one trace ID</span>
+  </h2>
+  <p data-lang="zh">Gateway 在验证用户前创建链路追踪（trace），内部服务在校验双向 TLS（mTLS）后延续同一追踪。每个 REST 响应都携带 <code>X-Trace-Id</code>，其值与访问日志里的 <code>trace_id</code> 相同（32 位小写十六进制字符串）。下文示例使用样例 ID。</p>
+  <p data-lang="en">The Gateway starts a trace before it checks the user. Internal services continue that trace. Every REST response includes <code>X-Trace-Id</code>. Its value is the same 32-character lowercase hexadecimal ID that appears in the access log as <code>trace_id</code>. The examples use a sample ID.</p>
+
+  <h2 id="read-one-item">
+    <span data-lang="zh">读取单条记录</span>
+    <span data-lang="en">Read one item</span>
+  </h2>
+  <p data-lang="zh"><code>GET /orders/42</code> 返回 <code>200 OK</code>，<code>Content-Type: application/json</code>。</p>
+  <p data-lang="en"><code>GET /orders/42</code> returns <code>200 OK</code> with <code>Content-Type: application/json</code>.</p>
+<pre><code>{
+  "data": {
+    "orderId": "42",
+    "status": "shipped"
+  },
+  "meta": {
+    "traceId": "4bf92f3577b34da6a3ce929d0e0e4736"
+  }
+}</code></pre>
+  <p data-lang="zh">JSON 字段使用 camelCase，ID 以字符串返回，时间使用 UTC 格式（如 <code>2026-12-28T03:42:00Z</code>）。请求是否成功由真实 HTTP 状态码表达。</p>
+  <p data-lang="en">Use camelCase for JSON fields. Return IDs as strings. Use UTC timestamps such as <code>2026-12-28T03:42:00Z</code>. The HTTP status tells the client whether the request succeeded.</p>
+
+  <h2 id="read-a-list">
+    <span data-lang="zh">读取列表</span>
+    <span data-lang="en">Read a list</span>
+  </h2>
+  <p data-lang="zh"><code>GET /orders?limit=2</code> 返回 <code>200 OK</code>。</p>
+  <p data-lang="en"><code>GET /orders?limit=2</code> returns <code>200 OK</code>.</p>
+<pre><code>{
+  "data": [
+    {"orderId": "42", "status": "shipped"},
+    {"orderId": "43", "status": "pending"}
+  ],
+  "meta": {
+    "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+    "nextCursor": "cGFnZTI"
+  }
+}</code></pre>
+  <p data-lang="zh">翻页时将游标原样传回，例如 <code>?limit=2&amp;cursor=cGFnZTI</code>。最后一页省略 <code>nextCursor</code>。空列表必须返回 <code>[]</code>。</p>
+  <p data-lang="en">Pass the cursor back unchanged as <code>?limit=2&amp;cursor=cGFnZTI</code>. Omit <code>nextCursor</code> on the last page. An empty list is <code>[]</code>.</p>
+
+  <h2 id="create-or-delete">
+    <span data-lang="zh">创建与删除</span>
+    <span data-lang="en">Create or delete</span>
+  </h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th><span data-lang="zh">结果</span><span data-lang="en">Result</span></th>
+          <th><span data-lang="zh">HTTP 响应</span><span data-lang="en">HTTP response</span></th>
+          <th><span data-lang="zh">响应体</span><span data-lang="en">Body</span></th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><span data-lang="zh">创建成功</span><span data-lang="en">A new order was created</span></td>
+          <td><code>201 Created</code> + <code>Location: /orders/42</code></td>
+          <td><span data-lang="zh"><code>data</code> 放新建资源，<code>meta</code> 放 <code>traceId</code></span><span data-lang="en">The created item in <code>data</code> and the trace ID in <code>meta</code></span></td>
+        </tr>
+        <tr>
+          <td><span data-lang="zh">执行成功且无返回内容</span><span data-lang="en">The action succeeded and has no result</span></td>
+          <td><code>204 No Content</code></td>
+          <td><span data-lang="zh">无响应体，从响应头读取 <code>X-Trace-Id</code></span><span data-lang="en">No body. Read the trace ID from the header.</span></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="report-a-failure">
+    <span data-lang="zh">返回错误（RFC 9457 Problem Details）</span>
+    <span data-lang="en">Report a failure</span>
+  </h2>
+  <p data-lang="zh">错误必须使用真实 HTTP 4xx 或 5xx 状态码和 <code>Content-Type: application/problem+json</code>（RFC 9457 Problem Details）。客户端应按稳定的 <code>code</code> 做分支处理，并将安全的 <code>detail</code> 展示给用户，禁止解析自然语言报错文本。</p>
+  <p data-lang="en">Use the real HTTP error status with <code>Content-Type: application/problem+json</code>. We use RFC 9457 Problem Details. The client can branch on <code>code</code> and show <code>detail</code> to the user. It should never parse a message to decide what to do.</p>
+
+  <p data-lang="zh">无权访问订单示例（HTTP <code>403</code>）：</p>
+  <p data-lang="en">Example of a denied order request, with HTTP status <code>403</code>:</p>
+<pre><code>{
+  "type": "urn:mcp-gateway:problem:access-denied",
+  "title": "Forbidden",
+  "status": 403,
+  "code": "ACCESS_DENIED",
+  "detail": "You do not have access to this order.",
+  "traceId": "4bf92f3577b34da6a3ce929d0e0e4736"
+}</code></pre>
+
+  <p data-lang="zh">字段校验失败示例（HTTP <code>422</code>）：</p>
+  <p data-lang="en">Example of a field error, with HTTP status <code>422</code>:</p>
+<pre><code>{
+  "type": "urn:mcp-gateway:problem:validation-failed",
+  "title": "Unprocessable Entity",
+  "status": 422,
+  "code": "VALIDATION_FAILED",
+  "detail": "Check the fields below.",
+  "errors": [
+    {"field": "quantity", "code": "MIN_VALUE", "message": "Enter at least 1."}
+  ],
+  "traceId": "4bf92f3577b34da6a3ce929d0e0e4736"
+}</code></pre>
+
+  <p data-lang="zh">必填字段为 <code>type</code>、<code>title</code>、<code>status</code>、<code>code</code>、<code>detail</code> 和 <code>traceId</code>；可选 <code>errors</code> 数组列出字段级错误。响应体中的 <code>status</code> 须与 HTTP 状态码一致。<code>type</code> 末尾由 <code>code</code> 转小写并把下划线改为连字符组成。禁止在错误信息中暴露私密 ID、堆栈、令牌、内网地址或原始下游报错。</p>
+  <p data-lang="en">The required fields are <code>type</code>, <code>title</code>, <code>status</code>, <code>code</code>, <code>detail</code> and <code>traceId</code>. The optional <code>errors</code> array lists field errors. The body status must match the HTTP status. A code has a stable meaning. Convert it to lowercase and change underscores to hyphens to form the last part of the problem type. Keep private IDs, stack traces, tokens, internal addresses and raw downstream errors out of error messages.</p>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>HTTP</th>
+          <th><span data-lang="zh">示例错误码</span><span data-lang="en">Example code</span></th>
+          <th><span data-lang="zh">含义</span><span data-lang="en">Meaning</span></th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>400</td><td><code>INVALID_REQUEST</code></td><td><span data-lang="zh">请求无法解析</span><span data-lang="en">The request cannot be parsed.</span></td></tr>
+        <tr><td>401</td><td><code>UNAUTHENTICATED</code></td><td><span data-lang="zh">缺少或无效令牌，同时返回 Bearer 质询头</span><span data-lang="en">A valid token is required. Send the Bearer challenge.</span></td></tr>
+        <tr><td>403</td><td><code>ACCESS_DENIED</code></td><td><span data-lang="zh">调用方缺少权限或无资源归属</span><span data-lang="en">The caller lacks permission.</span></td></tr>
+        <tr><td>404</td><td><code>ORDER_NOT_FOUND</code></td><td><span data-lang="zh">请求的订单不存在</span><span data-lang="en">The requested order was not found.</span></td></tr>
+        <tr><td>409</td><td><code>ORDER_CONFLICT</code></td><td><span data-lang="zh">订单状态冲突</span><span data-lang="en">The order changed or its state blocks this action.</span></td></tr>
+        <tr><td>422</td><td><code>VALIDATION_FAILED</code></td><td><span data-lang="zh">字段参数需修正</span><span data-lang="en">A field needs correction.</span></td></tr>
+        <tr><td>429</td><td><code>RATE_LIMITED</code></td><td><span data-lang="zh">请求过于频繁</span><span data-lang="en">The client has sent too many requests.</span></td></tr>
+        <tr><td>500</td><td><code>INTERNAL_ERROR</code></td><td><span data-lang="zh">服务内部错误</span><span data-lang="en">The service could not complete the request.</span></td></tr>
+        <tr><td>502</td><td><code>BAD_GATEWAY</code></td><td><span data-lang="zh">上游服务返回无效响应</span><span data-lang="en">The upstream service returned an invalid reply.</span></td></tr>
+        <tr><td>503</td><td><code>SERVICE_UNAVAILABLE</code></td><td><span data-lang="zh">服务暂时不可用</span><span data-lang="en">The service is temporarily unavailable.</span></td></tr>
+        <tr><td>504</td><td><code>UPSTREAM_TIMEOUT</code></td><td><span data-lang="zh">上游服务响应超时</span><span data-lang="en">The upstream service did not respond in time.</span></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="mcp">MCP</h2>
+  <p data-lang="zh">MCP 接口遵循协商版本的官方协议格式，严格区分 JSON-RPC 协议错误与工具执行失败（工具执行失败通过结果对象中的 <code>isError: true</code> 表示）。严禁给 MCP 消息套用 REST 的 <code>data</code>、<code>meta</code> 或 Problem Details 外层字段。</p>
+  <p data-lang="en">Use the official MCP response for the negotiated protocol version. Keep JSON-RPC errors and tool execution errors distinct. Use the tool result's <code>isError</code> field for tool execution failures. Do not add <code>data</code>, <code>meta</code> or REST problem fields to MCP messages.</p>
+
+  <footer class="doc-footer">
+    <span data-lang="zh">参考规范：</span><span data-lang="en">References: </span>
+    <a href="https://www.rfc-editor.org/rfc/rfc9110.html">HTTP semantics</a> ·
+    <a href="https://www.rfc-editor.org/rfc/rfc9457.html">Problem Details</a> ·
+    <a href="https://modelcontextprotocol.io/specification/2026-07-28/server/tools">MCP tools</a>
+  </footer>
+</main>
+</body>
+</html>

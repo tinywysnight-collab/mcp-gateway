@@ -23,6 +23,10 @@ import (
 type Definition struct {
 	Name, Path, Field, Permission, Get, List, AlexRecord, SamRecord string
 	IDPrefix                                                        string
+	Instructions                                                    string
+	ListTitle, GetTitle                                             string
+	ListDescription, GetDescription, FieldDescription               string
+	Build                                                           func(id string) any
 }
 
 func (d Definition) Run(ctx context.Context, args []string) error {
@@ -83,6 +87,10 @@ func (d Definition) Register(s *service.Service, c Config) (http.Handler, *catal
 		owners[owner{c.DemoTenant, c.DemoAlex}] = d.AlexRecord
 		owners[owner{c.DemoTenant, c.DemoSam}] = d.SamRecord
 	}
+	build := d.Build
+	if build == nil {
+		build = func(id string) any { return map[string]string{d.Field: id} }
+	}
 	visible := func(ctx context.Context) (any, int) {
 		req := service.Current(ctx)
 		id := req.ResourceID
@@ -92,14 +100,14 @@ func (d Definition) Register(s *service.Service, c Config) (http.Handler, *catal
 			mine = d.generatedID(user)
 		}
 		if id == "" {
-			list := []map[string]string{}
+			list := []any{}
 			if mine != "" {
-				list = append(list, map[string]string{d.Field: mine})
+				list = append(list, build(mine))
 			}
 			return list, 200
 		}
 		if id == mine {
-			return map[string]string{d.Field: id}, 200
+			return build(id), 200
 		}
 		if id != d.AlexRecord && id != d.SamRecord {
 			return nil, 404
@@ -111,7 +119,7 @@ func (d Definition) Register(s *service.Service, c Config) (http.Handler, *catal
 		return nil, 403
 	}
 	rest := http.NewServeMux()
-	tools := s.ToolServer(d.Name)
+	tools := s.ToolServerWithInstructions(d.Name, d.Instructions)
 	b := s.Bindings(d.resource)
 	var document []byte
 	b.REST(rest, "GET /openapi.json", "read_openapi", "catalog.read", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -146,10 +154,32 @@ func (d Definition) Register(s *service.Service, c Config) (http.Handler, *catal
 		}
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(data)}}}, nil
 	}
-	b.Tool(tools, &mcp.Tool{Name: d.List, Description: "List your " + d.Name + " records.", InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false}}, d.Permission, handler)
-	b.Tool(tools, &mcp.Tool{Name: d.Get, Description: "Read one of your " + d.Name + " records by ID.", InputSchema: map[string]any{
-		"type": "object", "properties": map[string]any{d.Field: map[string]any{"type": "string", "minLength": 1}}, "required": []string{d.Field}, "additionalProperties": false,
-	}}, d.Permission, handler)
+	listDesc := d.ListDescription
+	if listDesc == "" {
+		listDesc = "List your " + d.Name + " records."
+	}
+	getDesc := d.GetDescription
+	if getDesc == "" {
+		getDesc = "Read one of your " + d.Name + " records by ID."
+	}
+	fieldSchema := map[string]any{"type": "string", "minLength": 1}
+	if d.FieldDescription != "" {
+		fieldSchema["description"] = d.FieldDescription
+	}
+	closed := false
+	readOnly := func(title string) *mcp.ToolAnnotations {
+		return &mcp.ToolAnnotations{Title: title, ReadOnlyHint: true, IdempotentHint: true, DestructiveHint: &closed, OpenWorldHint: &closed}
+	}
+	b.Tool(tools, &mcp.Tool{
+		Name: d.List, Title: d.ListTitle, Description: listDesc, Annotations: readOnly(d.ListTitle),
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
+	}, d.Permission, handler)
+	b.Tool(tools, &mcp.Tool{
+		Name: d.Get, Title: d.GetTitle, Description: getDesc, Annotations: readOnly(d.GetTitle),
+		InputSchema: map[string]any{
+			"type": "object", "properties": map[string]any{d.Field: fieldSchema}, "required": []string{d.Field}, "additionalProperties": false,
+		},
+	}, d.Permission, handler)
 	var err error
 	document, err = b.OpenAPI(d.Name)
 	if err != nil {

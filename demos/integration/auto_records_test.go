@@ -39,16 +39,19 @@ func (s *stack) checkAutoRecords(t *testing.T) {
 		if res.IsError || len(res.Content) == 0 {
 			t.Fatalf("list %s failed", name)
 		}
-		var rows []map[string]string
+		var rows []map[string]any
 		testkit.Check(t, json.Unmarshal([]byte(res.Content[0].(*mcp.TextContent).Text), &rows))
-		if len(rows) != 1 || !strings.HasPrefix(rows[0][field], login+"-") {
+		if len(rows) != 1 {
 			t.Fatalf("expected one user-specific %s", name)
 		}
-		display := rows[0][field]
+		display, _ := rows[0][field].(string)
+		if !strings.HasPrefix(display, login+"-") || len(rows[0]) < 15 {
+			t.Fatalf("expected one rich user-specific %s", name)
+		}
 		detail := call(t, sess, "get_"+name, field, display, "success")
-		var row map[string]string
+		var row map[string]any
 		testkit.Check(t, json.Unmarshal(detail, &row))
-		if row[field] != display {
+		if row[field] != display || len(row) != len(rows[0]) {
 			t.Fatalf("wrong %s returned", name)
 		}
 		return strings.TrimPrefix(display, login+"-")

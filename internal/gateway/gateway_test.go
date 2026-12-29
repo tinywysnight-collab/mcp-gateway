@@ -439,3 +439,279 @@ func TestForwarding(t *testing.T) {
 		})
 	}
 }
+
+func TestAnonymousMCPAppsResourcesAndInstructions(t *testing.T) {
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "")
+	dir := t.TempDir()
+
+	var a2uiToolCalls, a2uiResReads atomic.Int32
+	a2uiSrv := mcp.NewServer(&mcp.Implementation{Name: "company-a2ui", Version: "1.0"}, &mcp.ServerOptions{
+		PageSize:     1,
+		Instructions: "A2UI server instructions: use render_table_view for tables.",
+	})
+	a2uiSrv.AddTool(&mcp.Tool{
+		Name:        "render_table_view",
+		Description: "Render a table card.",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{"title": map[string]any{"type": "string"}}},
+		Meta: mcp.Meta{
+			catalog.MetaKey:  "a2ui.render",
+			catalog.RetryKey: retry.Policy{},
+			"ui":             map[string]any{"resourceUri": "ui://company-a2ui/shell.html"},
+		},
+	}, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		a2uiToolCalls.Add(1)
+		if req.Extra != nil && req.Extra.Header.Get("Authorization") != "" {
+			t.Error("anonymous upstream must not receive a user Authorization header")
+		}
+		if req.Extra == nil || req.Extra.Header.Get("Traceparent") == "" {
+			t.Error("expected propagated Traceparent on anonymous MCP tool call")
+		}
+		return &mcp.CallToolResult{
+			Content:           []mcp.Content{&mcp.TextContent{Text: "Rendered table"}},
+			StructuredContent: map[string]any{"a2ui": map[string]any{"protocol": "a2ui/1.0", "title": "Orders"}},
+		}, nil
+	})
+	a2uiSrv.AddResource(&mcp.Resource{
+		URI:      "ui://company-a2ui/shell.html",
+		Name:     "A2UI Shell",
+		MIMEType: "text/html;profile=mcp-app",
+	}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		a2uiResReads.Add(1)
+		if req.Extra != nil && req.Extra.Header.Get("Authorization") != "" {
+			t.Error("anonymous upstream resource read must not receive Authorization")
+		}
+		if req.Extra == nil || req.Extra.Header.Get("Traceparent") == "" {
+			t.Error("expected propagated Traceparent on resource read")
+		}
+		return &mcp.ReadResourceResult{
+			Contents: []*mcp.ResourceContents{{
+				URI:      "ui://company-a2ui/shell.html",
+				MIMEType: "text/html;profile=mcp-app",
+				Text:     "<!doctype html><html><body>secret-a2ui-shell-html</body></html>",
+				Meta:     mcp.Meta{"ui": map[string]any{"csp": map[string]any{"connectDomains": []any{}}}},
+			}},
+		}, nil
+	})
+	a2uiMux := http.NewServeMux()
+	a2uiMux.Handle("/mcp", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return a2uiSrv }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}))
+	a2uiUpstream := httptest.NewUnstartedServer(a2uiMux)
+	t.Cleanup(a2uiUpstream.Close)
+
+	orderSrv := mcp.NewServer(&mcp.Implementation{Name: "order", Version: "1.0"}, &mcp.ServerOptions{
+		PageSize:     1,
+		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
+		Instructions: "Order service instructions: show order lists as tables.",
+	})
+	for _, name := range []string{"get_order", "list_orders"} {
+		orderSrv.AddTool(&mcp.Tool{
+			Name:        name,
+			Description: "Order operation " + name + ".",
+			InputSchema: map[string]any{"type": "object"},
+			Meta:        mcp.Meta{catalog.MetaKey: "order.read", catalog.RetryKey: retry.Policy{}},
+		}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `[{"orderID":"42"}]`}}}, nil
+		})
+	}
+	orderMux := http.NewServeMux()
+	orderMux.Handle("/mcp", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return orderSrv }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}))
+	orderUpstream := httptest.NewUnstartedServer(orderMux)
+	t.Cleanup(orderUpstream.Close)
+
+	ports := demokit.DefaultPorts()
+	ports.Order = orderUpstream.Listener.Addr().String()
+	ports.Support = a2uiUpstream.Listener.Addr().String()
+	testkit.Check(t, demokit.Generate(dir, "../../review", ports))
+
+	// Reuse generated mTLS certificates for the two upstreams (order & support cert SANs).
+	orderCfg, err := config.ServiceArgs("order", []string{"--config=" + filepath.Join(dir, "order/order.yaml")})
+	testkit.Check(t, err)
+	orderID, err := orderCfg.Identity()
+	testkit.Check(t, err)
+	orderPolicy, err := policy.New(orderCfg.Permissions, "order")
+	testkit.Check(t, err)
+	orderUpstream.TLS = orderID.ServerTLS(orderPolicy.Admit)
+	orderUpstream.StartTLS()
+
+	a2uiCfg, err := config.ServiceArgs("support", []string{"--config=" + filepath.Join(dir, "support/support.yaml")})
+	testkit.Check(t, err)
+	a2uiID, err := a2uiCfg.Identity()
+	testkit.Check(t, err)
+	a2uiPolicy, err := policy.New(a2uiCfg.Permissions, "support")
+	testkit.Check(t, err)
+	a2uiUpstream.TLS = a2uiID.ServerTLS(a2uiPolicy.Admit)
+	a2uiUpstream.StartTLS()
+
+	// Configure Gateway in Entra+OAuth mode with anonymous a2ui group and instructions/descriptionSuffix on orders.
+	permPath := filepath.Join(dir, "gateway", "permissions.yaml")
+	testkit.Write(t, permPath, append(testkit.Read(t, permPath), mapping...))
+	routesYAML := `version: v2
+services:
+  order:
+    address: ` + ports.Order + `
+    mcp: /mcp
+  a2ui:
+    address: ` + ports.Support + `
+    mcp: /mcp
+    anonymous: true
+routes:
+  - method: GET
+    path: /orders/{orderID}
+    tool: get_order
+    target: order
+    permission: order.read
+  - method: GET
+    path: /orders
+    tool: list_orders
+    target: order
+    permission: order.read
+    descriptionSuffix: "If render_table_view is available, render results as a table."
+  - tool: render_table_view
+    target: a2ui
+    permission: a2ui.render
+toolGroups:
+  orders: [get_order, list_orders]
+  orders_plain: [get_order]
+  a2ui: [render_table_view]
+toolGroupSettings:
+  a2ui:
+    auth: none
+  orders:
+    instructions: "Gateway group hint: use A2UI when available, otherwise Markdown."
+    descriptionSuffix: "Use A2UI if available."
+`
+	testkit.Write(t, filepath.Join(dir, "gateway", "routes.yaml"), []byte(routesYAML))
+
+	secFile := filepath.Join(dir, "gateway", "entra-client-secret")
+	keyFile := filepath.Join(dir, "gateway", "entra-state-key")
+	testkit.Check(t, os.WriteFile(secFile, []byte("client-secret\n"), 0600))
+	testkit.Check(t, os.WriteFile(keyFile, []byte("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\n"), 0600))
+
+	provider := testkit.NewProvider(t)
+	gwCfg, err := config.GatewayArgs([]string{"--auth-mode=local", "--config=" + filepath.Join(dir, "gateway", "gateway.yaml")})
+	testkit.Check(t, err)
+	gwCfg.Mode = "entra"
+	gwCfg.Local = nil
+	gwCfg.Targets = map[string]config.Target{
+		"order": {Audience: "order-fulfillment-api", ServerName: demokit.DNS("order")},
+		"a2ui":  {Anonymous: true, ServerName: demokit.DNS("support")},
+	}
+	gwCfg.Entra = &config.Entra{
+		Tenant:      testkit.Tenant,
+		Application: testkit.Application,
+		Scope:       "gateway.access",
+		OAuth: &config.EntraOAuth{
+			PublicURL:        "https://gateway.internal.company.com",
+			IssuerURL:        "https://auth.internal.company.com",
+			ClientSecretFile: secFile,
+			StateKeyFile:     keyFile,
+			PreauthorizedClients: map[string][]string{
+				"vscode-copilot": {"http://127.0.0.1/"},
+			},
+		},
+	}
+
+	out := new(output)
+	g, err := New(t.Context(), gwCfg, out, provider.Transport)
+	testkit.Check(t, err)
+	t.Cleanup(g.Close)
+	g.directory.Refresh(t.Context(), g.routes.Services(), g.client, slog.New(slog.DiscardHandler))
+
+	entry := httptest.NewUnstartedServer(g.Handler())
+	entry.TLS = g.TLS.EntryTLS()
+	entry.StartTLS()
+	t.Cleanup(entry.Close)
+	client := testkit.Client(t, dir, "", "")
+
+	// 1. OAuth discovery exempts anonymous group a2ui (404) while keeping orders protected (200 / 401).
+	testkit.Request(t, client, "GET", entry.URL+"/.well-known/oauth-protected-resource/mcp/a2ui", "", nil, 404)
+	testkit.Request(t, client, "GET", entry.URL+"/.well-known/oauth-protected-resource/mcp/orders", "", nil, 200)
+	testkit.Request(t, client, "POST", entry.URL+"/mcp/orders", "", nil, 401)
+	testkit.Request(t, client, "GET", entry.URL+"/orders/42", "", nil, 401)
+
+	// 2. Unauthenticated MCP session against /mcp/a2ui succeeds end-to-end.
+	a2uiSession := testkit.Session(t, client, entry.URL+"/mcp/a2ui", "", "")
+	if got := a2uiSession.InitializeResult().Instructions; !strings.Contains(got, "A2UI server instructions") {
+		t.Fatalf("missing upstream a2ui instructions: %q", got)
+	}
+	var listedTools []*mcp.Tool
+	for tool, err := range a2uiSession.Tools(t.Context(), nil) {
+		testkit.Check(t, err)
+		listedTools = append(listedTools, tool)
+	}
+	if len(listedTools) != 1 || listedTools[0].Name != "render_table_view" {
+		t.Fatalf("unexpected a2ui tools: %+v", listedTools)
+	}
+	if uiMeta, ok := listedTools[0].Meta["ui"].(map[string]any); !ok || uiMeta["resourceUri"] != "ui://company-a2ui/shell.html" {
+		t.Fatalf("missing _meta.ui.resourceUri on proxied tool: %#v", listedTools[0].Meta)
+	}
+	callRes, err := a2uiSession.CallTool(t.Context(), &mcp.CallToolParams{Name: "render_table_view", Arguments: map[string]any{"title": "Orders"}})
+	testkit.Check(t, err)
+	if callRes.IsError || callRes.StructuredContent == nil {
+		t.Fatalf("expected structuredContent on a2ui tool call: %+v", callRes)
+	}
+	var listedResources []*mcp.Resource
+	for res, err := range a2uiSession.Resources(t.Context(), nil) {
+		testkit.Check(t, err)
+		listedResources = append(listedResources, res)
+	}
+	if len(listedResources) != 1 || listedResources[0].URI != "ui://company-a2ui/shell.html" {
+		t.Fatalf("unexpected resources on /mcp/a2ui: %+v", listedResources)
+	}
+	readRes, err := a2uiSession.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "ui://company-a2ui/shell.html"})
+	testkit.Check(t, err)
+	if len(readRes.Contents) != 1 || !strings.Contains(readRes.Contents[0].Text, "secret-a2ui-shell-html") || readRes.Contents[0].MIMEType != "text/html;profile=mcp-app" {
+		t.Fatalf("unexpected resource content: %+v", readRes.Contents)
+	}
+	if _, ok := readRes.Contents[0].Meta["ui"].(map[string]any); !ok {
+		t.Fatalf("missing _meta.ui on proxied resource content: %#v", readRes.Contents[0].Meta)
+	}
+	if _, err := a2uiSession.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "ui://company-a2ui/private-uri-marker"}); err == nil {
+		t.Fatal("expected unknown resource URI error")
+	}
+	if a2uiToolCalls.Load() != 1 || a2uiResReads.Load() != 1 {
+		t.Fatalf("unexpected upstream call counts tools=%d resources=%d", a2uiToolCalls.Load(), a2uiResReads.Load())
+	}
+
+	// 3. Authenticated /mcp/orders gets synthesized instructions + descriptionSuffix precedence and no a2ui resources.
+	tok := provider.Token(t, nil)
+	ordersSession := testkit.Session(t, client, entry.URL+"/mcp/orders", tok, "")
+	initRes := ordersSession.InitializeResult()
+	if !strings.Contains(initRes.Instructions, "Order service instructions") || !strings.Contains(initRes.Instructions, "Gateway group hint") {
+		t.Fatalf("expected merged upstream and group instructions, got %q", initRes.Instructions)
+	}
+	if initRes.Capabilities != nil && initRes.Capabilities.Resources != nil {
+		t.Fatalf("non-resource group should not advertise resources capability: %+v", initRes.Capabilities.Resources)
+	}
+	descs := map[string]string{}
+	for tool, err := range ordersSession.Tools(t.Context(), nil) {
+		testkit.Check(t, err)
+		descs[tool.Name] = tool.Description
+	}
+	if !strings.Contains(descs["list_orders"], "If render_table_view is available") || strings.Contains(descs["list_orders"], "Use A2UI if available.") {
+		t.Fatalf("route descriptionSuffix should take precedence: %q", descs["list_orders"])
+	}
+	if !strings.Contains(descs["get_order"], "Use A2UI if available.") {
+		t.Fatalf("expected group descriptionSuffix on get_order: %q", descs["get_order"])
+	}
+	if _, err := ordersSession.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "ui://company-a2ui/shell.html"}); err == nil || a2uiResReads.Load() != 1 {
+		t.Fatal("orders group must not read a2ui resources")
+	}
+	// Verify cached catalog tool description was NOT mutated for another group without descriptionSuffix.
+	plainSession := testkit.Session(t, client, entry.URL+"/mcp/orders_plain", tok, "")
+	for tool, err := range plainSession.Tools(t.Context(), nil) {
+		testkit.Check(t, err)
+		if tool.Name == "get_order" && tool.Description != "Order operation get_order." {
+			t.Fatalf("cached tool description was mutated: %q", tool.Description)
+		}
+	}
+
+	// 4. Verify structured audit logs record anonymous traffic and redact unknown URIs and HTML payloads.
+	logs := out.Text()
+	if strings.Contains(logs, "private-uri-marker") || strings.Contains(logs, "secret-a2ui-shell-html") {
+		t.Fatalf("sensitive URI or resource HTML leaked into Gateway logs")
+	}
+	if !strings.Contains(logs, `"caller":"anonymous"`) || !strings.Contains(logs, `"operation":"resources/read"`) || !strings.Contains(logs, `"reason":"unknown_resource"`) {
+		t.Fatalf("missing expected anonymous/resource audit entries in logs:\n%s", logs)
+	}
+}

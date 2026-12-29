@@ -6,7 +6,7 @@
 
 The Gateway team manages routes and permissions. Services call each other directly. Each service checks who called it and whether the request is allowed.
 
-The Go Gateway and both demo services run on loopback or in Kubernetes. See [the local demo](docs/Local-Demo.md), [deployment and rollback](deploy/kubernetes/v1/README.md) and [test evidence](docs/Verification.md). A local OpenID issuer exercises the Entra profile. A real Entra test tenant is still required for live sign-in verification.
+The Go Gateway and both demo services run on loopback or in Kubernetes. See [the local demo](docs/Local-Demo.html), [deployment and rollback](deploy/kubernetes/v1/README.md) and [test evidence](docs/Verification.html). A local OpenID issuer exercises the Entra profile. A real Entra test tenant is still required for live sign-in verification.
 
 ## Delivery and review scope
 
@@ -105,7 +105,7 @@ Malformed input returns 400. Unknown account, wrong password and disabled accoun
 
 ### Entra mode
 
-Register the Gateway API in the chosen tenant. Configure its tenant ID, application ID and required delegated scope, for example `gateway.access`. Request v2 user access tokens with the `groups` claim. Clients can supply these tokens directly, or MCP clients can authenticate through the optional stateless Entra OAuth 2.1 broker (`entra.oauth`, documented in `docs/Minikube-OAuth.md` and `review/oauth.openapi.yaml`). The Gateway never collects Entra passwords or loads `users.yaml` or local signing keys. `POST /auth/login` returns 404.
+Register the Gateway API in the chosen tenant. Configure its tenant ID, application ID and required delegated scope, for example `gateway.access`. Request v2 user access tokens with the `groups` claim. Clients can supply these tokens directly, or MCP clients can authenticate through the optional stateless Entra OAuth 2.1 broker (`entra.oauth`, documented in `docs/Minikube-OAuth.html` and `review/oauth.openapi.yaml`). The Gateway never collects Entra passwords or loads `users.yaml` or local signing keys. `POST /auth/login` returns 404.
 
 1. Use the configured tenant's OpenID Connect metadata and public signing keys. Verify the signature, allowed algorithm, issuer, tenant, audience, version, issue time, expiry and any start time before using claims. The expected audience is the Gateway API application ID. Use only the signing key URL from trusted metadata, including any fixed query. Do not use key URLs from a token.
 2. Require a user object ID (`oid`) and delegated scopes (`scp`). Reject missing, invalid, expired, local, internal, ID and app-only tokens with HTTP 401 and a Bearer challenge. For a valid delegated token without the required scope, return HTTP 403.
@@ -349,9 +349,9 @@ Write one JSON object per line to stdout. Use UTC `time`, `level`, `service`, `l
 
 Embed a Prometheus exporter with the official Go client in the Gateway, Orders and Support. Each process serves only its own registry on a separate internal HTTPS port at `GET /metrics`. Keep it outside the REST and MCP interfaces. Check the monitoring certificate and current `metrics.read` grant on each scrape. Add the grant to a copy of the demo policy for monitoring tests. A missing grant denies access.
 
-Use a named `metrics` Service port and a ServiceMonitor per workload. Prometheus scrapes each ready endpoint over mTLS. The application needs no Prometheus URL or separate exporter. Only traces go to the OpenTelemetry Collector. See [the monitoring guide](docs/Observability.md#kubernetes-discovery) for port, selector and certificate examples.
+Use a named `metrics` Service port and a ServiceMonitor per workload. Prometheus scrapes each ready endpoint over mTLS. The application needs no Prometheus URL or separate exporter. Only traces go to the OpenTelemetry Collector. See [the monitoring guide](docs/Observability.html#kubernetes-discovery) for port, selector and certificate examples.
 
-Count each incoming operation once in `gateway_requests_total` and measure its full duration in `gateway_request_duration_seconds`. Include denied requests and execution errors, even when MCP returns HTTP 200. The Gateway counts actual extra sends in `gateway_retries_total`. Exclude scrapes. Use only [bounded labels](docs/Observability.md#request-metrics).
+Count each incoming operation once in `gateway_requests_total` and measure its full duration in `gateway_request_duration_seconds`. Include denied requests and execution errors, even when MCP returns HTTP 200. The Gateway counts actual extra sends in `gateway_retries_total`. Exclude scrapes. Use only [bounded labels](docs/Observability.html#request-metrics).
 
 ## 10. Acceptance checks
 
@@ -397,7 +397,7 @@ Run `go test -race -count=1 ./...` in the reference project. Run E01–E11 in lo
 
 ## Related files
 
-The review package includes `ROADMAP.md`, `AGENTS.md`, `docs/API-Responses.md` and `docs/Observability.md`. See [the architecture](docs/Architecture-EN.md) for both sign-in modes. The extended order workflow is separate from the two demos.
+The review package includes `ROADMAP.md`, `AGENTS.md`, `docs/API-Responses.html` and `docs/Observability.html`. See [the architecture](docs/Architecture.html) for both sign-in modes. The extended order workflow is separate from the two demos.
 
 [Codex MCP configuration](https://developers.openai.com/codex/mcp/) describes the sample client settings. Protocol references include [MCP tools](https://modelcontextprotocol.io/specification/2026-07-28/server/tools), [OpenAPI extensions](https://spec.openapis.org/oas/latest.html) and [HTTP Problem Details](https://www.rfc-editor.org/rfc/rfc9457.html).
 

@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en" data-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Minikube Split Ingress &amp; Entra Login · MCP Gateway</title>
+  <link rel="stylesheet" href="assets/doc.css">
+  <script src="assets/doc.js"></script>
+</head>
+<body>
+<main>
+  <h1 data-lang="zh">Minikube 双入口、Entra 登录与 MCP Apps 接入</h1>
+  <h1 data-lang="en">Minikube split ingress, Entra login and MCP Apps</h1>
+
+  <p data-lang="zh">两个 HTTPS Ingress 都转到 Gateway 的 HTTPS 服务（<code>gateway.business.svc.cluster.local:8443</code>）。Gateway 内置无状态 OAuth 2.1 代理，业务服务只接受 Gateway 签发的内部 JWT。Minikube 默认启用本地账号，真实 Entra 租户需显式切换。</p>
+  <p data-lang="en">Two HTTPS Ingress objects forward to the Gateway HTTPS Service (<code>gateway.business.svc.cluster.local:8443</code>). The Gateway embeds a stateless OAuth 2.1 broker, and business services accept only Gateway-issued internal JSON Web Tokens (JWTs). Minikube defaults to local accounts; real Entra tenants are enabled explicitly.</p>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Ingress</th>
+          <th><span data-lang="zh">本机地址</span><span data-lang="en">Local URL</span></th>
+          <th><span data-lang="zh">local 模式</span><span data-lang="en">local mode</span></th>
+          <th><span data-lang="zh">entra 模式</span><span data-lang="en">entra mode</span></th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>mcp-api</code></td>
+          <td><code>https://gateway.localhost:18443</code></td>
+          <td><span data-lang="zh"><code>/mcp/{group}</code>（含免认证 <code>/mcp/a2ui</code>）、<code>/orders</code>、<code>/tickets</code></span><span data-lang="en"><code>/mcp/{group}</code> (including anonymous <code>/mcp/a2ui</code>), <code>/orders</code>, <code>/tickets</code></span></td>
+          <td><span data-lang="zh">相同业务入口，加上受保护分组的 <code>/.well-known/oauth-protected-resource</code></span><span data-lang="en">Same business paths plus <code>/.well-known/oauth-protected-resource</code> for protected groups</span></td>
+        </tr>
+        <tr>
+          <td><code>mcp-auth</code></td>
+          <td><code>https://auth.localhost:18443</code></td>
+          <td><span data-lang="zh">仅 <code>POST /auth/login</code></span><span data-lang="en"><code>POST /auth/login</code> only</span></td>
+          <td><span data-lang="zh"><code>/.well-known/oauth-authorization-server</code>、<code>/oauth/authorize</code>、<code>/oauth/callback</code>、<code>/oauth/token</code></span><span data-lang="en"><code>/.well-known/oauth-authorization-server</code>, <code>/oauth/authorize</code>, <code>/oauth/callback</code>, <code>/oauth/token</code></span></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="install">
+    <span data-lang="zh">在已有 Minikube 上安装双入口</span>
+    <span data-lang="en">Install on an existing Minikube cluster</span>
+  </h2>
+  <p data-lang="zh">先按 <a href="../deploy/kubernetes/v1/minikube/README.md">Minikube 基础环境</a> 准备 cert-manager、监控、镜像与业务服务，再构建并加载 Gateway 镜像后执行 <code>apply-edge.sh</code>：</p>
+  <p data-lang="en">First prepare cert-manager, monitoring, images and demo services following the <a href="../deploy/kubernetes/v1/minikube/README.md">Minikube base guide</a>, then build and load the Gateway image and run <code>apply-edge.sh</code>:</p>
+<pre><code>export GATEWAY_TAG=split-local-1
+work=$(mktemp -d)
+podman build -f deploy/kubernetes/v1/Dockerfile --build-arg PROGRAM=gateway \
+  -t "localhost/mcp-gateway/gateway:$GATEWAY_TAG" .
+podman save "localhost/mcp-gateway/gateway:$GATEWAY_TAG" -o "$work/gateway.tar"
+minikube -p minikube image load "$work/gateway.tar"
+deploy/helm/check-ingress.sh
+deploy/kubernetes/v1/minikube/apply-edge.sh</code></pre>
+
+  <h2 id="local-access">
+    <span data-lang="zh">本机端口转发与校验</span>
+    <span data-lang="en">Local port forwarding and checks</span>
+  </h2>
+<pre><code>kubectl --context minikube -n mcp-edge get secret mcp-api-tls \
+  -o jsonpath='{.data.ca\.crt}' | base64 -d &gt; "$work/ca.crt"
+kubectl --context minikube -n mcp-edge port-forward --address 127.0.0.1 svc/mcp-traefik 18443:443
+kubectl --context minikube -n observability port-forward --address 127.0.0.1 svc/kube-prometheus-stack-grafana 13000:80
+kubectl --context minikube -n observability port-forward --address 127.0.0.1 svc/kube-prometheus-stack-prometheus 19090:9090</code></pre>
+  <p data-lang="zh">运行 <code>deploy/kubernetes/v1/minikube/check-edge.sh</code> 验证入口证书、跨域名路径隔离与 <code>all</code> / <code>orders</code> / <code>support</code> 的认证挑战。</p>
+  <p data-lang="en">Run <code>deploy/kubernetes/v1/minikube/check-edge.sh</code> to verify certificates, cross-host path isolation, and authentication challenges on <code>all</code>, <code>orders</code> and <code>support</code>.</p>
+
+  <h2 id="entra-tenant">
+    <span data-lang="zh">切换到 Microsoft Entra 测试租户</span>
+    <span data-lang="en">Switch to a Microsoft Entra test tenant</span>
+  </h2>
+  <ol>
+    <li><span data-lang="zh">在 Entra 应用注册回调 <code>https://auth.localhost:18443/oauth/callback</code>，确认 v2.0 访问令牌、委托作用域与 AD 组声明。</span><span data-lang="en">Register callback <code>https://auth.localhost:18443/oauth/callback</code> in Entra and confirm v2.0 access tokens, delegated scope and group claims.</span></li>
+    <li><span data-lang="zh">在 <code>business</code> 命名空间创建只读 Secret <code>gateway-entra-oauth-client-secret</code>（键 <code>client-secret</code>）与 <code>gateway-entra-oauth-state-key</code>（键 <code>state-key</code>，32 字节随机值）。</span><span data-lang="en">Create Secrets <code>gateway-entra-oauth-client-secret</code> (key <code>client-secret</code>) and <code>gateway-entra-oauth-state-key</code> (key <code>state-key</code>, 32 random bytes) in namespace <code>business</code>.</span></li>
+    <li><span data-lang="zh">在 <code>gateway-permissions</code> 的 <code>permissions.yaml</code> 中配置该租户的 <code>entraGroupRoles</code>。</span><span data-lang="en">Configure <code>entraGroupRoles</code> for the tenant in <code>gateway-permissions</code>.</span></li>
+    <li><span data-lang="zh">保存下方覆盖 values 并运行 <code>deploy/kubernetes/v1/minikube/apply-edge.sh /安全路径/entra-values.yaml</code>（省略参数即可回滚到本地模式）。</span><span data-lang="en">Save the override values below and run <code>deploy/kubernetes/v1/minikube/apply-edge.sh /path/to/entra-values.yaml</code> (omit the file to roll back to local mode).</span></li>
+  </ol>
+<pre><code>authMode: entra
+entra:
+  tenant: "&lt;tenant-id&gt;"
+  application: "&lt;application-id&gt;"
+  scope: gateway.access
+  oauth:
+    enabled: true
+    publicURL: https://gateway.localhost:18443
+    issuerURL: https://auth.localhost:18443
+    preauthorizedClients:
+      vscode-copilot:
+        - "http://127.0.0.1/"
+        - "https://vscode.dev/redirect"
+      minikube-check:
+        - "http://127.0.0.1/callback"
+    allowedBrowserOrigins: ["https://vscode.dev"]
+autoDemoRecords: true</code></pre>
+
+  <h2 id="a2ui-mcp-apps">
+    <span data-lang="zh">挂载免用户认证的 MCP Apps 服务（如 A2UI）</span>
+    <span data-lang="en">Mount an anonymous MCP Apps service (such as A2UI)</span>
+  </h2>
+  <p data-lang="zh">无状态、不含用户数据的纯 UI 渲染 MCP（例如独立仓库部署的 <code>a2ui</code>）只需作为集群内 mTLS ClusterIP Service 运行（无需为 <code>a2ui</code> 单独建 Ingress），即可通过现有 <code>mcp-api</code> 入口 <code>https://gateway.localhost:18443/mcp/a2ui</code> 对外提供服务。后端服务需遵循 <a href="Service-Onboarding.html">服务接入规范</a> 的模式 B。</p>
+  <p data-lang="en">A stateless pure-UI renderer MCP (such as <code>a2ui</code> deployed from its own repository) runs only as an internal mTLS ClusterIP Service with no separate Ingress. Gateway exposes it through the existing <code>mcp-api</code> Ingress at <code>https://gateway.localhost:18443/mcp/a2ui</code>. Follow Mode B in the <a href="Service-Onboarding.html">Backend service onboarding guide</a>.</p>
+
+  <p data-lang="zh">1. 在 Gateway 配置（<code>settings.yaml</code> / Helm <code>workloads.gateway.targets</code>）中将 <code>a2ui</code> 标记为匿名目标（<code>anonymous: true</code>，不设 <code>audience</code>），并在 <code>routes.yaml</code> 配置纯 MCP 路由、<code>toolGroupSettings.a2ui.auth: none</code> 及条件式渲染提示：</p>
+  <p data-lang="en">1. Register <code>a2ui</code> in Gateway <code>targets</code> with <code>anonymous: true</code> (and no JWT <code>audience</code>), then configure MCP-only routes, <code>toolGroupSettings.a2ui.auth: none</code>, and conditional rendering hints in <code>routes.yaml</code>:</p>
+<pre><code>services:
+  a2ui:
+    address: a2ui.business.svc.cluster.local:8443
+    mcp: /mcp
+    anonymous: true
+routes:
+  - tool: render_table_view
+    target: a2ui
+    permission: a2ui.render
+  - tool: render_form_card
+    target: a2ui
+    permission: a2ui.render
+  - tool: render_a2ui
+    target: a2ui
+    permission: a2ui.render
+toolGroups:
+  a2ui: [render_table_view, render_form_card, render_a2ui]
+toolGroupSettings:
+  a2ui:
+    auth: none
+  all:
+    instructions: |
+      Whenever A2UI rendering tools (render_table_view, render_form_card, render_a2ui) are available in this session, automatically call render_table_view after listing orders or tickets and render_a2ui for details. Otherwise reply normally in Markdown without mentioning A2UI.</code></pre>
+
+  <p data-lang="zh">2. <code>/.well-known/oauth-protected-resource/mcp/a2ui</code> 返回 HTTP 404（不触发 OAuth 登录弹窗），Gateway 仍通过 mTLS 发现工具、MCP Apps <code>resources/list</code> 与 <code>instructions</code> 并代理 <code>tools/call</code> 与 <code>resources/read</code>。其余业务组和 REST 路由继续强制认证。</p>
+  <p data-lang="en">2. <code>/.well-known/oauth-protected-resource/mcp/a2ui</code> returns HTTP 404 so OAuth clients never prompt for sign-in, while Gateway still discovers tools, MCP Apps <code>resources/list</code>, and <code>instructions</code> over mTLS and proxies <code>tools/call</code> and <code>resources/read</code>. All other groups and REST routes stay authenticated.</p>
+
+  <p data-lang="zh">3. 若边缘使用 <strong>NGINX Ingress Controller</strong> 替代 <code>mcp-traefik</code>，只需将 <code>/mcp</code>（Prefix）经 HTTPS 转发到 <code>gateway.business.svc.cluster.local:8443</code>（如配置 <code>nginx.ingress.kubernetes.io/backend-protocol: "HTTPS"</code> 及 <code>proxy-ssl-secret</code> 指向集群 CA），<code>a2ui</code> 仍只保持内网 mTLS。</p>
+  <p data-lang="en">3. If your cluster uses <strong>NGINX Ingress Controller</strong> instead of <code>mcp-traefik</code>, route <code>/mcp</code> (Prefix) over HTTPS to <code>gateway.business.svc.cluster.local:8443</code> (for example <code>nginx.ingress.kubernetes.io/backend-protocol: "HTTPS"</code> with <code>proxy-ssl-secret</code> referencing the cluster CA). <code>a2ui</code> remains internal-only over mTLS.</p>
+
+  <h2 id="vscode-copilot">
+    <span data-lang="zh">VS Code Copilot 配置示例（<code>.mcp.json</code>）</span>
+    <span data-lang="en">VS Code Copilot setup (<code>.mcp.json</code>)</span>
+  </h2>
+  <p data-lang="zh">客户端可自由命名服务器键名；业务组配置 <code>oauthClientId: "vscode-copilot"</code>，免认证的 <code>/mcp/a2ui</code> 不配置 <code>oauthClientId</code>：</p>
+  <p data-lang="en">You may choose any local server key name. Protected groups set <code>oauthClientId: "vscode-copilot"</code>; anonymous <code>/mcp/a2ui</code> omits <code>oauthClientId</code>:</p>
+<pre><code>{
+  "mcpServers": {
+    "minikube-order": {
+      "url": "https://gateway.localhost:18443/mcp/orders",
+      "type": "http",
+      "oauthClientId": "vscode-copilot"
+    },
+    "minikube-support": {
+      "url": "https://gateway.localhost:18443/mcp/support",
+      "type": "http",
+      "oauthClientId": "vscode-copilot"
+    },
+    "minikube-a2ui": {
+      "url": "https://gateway.localhost:18443/mcp/a2ui",
+      "type": "http"
+    }
+  }
+}</code></pre>
+
+  <footer class="doc-footer">
+    <span data-lang="zh">协议依据：</span><span data-lang="en">References: </span>
+    <a href="https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization">MCP Authorization</a> ·
+    <a href="https://modelcontextprotocol.io/specification/2025-11-25/basic/security_best_practices">MCP Security Best Practices</a> ·
+    <a href="https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow">Microsoft Entra Auth Code Flow</a>
+  </footer>
+</main>
+</body>
+</html>

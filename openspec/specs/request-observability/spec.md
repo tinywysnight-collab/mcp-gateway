@@ -14,7 +14,7 @@ Each process SHALL write one JSON object per line to stdout with UTC `time`, `le
 - **THEN** distinct event records identify the loaded version and unavailable target, with the process that wrote each record in `service`
 
 ### Requirement: Audit each request
-Each process SHALL record one access entry per incoming REST request or MCP operation, including denials. Entries SHALL distinguish the authorization decision from the execution outcome and include the applicable fields in `docs/Observability.md`. Trace sampling SHALL NOT suppress access records.
+Each process SHALL record one access entry per incoming REST request or MCP operation, including denials. Entries SHALL distinguish the authorization decision from the execution outcome and include the applicable fields in `docs/Observability.html`. Trace sampling SHALL NOT suppress access records.
 
 #### Scenario: E10 Follow an allowed call and a denial
 - **WHEN** Alex reads order 42 through support and Sam tries the same tool
@@ -53,7 +53,7 @@ The Gateway and each service SHALL embed a Prometheus exporter. They SHALL expos
 - **AND** the scrape grant alone gives no catalog, business or user access
 
 ### Requirement: Count incoming requests and actual retries
-Each process SHALL increment `gateway_requests_total` and observe `gateway_request_duration_seconds` once per incoming REST request or MCP operation, including early denials. The Gateway SHALL add only additional sends to `gateway_retries_total`. All three families SHALL use the bounded labels in [the monitoring guide](../../../../../docs/Observability.md). Trace sampling SHALL NOT affect these measurements.
+Each process SHALL increment `gateway_requests_total` and observe `gateway_request_duration_seconds` once per incoming REST request or MCP operation, including early denials. The Gateway SHALL add only additional sends to `gateway_retries_total`. All three families SHALL use the bounded labels in [the monitoring guide](../../../../../docs/Observability.html). Trace sampling SHALL NOT affect these measurements.
 
 #### Scenario: E17 Distinguish denials and errors
 - **WHEN** one tool call succeeds, one is denied at the Gateway and one allowed call returns an MCP tool error over HTTP 200
@@ -85,3 +85,15 @@ Logs, spans and metrics SHALL exclude credentials, raw headers, request bodies a
 #### Scenario: Verify redaction
 - **WHEN** test requests contain distinct markers in credentials, private arguments, headers and queries
 - **THEN** no marker appears in captured logs, spans or the scraped response and failed authentication leaves unverified identity fields empty
+
+### Requirement: Audit anonymous MCP groups and resource operations
+The Gateway SHALL emit one structured access log entry and metric observation for every incoming `resources/list`, `resources/read` and anonymous MCP tool group request. Anonymous entries SHALL set `caller` to `"anonymous"` with empty user identity fields, record `tool_group`, `decision`, `outcome`, `status` and `trace_id`, and SHALL exclude unknown resource URIs and resource content from logs, spans and metric labels.
+
+#### Scenario: Audit an anonymous A2UI tool call and resource read
+- **WHEN** an unauthenticated client invokes `render_table_view` and `resources/read` for `ui://company-a2ui/shell.html` on `/mcp/a2ui`
+- **THEN** the Gateway writes one access entry per request with `caller: "anonymous"`, `tool_group: "a2ui"`, `decision: "allow"`, `outcome: "success"`, `target_service: "a2ui"` and a shared trace ID propagated to `a2ui`
+- **AND** neither logs nor Prometheus metrics contain resource HTML payloads or tool arguments
+
+#### Scenario: Redact unknown resource URIs
+- **WHEN** a client calls `resources/read` with an unrecognized URI containing a private marker
+- **THEN** the Gateway denies the request, records `operation: "unmatched"` and `outcome: "denied"`, and omits the raw URI marker from logs, spans and metrics

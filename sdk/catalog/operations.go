@@ -3,6 +3,7 @@
 package catalog
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -27,6 +29,13 @@ type Operation struct {
 	ID, Permission string
 	Retry          RetryPolicy
 	Tool           *mcp.Tool // Immutable, complete definition for a discovered tool.
+}
+
+// ServiceCatalog holds all metadata discovered from one upstream service.
+type ServiceCatalog struct {
+	Operations   Operations
+	Resources    []*mcp.Resource
+	Instructions string
 }
 
 type OpenAPIStatus int
@@ -165,50 +174,92 @@ func Read(ctx context.Context, c *http.Client, s Endpoint) (Operations, error) {
 }
 
 func ReadWithWarn(ctx context.Context, c *http.Client, s Endpoint, warn func(string)) (Operations, error) {
+	sc, err := ReadServiceWithWarn(ctx, c, s, warn)
+	if err != nil {
+		return nil, err
+	}
+	return sc.Operations, nil
+}
+
+// ReadService reads OpenAPI operations, MCP tools, optional MCP resources and
+// upstream MCP server instructions over a trusted HTTPS client.
+func ReadService(ctx context.Context, c *http.Client, s Endpoint) (ServiceCatalog, error) {
+	return ReadServiceWithWarn(ctx, c, s, nil)
+}
+
+func ReadServiceWithWarn(ctx context.Context, c *http.Client, s Endpoint, warn func(string)) (ServiceCatalog, error) {
 	ops := Operations{}
+	out := ServiceCatalog{Operations: ops}
 	base := "https://" + s.Address
 	if s.OpenAPI != "" {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+s.OpenAPI, nil)
 		if err != nil {
-			return nil, err
+			return ServiceCatalog{}, err
 		}
 		res, err := c.Do(req)
 		if err != nil {
-			return nil, err
+			return ServiceCatalog{}, err
 		}
 		defer res.Body.Close()
 		if res.StatusCode != http.StatusOK {
-			return nil, OpenAPIStatus(res.StatusCode)
+			return ServiceCatalog{}, OpenAPIStatus(res.StatusCode)
 		}
 		if err := ReadDocument(io.LimitReader(res.Body, 8<<20), ops, warn); err != nil {
-			return nil, err
+			return ServiceCatalog{}, err
 		}
 	}
 	if s.MCP != "" {
 		client := mcp.NewClient(&mcp.Implementation{Name: "gateway-catalog", Version: "1.0"}, &mcp.ClientOptions{Logger: slog.New(slog.DiscardHandler)})
 		session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: base + s.MCP, HTTPClient: c, DisableStandaloneSSE: true}, nil)
 		if err != nil {
-			return nil, err
+			return ServiceCatalog{}, err
 		}
 		defer session.Close()
+		var hasResources bool
+		if initRes := session.InitializeResult(); initRes != nil {
+			out.Instructions = strings.TrimSpace(initRes.Instructions)
+			hasResources = initRes.Capabilities != nil && initRes.Capabilities.Resources != nil
+		}
 		for tool, err := range session.Tools(ctx, nil) {
 			if err != nil {
-				return nil, err
+				return ServiceCatalog{}, err
 			}
 			permission, _ := tool.Meta[MetaKey].(string)
 			p, e := parseRetry(tool.Meta[RetryKey])
 			if e != nil {
-				return nil, fmt.Errorf("MCP %s: %w", tool.Name, e)
+				return ServiceCatalog{}, fmt.Errorf("MCP %s: %w", tool.Name, e)
 			}
 			if err := checkTool(tool); err != nil {
-				return nil, err
+				return ServiceCatalog{}, err
 			}
 			if err := ops.add("MCP "+tool.Name, tool.Name, permission, p, tool); err != nil {
-				return nil, err
+				return ServiceCatalog{}, err
 			}
 		}
+		if hasResources {
+			seen := map[string]struct{}{}
+			for res, err := range session.Resources(ctx, nil) {
+				if err != nil {
+					return ServiceCatalog{}, err
+				}
+				if res == nil || strings.TrimSpace(res.URI) == "" {
+					return ServiceCatalog{}, errors.New("MCP resource requires a URI")
+				}
+				if _, dup := seen[res.URI]; dup {
+					return ServiceCatalog{}, fmt.Errorf("duplicate MCP resource %s", res.URI)
+				}
+				if err := checkResource(res); err != nil {
+					return ServiceCatalog{}, err
+				}
+				seen[res.URI] = struct{}{}
+				out.Resources = append(out.Resources, res)
+			}
+			slices.SortFunc(out.Resources, func(a, b *mcp.Resource) int {
+				return cmp.Compare(a.URI, b.URI)
+			})
+		}
 	}
-	return ops, nil
+	return out, nil
 }
 
 // Validate schemas before passing external definitions to Server.AddTool,
@@ -221,6 +272,21 @@ func checkTool(tool *mcp.Tool) (err error) {
 	}()
 	s := mcp.NewServer(&mcp.Implementation{Name: "validate", Version: "1"}, &mcp.ServerOptions{Logger: slog.New(slog.DiscardHandler)})
 	s.AddTool(tool, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return nil, errors.New("metadata only")
+	})
+	return nil
+}
+
+// Validate resource URIs before passing external definitions to Server.AddResource,
+// which panics on malformed or relative URIs.
+func checkResource(res *mcp.Resource) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = fmt.Errorf("invalid MCP resource %s", res.URI)
+		}
+	}()
+	s := mcp.NewServer(&mcp.Implementation{Name: "validate", Version: "1"}, &mcp.ServerOptions{Logger: slog.New(slog.DiscardHandler)})
+	s.AddResource(res, func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		return nil, errors.New("metadata only")
 	})
 	return nil

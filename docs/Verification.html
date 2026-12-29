@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en" data-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Verification Record · MCP Gateway</title>
+  <link rel="stylesheet" href="assets/doc.css">
+  <script src="assets/doc.js"></script>
+</head>
+<body>
+<main>
+  <h1 data-lang="zh">Gateway 验收与测试记录</h1>
+  <h1 data-lang="en">Gateway verification record</h1>
+
+  <p data-lang="zh">运行日期：2026-12-28 至 2026-12-29。下列可重复验证均使用合成账号、测试数据和短期密钥，仓库中不含任何生产端点或真实凭证。验收条款见 <a href="../SPEC.md">SPEC.md</a>，Minikube 双入口与 Entra 实操见 <a href="Minikube-OAuth.html">Minikube 双入口与 Entra 登录</a>。</p>
+  <p data-lang="en">Run dates 2026-12-28 to 2026-12-29. The repeatable checks below use synthetic accounts, records and short-lived keys. No production endpoints or credentials are stored in this repository. See <a href="../SPEC.md">the acceptance table</a> and <a href="Minikube-OAuth.html">the split-ingress and Entra OAuth guide</a>.</p>
+
+  <h2 id="repeatable-tests">
+    <span data-lang="zh">可重复本地测试套件</span>
+    <span data-lang="en">Repeatable tests</span>
+  </h2>
+  <p data-lang="zh">在仓库根目录运行独立元数据校验、全量竞态测试、静态检查、Helm 渲染检查与 OpenSpec 严格校验：</p>
+  <p data-lang="en">From the repository root, run the independent registration checks, full race suite, static analysis, Helm render checks, and OpenSpec validation:</p>
+<pre><code>(cd sdk &amp;&amp; go test -count=1 ./catalog -run 'TestPermissionMetadata|TestReject|TestCatalogReadCannotRunTool')
+go test -count=1 ./internal/gateway ./demos/orders ./demos/support -run TestPermissionMetadata
+(cd sdk &amp;&amp; go vet ./... &amp;&amp; go test -race -count=1 ./...)
+go test -race -count=1 ./...
+go vet ./...
+deploy/helm/check-ingress.sh
+openspec validate --all --strict --no-interactive</code></pre>
+
+  <ul>
+    <li>
+      <span data-lang="zh"><code>TestThreeProcesses</code> 在独立目录启动三进程（覆盖 local 与 entra 两种模式），使用生产处理函数、真实 TLS、Go MCP 客户端与本地 OpenID 测试签发方校验工具分页与鉴权。</span>
+      <span data-lang="en"><code>TestThreeProcesses</code> starts three processes in separate directories for each mode. It compares both pages of Sam's support list with the original Support tool definitions using production handlers, real TLS connections, the Go Model Context Protocol (MCP) client, and a local OpenID issuer for the Entra profile.</span>
+    </li>
+    <li>
+      <span data-lang="zh">同时执行了 <a href="Local-Demo.html">本地三进程运行指南</a> 的独立二进制演练，验证 3 个进程、3 张证书、6 个本地监听端口、登录、REST 读取、两个 MCP 分组、日志检索和 3 个 mTLS 指标抓取，日志中无明文口令、令牌或私钥。</span>
+      <span data-lang="en">The <a href="Local-Demo.html">local walkthrough</a> was also run with standalone binaries, producing three process IDs, three certificate identities and six loopback listeners. Login, REST reads, both tool groups, log queries and three authenticated scrapes worked with no credentials in logs.</span>
+    </li>
+    <li>
+      <span data-lang="zh"><code>TestForwarding</code> 注入连续 503 验证 GET 重试：1 次客户端请求共发 4 次、记录 1 次耗时和 3 次重试，MCP 调用只发 1 次（0 次重试），缺失 REST 重试策略时自动关闭重试。</span>
+      <span data-lang="en"><code>TestForwarding</code> induces repeated 503 responses: one GET produces four sends, one duration measurement and three retries, while MCP produces one send and zero retries. Missing REST retry metadata disables retries safely.</span>
+    </li>
+    <li>
+      <span data-lang="zh"><code>TestMountedFileRotation</code>、<code>TestHTTPSCache</code>、<code>TestHTTPSKeyRefresh</code> 及 Entra 套件验证文件/HTTPS 公钥轮换、v2.0 签发者、必需声明、过期与 30 秒时钟容差。</span>
+      <span data-lang="en"><code>TestMountedFileRotation</code>, <code>TestHTTPSCache</code>, <code>TestHTTPSKeyRefresh</code> and Entra tests cover file/HTTPS key rotation, fixed v2.0 issuer, signing key discovery, required claims, expiry and 30-second clock skew tolerance.</span>
+    </li>
+    <li>
+      <span data-lang="zh"><code>TestPermissionMetadataOAuth</code>、<code>oauth_test.go</code> 与 <code>oauth_broker_test.go</code> 验证无状态 Entra OAuth 2.1 Broker 对齐 <code>review/oauth.openapi.yaml</code>，涵盖预登记客户端、动态注册与同意页、PKCE S256、单分组令牌绑定、双密钥 <code>state-key</code> 轮换、可选浏览器 CORS 及上游 502 错误处理。</span>
+      <span data-lang="en"><code>TestPermissionMetadataOAuth</code>, <code>oauth_test.go</code> and <code>oauth_broker_test.go</code> verify the stateless Entra OAuth 2.1 broker against <code>review/oauth.openapi.yaml</code>, including preauthorized clients, dynamic registration and consent, PKCE S256, single-group token binding, two-key <code>state-key</code> rotation, opt-in browser CORS and upstream 502 handling.</span>
+    </li>
+    <li>
+      <span data-lang="zh"><code>TestAnonymousMCPAppsAndDemoInstructionsIntegration</code> 与 <code>TestAnonymousMCPAppsResourcesAndInstructions</code> 验证匿名 <code>/mcp/a2ui</code>（无用户令牌、OAuth 发现返回 404、纯 mTLS 转发）、MCP Apps <code>resources/list</code> 与 <code>resources/read</code>、<code>structuredContent</code> 与 <code>_meta.ui</code> 透传、<code>instructions</code> 合成、<code>descriptionSuffix</code> 优先级及未知资源 URI 日志脱敏；并在 Minikube 实集群完成端到端联调（Entra 业务 MCP + 免认证 mTLS A2UI 渲染）。</span>
+      <span data-lang="en"><code>TestAnonymousMCPAppsAndDemoInstructionsIntegration</code> and <code>TestAnonymousMCPAppsResourcesAndInstructions</code> verify anonymous <code>/mcp/a2ui</code> (no user token, OAuth metadata 404, mTLS-only forwarding), MCP Apps <code>resources/list</code> and <code>resources/read</code>, <code>structuredContent</code> and <code>_meta.ui</code> preservation, synthesized <code>instructions</code>, <code>descriptionSuffix</code> precedence, and unknown URI redaction, alongside live Minikube end-to-end verification with Entra business MCPs and mTLS A2UI rendering.</span>
+    </li>
+    <li>
+      <span data-lang="zh"><code>TestLoginPrefixedTicketID</code>、<code>TestLoginPrefixedOrderID</code>、<code>checkAutoRecords</code> 与 <code>deploy/helm/check-ingress.sh</code> 验证 <code>/mcp/all</code>、<code>loginPrefixedID</code>、<code>includeLogin</code>、确定性 <code>autoDemoRecords</code> 与 Helm 统一渲染（含可选 <code>workloads.a2ui</code> 与双入口隔离）。</span>
+      <span data-lang="en"><code>TestLoginPrefixedTicketID</code>, <code>TestLoginPrefixedOrderID</code>, <code>checkAutoRecords</code> and <code>deploy/helm/check-ingress.sh</code> verify <code>/mcp/all</code>, <code>loginPrefixedID</code>, <code>includeLogin</code>, deterministic <code>autoDemoRecords</code> and unified Helm chart rendering (including optional <code>workloads.a2ui</code> and split-ingress isolation).</span>
+    </li>
+  </ul>
+
+  <h2 id="controlled-identity">
+    <span data-lang="zh">受控身份测试（E12–E17）</span>
+    <span data-lang="en">Controlled identity tests (E12–E17)</span>
+  </h2>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th><span data-lang="zh">实测结果</span><span data-lang="en">Observed result</span></th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>E12</td><td><span data-lang="zh">缺失或非法模式阻止启动；两种模式互拒对方令牌；Entra 模式不加载本地账号文件且无登录路由。</span><span data-lang="en">Invalid or missing mode choices stopped startup. Each mode rejected the other mode's token. Entra had no local user files or login route.</span></td></tr>
+        <tr><td>E13</td><td><span data-lang="zh">两个已验证 AD 组映射到本地角色，REST 与 MCP 通过内部令牌保持租户和对象 ID。</span><span data-lang="en">Two verified groups yielded the two local reader roles. REST and MCP reads kept the tenant and object ID through the internal token.</span></td></tr>
+        <tr><td>E14</td><td><span data-lang="zh">无效凭证与未知密钥返回 401；缺少委托作用域返回 403；刷新后的新受信任签发密钥可正常通过。</span><span data-lang="en">Invalid credentials and unresolved keys returned 401. Insufficient delegated scope returned 403. A new trusted signing key worked after refresh.</span></td></tr>
+        <tr><td>E15</td><td><span data-lang="zh">空组、缺组、非法组、超限组与未映射组均不授予工具或业务访问权，且不发起目录补查。</span><span data-lang="en">Empty, absent, invalid, over-limit and unmapped groups yielded no tools or business access. No directory lookup occurred.</span></td></tr>
+        <tr><td>E16</td><td><span data-lang="zh">缺租户配置拒绝热更新；清空租户映射立即废止旧令牌和已打开会话权限；AD 组成员变更在新令牌中生效。</span><span data-lang="en">A missing tenant rejected the update. An empty tenant map removed access from an old token and an open session. A membership change was visible in a newly issued token.</span></td></tr>
+        <tr><td>E17</td><td><span data-lang="zh">两种模式真实抓取均准确计数成功、拒绝与工具失败；撤权在复用连接上立即返回 403；GET 重试准确记录 4 次发送和 3 次重试。</span><span data-lang="en">Real scrapes in both modes counted three client tool calls and two Orders calls for success, denial and tool failure. Revocation returned 403 on reused connections. The retry fixture checked the four-send case.</span></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="restricted-cluster">
+    <span data-lang="zh">隔离集群验证（E01–E11 与 E18）</span>
+    <span data-lang="en">Restricted cluster (E01–E11 &amp; E18)</span>
+  </h2>
+  <p data-lang="zh">在独立 K3s 集群（Kubernetes v1.37.4、Prometheus Operator v0.96.0、Prometheus v3.17.0、OpenTelemetry Collector v0.167.0）使用 <a href="../deploy/kubernetes/v1/README.md">trial overlay</a> 完成完整验证，包含双副本扩容监控目标自动发现（E18）、三文件证书热轮换不中断业务、18 项 ExternalSecret 服务端干跑校验及 E01–E11 全量本地认证、撤权、故障降级、重试与跨服务链路追踪验收。</p>
+  <p data-lang="en">A disposable single-node K3s cluster (Kubernetes v1.37.4, Prometheus Operator v0.96.0, Prometheus v3.17.0, OpenTelemetry Collector v0.167.0) ran <a href="../deploy/kubernetes/v1/README.md">the trial overlay</a>, verifying ServiceMonitor scaling and isolation (E18), zero-downtime three-file certificate rotation, strict dry-run validation of 18 ExternalSecret manifests, and full E01–E11 cluster checks covering local auth, revocation, failover, retries, and end-to-end trace correlation.</p>
+
+  <h2 id="pre-release">
+    <span data-lang="zh">生产上线前验收提醒</span>
+    <span data-lang="en">Pre-release acceptance</span>
+  </h2>
+  <p data-lang="zh">Git 中的可重复测试刻意不包含生产 Entra 租户 ID、客户端密钥和真实令牌。生产上线前须在目标组织的 Entra 测试租户（参考 <a href="Minikube-OAuth.html">Minikube 双入口与 Entra 登录</a>）逐副本复测 E12–E16，核对应用注册、v2.0 访问令牌、签发密钥发现、委托作用域与真实 AD 组映射，并将日期、版本和结果记录到变更单（严禁包含口令、令牌、私钥或敏感标识）。</p>
+  <p data-lang="en">Repeatable tests in Git intentionally exclude real Microsoft Entra tenant IDs, client secrets and user tokens. Before production rollout, sign in against the target organization's Entra test tenant (see <a href="Minikube-OAuth.html">Minikube split-ingress and Entra login</a>) and repeat applicable E12–E16 checks on each replica. Record the date, build and results in your change ticket without passwords, tokens, signing keys or sensitive identifiers.</p>
+</main>
+</body>
+</html>

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"example.com/mcp-gateway/demos/internal/records"
 	"example.com/mcp-gateway/internal/demokit"
 	"example.com/mcp-gateway/sdk/testkit"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -70,11 +71,11 @@ func call(t *testing.T, s *mcp.ClientSession, name, key, id string, expect strin
 func (s *stack) checkOrderLogin(t *testing.T) {
 	t.Helper()
 	for _, tc := range []struct {
-		oid, login, orders string
+		oid, login, wantID string
 	}{
-		{"entra-alex", "alice@example.test", `[{"orderID":"alice@example.test-42"}]`},
-		{"other-user", "alice@example.test", "[]"},
-		{"entra-alex", "", `[{"orderID":"42"}]`},
+		{"entra-alex", "alice@example.test", "alice@example.test-42"},
+		{"other-user", "alice@example.test", ""},
+		{"entra-alex", "", "42"},
 	} {
 		token := s.issuer.Token(t, map[string]any{
 			"oid": tc.oid, "preferred_username": tc.login, "groups": []string{`CORP\Order Readers`},
@@ -82,8 +83,18 @@ func (s *stack) checkOrderLogin(t *testing.T) {
 		session := s.group(t, token, "all", "")
 		res, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_orders", Arguments: map[string]string{}})
 		testkit.Check(t, err)
-		if res.IsError || len(res.Content) == 0 || res.Content[0].(*mcp.TextContent).Text != tc.orders {
-			t.Fatal("display login changed order ownership")
+		if res.IsError || len(res.Content) == 0 {
+			t.Fatal("list_orders failed")
+		}
+		rawList := res.Content[0].(*mcp.TextContent).Text
+		var orders []records.Order
+		testkit.Check(t, json.Unmarshal([]byte(rawList), &orders))
+		if tc.wantID == "" {
+			if rawList != "[]" || len(orders) != 0 {
+				t.Fatal("display login changed order ownership")
+			}
+		} else if len(orders) != 1 || orders[0].OrderID != tc.wantID || orders[0].OrderNumber != "ORD-2026-0042" || len(orders[0].Items) != 3 || len(orders[0].Timeline) != 4 || orders[0].Total <= 0 {
+			t.Fatalf("unexpected rich order payload: %+v", orders)
 		}
 		if tc.login == "" {
 			if len(res.Content) != 1 {
@@ -93,10 +104,8 @@ func (s *stack) checkOrderLogin(t *testing.T) {
 			t.Fatal("expected the complete verified account, even for an empty list")
 		}
 		if tc.login != "" && tc.oid == "entra-alex" {
-			var orders []struct{ OrderID string }
-			testkit.Check(t, json.Unmarshal([]byte(res.Content[0].(*mcp.TextContent).Text), &orders))
 			detail := call(t, session, "get_order", "orderID", orders[0].OrderID, "success")
-			if "["+string(detail)+"]" != tc.orders {
+			if "["+string(detail)+"]" != rawList {
 				t.Fatal("order number from list did not round-trip")
 			}
 			call(t, session, "get_order", "orderID", tc.login+"-77", "failure")
@@ -121,10 +130,10 @@ func (s *stack) checkTicketLogin(t *testing.T) {
 	sam := session("entra-sam", login)
 	expectTools(t, sam, "get_ticket", "list_tickets")
 	list := call(t, sam, "list_tickets", "", "", "success")
-	var tickets []struct{ TicketID string }
+	var tickets []records.Ticket
 	testkit.Check(t, json.Unmarshal(list, &tickets))
-	if len(tickets) != 1 || tickets[0].TicketID != login+"-T9" {
-		t.Fatal("expected verified login and complete ticket ID")
+	if len(tickets) != 1 || tickets[0].TicketID != login+"-T9" || tickets[0].TicketNumber != "SUP-2026-0009" || len(tickets[0].Comments) < 2 || len(tickets[0].Checklist) != 3 {
+		t.Fatalf("expected verified login and rich ticket payload: %+v", tickets)
 	}
 	detail := call(t, sam, "get_ticket", "ticketID", tickets[0].TicketID, "success")
 	if "["+string(detail)+"]" != string(list) {
@@ -141,7 +150,9 @@ func (s *stack) checkTicketLogin(t *testing.T) {
 	if string(call(t, session("other-user", login), "list_tickets", "", "", "success")) != "[]" {
 		t.Fatal("shared login granted another user's tickets")
 	}
-	if string(call(t, session("entra-sam", ""), "list_tickets", "", "", "success")) != `[{"ticketID":"T9"}]` {
+	var unprefixed []records.Ticket
+	testkit.Check(t, json.Unmarshal(call(t, session("entra-sam", ""), "list_tickets", "", "", "success"), &unprefixed))
+	if len(unprefixed) != 1 || unprefixed[0].TicketID != "T9" || unprefixed[0].Subject == "" {
 		t.Fatal("missing login should preserve the original ticket number")
 	}
 }
@@ -241,15 +252,24 @@ func (s *stack) walkthrough(t *testing.T) {
 		path := "/" + row.collection
 		_, list := s.get(t, row.token, path, 200)
 		toolList := call(t, row.session, "list_"+row.collection, "", "", "success")
-		want := `{"` + row.key + `":"` + row.mine + `"}`
-		wantTool := `{"` + row.key + `":"` + row.login + "-" + row.mine + `"}`
-		if string(list) != "["+want+"]" || string(toolList) != "["+wantTool+"]" {
+		var restRows, mcpRows []map[string]any
+		testkit.Check(t, json.Unmarshal(list, &restRows))
+		testkit.Check(t, json.Unmarshal(toolList, &mcpRows))
+		if len(restRows) != 1 || restRows[0][row.key] != row.mine || len(mcpRows) != 1 || mcpRows[0][row.key] != row.login+"-"+row.mine {
 			t.Fatalf("wrong list owner for %s", row.collection)
 		}
 		trace, data := s.get(t, row.token, path+"/"+row.mine, 200)
 		tool := call(t, row.session, "get_"+row.name, row.key, row.mine, "success")
-		if string(data) != want || string(tool) != wantTool {
+		if "["+string(data)+"]" != string(list) || "["+string(tool)+"]" != string(toolList) {
 			t.Fatalf("wrong record for %s", row.name)
+		}
+		// Ensure REST and MCP carry identical rich business attributes apart from the MCP login-prefixed ID.
+		var restObj, mcpObj map[string]any
+		testkit.Check(t, json.Unmarshal(data, &restObj))
+		testkit.Check(t, json.Unmarshal(tool, &mcpObj))
+		mcpObj[row.key] = row.mine
+		if !reflect.DeepEqual(restObj, mcpObj) || len(restObj) < 15 {
+			t.Fatalf("rich %s attributes diverged or incomplete: %v", row.name, restObj)
 		}
 		deny, _ := s.get(t, row.token, path+"/"+row.other, 403)
 		call(t, row.session, "get_"+row.name, row.key, row.other, "failure")
@@ -260,7 +280,9 @@ func (s *stack) walkthrough(t *testing.T) {
 	}
 	// The support group shares a tool whose owning service is Orders.
 	before = s.apps["order"].businessCount(t)
-	if string(call(t, support, "get_order", "orderID", "alex-42", "success")) != `{"orderID":"alex-42"}` || s.apps["order"].businessCount(t) != before+1 {
+	var sharedOrder records.Order
+	testkit.Check(t, json.Unmarshal(call(t, support, "get_order", "orderID", "alex-42", "success"), &sharedOrder))
+	if sharedOrder.OrderID != "alex-42" || sharedOrder.OrderNumber != "ORD-2026-0042" || len(sharedOrder.Items) != 3 || s.apps["order"].businessCount(t) != before+1 {
 		t.Fatal("shared tool did not make exactly one scoped call")
 	}
 	s.get(t, s.sam, "/orders/42", 403)

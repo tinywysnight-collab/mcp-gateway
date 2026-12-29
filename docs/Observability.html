@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en" data-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Observability &amp; Audit Guide · MCP Gateway</title>
+  <link rel="stylesheet" href="assets/doc.css">
+  <script src="assets/doc.js"></script>
+</head>
+<body>
+<main>
+  <h1 data-lang="zh">可观测性与访问审计指南</h1>
+  <h1 data-lang="en">Who accessed what through the Gateway?</h1>
+
+  <p data-lang="zh">审计排查从 Gateway 访问日志开始：先按租户 ID 和用户 ID 检索，再按 <code>trace_id</code> 串联下游每一跳服务。用户名可能变更，仅作展示；唯一主键在本地模式为 <code>tenant_id="local"</code> + 稳定账号 ID，在 Entra 模式为已验证的 <code>tid</code> + <code>oid</code>。下游服务从已验签的内部 JWT 读取 <code>tid</code> 与 <code>sub</code>。匿名 MCP 工具组请求记录 <code>caller: "anonymous"</code> 并保持用户字段为空。<code>tool_group</code> 标识本次请求的 MCP URL 分组。</p>
+  <p data-lang="en">Start with the Gateway access log. Search by tenant ID and user ID, then use the trace ID to follow the call through downstream services. A username can change, so use it only as a display label. In local mode, record <code>local</code> in <code>tenant_id</code> and the stable account ID in <code>user_id</code>. In Entra mode, use verified <code>tid</code> and <code>oid</code>. Downstream services use <code>tid</code> and <code>sub</code> from the internal token. Anonymous MCP groups log <code>caller: "anonymous"</code> with empty user fields. <code>tool_group</code> identifies the selected MCP URL group.</p>
+
+  <h2 id="four-signals">
+    <span data-lang="zh">四类可观测信号</span>
+    <span data-lang="en">Four signals</span>
+  </h2>
+  <p data-lang="zh">Gateway、Orders 和 Support 各自内嵌指标暴露。设置 <code>OTEL_EXPORTER_OTLP_ENDPOINT</code> 或 <code>OTEL_EXPORTER_OTLP_TRACES_ENDPOINT</code> 可通过 OpenTelemetry Protocol（OTLP）发送追踪；未设置时仍照常生成 trace ID、写结构化日志并提供本地指标。详见 <a href="Local-Demo.html">本地运行指南</a> 和 <a href="../deploy/kubernetes/v1/README.md">集群部署指南</a>。</p>
+  <p data-lang="en">The Gateway, Orders and Support each serve their own metrics. Set <code>OTEL_EXPORTER_OTLP_ENDPOINT</code> or <code>OTEL_EXPORTER_OTLP_TRACES_ENDPOINT</code> to export traces over the OpenTelemetry Protocol (OTLP). Without an endpoint, the applications still create trace IDs, write logs and serve metrics. See <a href="Local-Demo.html">the local run</a> and <a href="../deploy/kubernetes/v1/README.md">the deployment guide</a>.</p>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th><span data-lang="zh">信号</span><span data-lang="en">Signal</span></th>
+          <th><span data-lang="zh">用途</span><span data-lang="en">What it tells you</span></th>
+          <th><span data-lang="zh">去向</span><span data-lang="en">Where it goes</span></th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td><span data-lang="zh">链路追踪（Trace）</span><span data-lang="en">Trace</span></td><td><span data-lang="zh">请求经过哪些服务及各跳耗时</span><span data-lang="en">Which services handled a request and how long each step took</span></td><td><span data-lang="zh">经 HTTPS OTLP 到 OpenTelemetry Collector → Tempo + Amazon S3</span><span data-lang="en">OTLP over HTTPS to OpenTelemetry Collector, then Tempo with Amazon S3 storage</span></td></tr>
+        <tr><td><span data-lang="zh">指标（Metrics）</span><span data-lang="en">Metrics</span></td><td><span data-lang="zh">请求量、时延、拒绝、错误与重试次数</span><span data-lang="en">Request count, duration, denied requests, errors and retries</span></td><td><span data-lang="zh">Prometheus 经双向 TLS（mTLS）抓取各副本 <code>GET /metrics</code></span><span data-lang="en">Prometheus scrapes each replica over mutual TLS (mTLS) at <code>GET /metrics</code></span></td></tr>
+        <tr><td><span data-lang="zh">访问日志（Access log）</span><span data-lang="en">Access log</span></td><td><span data-lang="zh">谁访问了什么、命中哪条规则、结果如何</span><span data-lang="en">Who requested what, which rule applied and what happened</span></td><td><span data-lang="zh">stdout 单行 JSON（<code>log_type=access</code>），全量保留不采样</span><span data-lang="en">JSON on stdout with <code>log_type=access</code> (never sampled)</span></td></tr>
+        <tr><td><span data-lang="zh">事件日志（Event log）</span><span data-lang="en">Event log</span></td><td><span data-lang="zh">启动、配置热更新、证书与密钥轮换及失败</span><span data-lang="en">Startup, rule reloads, key rotation and rejected updates</span></td><td><span data-lang="zh">stdout 单行 JSON（<code>log_type=event</code>）</span><span data-lang="en">JSON on stdout with <code>log_type=event</code></span></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="request-metrics">
+    <span data-lang="zh">请求指标</span>
+    <span data-lang="en">Request metrics</span>
+  </h2>
+  <p data-lang="zh">每个进程内嵌 <code>prometheus/client_golang</code> 与 <code>promhttp</code> 独立注册表，无需 Prometheus 地址、Sidecar 或 OTLP 指标推送。</p>
+  <p data-lang="en">Each process embeds a private Prometheus registry served with <code>promhttp</code>. It needs no Prometheus URL, sidecar or OTLP metrics pipeline.</p>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th><span data-lang="zh">指标族</span><span data-lang="en">Family</span></th>
+          <th><span data-lang="zh">类型</span><span data-lang="en">Type</span></th>
+          <th><span data-lang="zh">记录时机</span><span data-lang="en">When to record</span></th>
+          <th><span data-lang="zh">受限标签</span><span data-lang="en">Bounded labels</span></th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td><code>gateway_requests_total</code></td><td>Counter</td><td><span data-lang="zh">每次入站 REST/MCP 操作（含早期拒绝）计 1 次</span><span data-lang="en">Once per incoming REST request or MCP operation, including early denials</span></td><td><code>protocol</code>, <code>operation</code>, <code>target</code>, <code>decision</code>, <code>outcome</code></td></tr>
+        <tr><td><code>gateway_request_duration_seconds</code></td><td>Histogram</td><td><span data-lang="zh">同次请求全过程耗时（含重试）</span><span data-lang="en">Once for the same request through final response or denial, including retries</span></td><td><span data-lang="zh">同上</span><span data-lang="en">Same as request counter</span></td></tr>
+        <tr><td><code>gateway_retries_total</code></td><td>Counter</td><td><span data-lang="zh">仅 Gateway：首次发送之后每次实际发出的重试 +1</span><span data-lang="en">Gateway only. Add one per extra send after the first attempt</span></td><td><code>protocol</code>, <code>operation</code>, <code>target</code></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p data-lang="zh">指标标签严禁出现令牌、用户名、租户、用户 ID、AD 组值、资源 ID、trace ID、原始路径、未知工具名或未知资源 URI。</p>
+  <p data-lang="en">Keep tokens, usernames, tenant/user/group/resource values, trace IDs, raw paths, query strings, unknown tool names and unknown resource URIs out of metric labels.</p>
+<pre><code>sum by (protocol, operation, decision, outcome) (
+  rate(gateway_requests_total{namespace="business", service="gateway"}[5m])
+)
+
+histogram_quantile(0.95, sum by (le, protocol, operation) (
+  rate(gateway_request_duration_seconds_bucket{namespace="business", service="gateway"}[5m])
+))</code></pre>
+
+  <h2 id="protect-metrics">
+    <span data-lang="zh">保护 <code>/metrics</code> 端口</span>
+    <span data-lang="en">Protect the metrics endpoint</span>
+  </h2>
+  <p data-lang="zh"><code>GET /metrics</code> 必须监听独立内网端口（默认 <code>:9090</code>），禁止出现在业务端口、外部 Ingress、OpenAPI、MCP 目录或 <code>routes.yaml</code>。每次抓取经 mTLS 校验专用监控客户端证书并核对 <code>metrics.read</code> 授权：</p>
+  <p data-lang="en">Serve <code>GET /metrics</code> on a separate internal port (default <code>:9090</code>), outside application ports, external Ingress, OpenAPI, MCP catalogs and <code>routes.yaml</code>. Verify the monitoring mTLS certificate and <code>metrics.read</code> on every scrape:</p>
+<pre><code>- caller: prometheus.observability.svc.cluster.local
+  action: metrics.read</code></pre>
+
+  <h2 id="kubernetes-discovery">
+    <span data-lang="zh">Kubernetes 自动发现（ServiceMonitor）</span>
+    <span data-lang="en">Kubernetes discovery</span>
+  </h2>
+  <p data-lang="zh">使用 Prometheus Operator 为每个工作负载配置独立 <code>ServiceMonitor</code>（标签 <code>team: gateway</code>），按 Service 标签和 <code>metrics</code> 端口发现就绪副本，经 mTLS 与 <code>tlsConfig.serverName</code> 抓取，并用 NetworkPolicy 限制仅 Prometheus Pod 可达 <code>9090</code>。</p>
+  <p data-lang="en">Use Prometheus Operator with one <code>ServiceMonitor</code> per workload (labeled <code>team: gateway</code>), selecting Services by label and named port <code>metrics</code>, scraping over mTLS with <code>tlsConfig.serverName</code>, and restricting port <code>9090</code> to Prometheus pods via NetworkPolicy.</p>
+<pre><code>apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: gateway
+  namespace: observability
+  labels:
+    team: gateway
+spec:
+  namespaceSelector:
+    matchNames: [business]
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: gateway
+  endpoints:
+    - port: metrics
+      scheme: https
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 10s
+      relabelings:
+        - sourceLabels: [__meta_kubernetes_pod_ready]
+          regex: "true"
+          action: keep
+      tlsConfig:
+        serverName: gateway.business.svc.cluster.local
+        ca: {secret: {name: enterprise-ca, key: ca.crt}}
+        cert: {secret: {name: prometheus-scrape-cert, key: tls.crt}}
+        keySecret: {name: prometheus-scrape-key, key: tls.key}</code></pre>
+
+  <h2 id="structured-logs">
+    <span data-lang="zh">结构化 JSON 日志</span>
+    <span data-lang="en">Structured logs</span>
+  </h2>
+  <p data-lang="zh">stdout 每行输出一个 JSON 对象，固定包含 UTC <code>time</code>、<code>level</code>、<code>service</code>、<code>log_type</code>、<code>event</code> 和 <code>msg</code>；状态码、耗时和 <code>retry_count</code> 为 JSON 数字，键名唯一且为 <code>snake_case</code>。访问日志覆盖 REST 请求、MCP <code>tools/list</code>、<code>tools/call</code>、<code>resources/list</code>、<code>resources/read</code> 及匿名工具组请求。</p>
+  <p data-lang="en">Write one JSON object per line to stdout with UTC <code>time</code>, <code>level</code>, <code>service</code>, <code>log_type</code>, <code>event</code> and <code>msg</code>. Use unique <code>snake_case</code> keys and JSON numbers for status codes, durations and <code>retry_count</code>. Access logs cover REST requests, MCP <code>tools/list</code>, <code>tools/call</code>, <code>resources/list</code>, <code>resources/read</code> and anonymous group calls.</p>
+<pre><code>{
+  "time": "2026-12-28T03:42:00Z",
+  "level": "INFO",
+  "log_type": "access",
+  "event": "request_completed",
+  "msg": "request completed",
+  "service": "gateway",
+  "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+  "span_id": "00f067aa0ba902b7",
+  "tenant_id": "tenant-A",
+  "user_id": "u-17",
+  "username": "alex",
+  "client_id": "portal",
+  "caller": "portal",
+  "target": "order.business.svc.cluster.local:8443",
+  "protocol": "MCP",
+  "tool_group": "orders",
+  "operation": "get_order",
+  "resource_type": "order",
+  "resource_id": "42",
+  "permission": "order.read",
+  "policy_version": "v1",
+  "decision": "allow",
+  "outcome": "success",
+  "http_status": 200,
+  "mcp_error": 0,
+  "reason": "",
+  "retry_count": 0,
+  "duration_ms": 18.4
+}</code></pre>
+
+  <h2 id="find-a-users-requests">
+    <span data-lang="zh">检索某用户的访问与跨服务链路</span>
+    <span data-lang="en">Find a user's requests</span>
+  </h2>
+<pre><code>jq -c 'select(.log_type=="access" and .service=="gateway" and .tenant_id=="local" and .user_id=="u-17") | {time,operation,resource_type,resource_id,decision,outcome,trace_id}' access.jsonl
+TRACE_ID=$(jq -sr 'map(select(.service=="gateway" and .user_id=="u-17" and .operation=="GET /orders/{orderID}" and .http_status==200)) | last.trace_id // empty' access.jsonl)
+[ -n "$TRACE_ID" ] &amp;&amp; jq -c --arg id "$TRACE_ID" 'select(.trace_id==$id) | {service,caller,target,operation,decision,outcome,duration_ms}' access.jsonl</code></pre>
+
+  <h2 id="verification">
+    <span data-lang="zh">本地与集群验证</span>
+    <span data-lang="en">Verification</span>
+  </h2>
+<pre><code>(cd sdk &amp;&amp; go test -race -count=1 ./telemetry ./mtls)
+go test -race -count=1 ./internal/gateway ./demos/integration</code></pre>
+  <p data-lang="zh">上述测试覆盖跨服务追踪传递、敏感字段与未知 URI 脱敏、真实 Prometheus mTLS 抓取、重试次数统计以及匿名分组审计（E17/E18）。</p>
+  <p data-lang="en">These tests cover trace propagation, credential and unknown-URI redaction, real mTLS Prometheus scrapes, retry counts and anonymous group auditing (E17/E18).</p>
+</main>
+</body>
+</html>

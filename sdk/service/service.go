@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 
 	"example.com/mcp-gateway/sdk/catalog"
 	"example.com/mcp-gateway/sdk/config"
@@ -118,7 +119,15 @@ func (s *Service) Bindings(resource Resource) *catalog.Bindings {
 }
 
 func (s *Service) ToolServer(name string) *mcp.Server {
-	server := mcp.NewServer(&mcp.Implementation{Name: name, Version: "1"}, &mcp.ServerOptions{PageSize: 1, Logger: slog.New(slog.DiscardHandler)})
+	return s.ToolServerWithInstructions(name, "")
+}
+
+func (s *Service) ToolServerWithInstructions(name, instructions string) *mcp.Server {
+	server := mcp.NewServer(&mcp.Implementation{Name: name, Version: "1"}, &mcp.ServerOptions{
+		PageSize:     1,
+		Logger:       slog.New(slog.DiscardHandler),
+		Instructions: strings.TrimSpace(instructions),
+	})
 	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			switch method {

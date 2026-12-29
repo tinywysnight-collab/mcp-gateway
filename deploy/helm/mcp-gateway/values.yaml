@@ -232,3 +232,27 @@ workloads:
         memory: 64Mi
       limits:
         memory: 256Mi
+
+  # Optional stateless MCP Apps UI renderer (externally built mTLS image).
+  # Remains internal-only behind Gateway (/mcp/a2ui); never creates a separate Ingress.
+  a2ui:
+    enabled: false
+    replicas: 1
+    image:
+      repository: localhost/mcp-gateway/a2ui
+      tag: v1
+      pullPolicy: IfNotPresent
+    dns: a2ui.business.svc.cluster.local
+    companyDNS: a2ui.internal.company.com
+    port: 8443
+    env: []
+    tls:
+      certSecret: a2ui-tls-cert
+      keySecret: a2ui-tls-key
+      combinedSecret: a2ui-tls
+    resources:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        memory: 512Mi

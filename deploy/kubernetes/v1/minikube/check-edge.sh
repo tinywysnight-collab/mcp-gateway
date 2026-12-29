@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Read-only checks, except for a deliberately invalid local login.
-# Requires the loopback port-forward described in docs/Minikube-OAuth.md.
+# Requires the loopback port-forward described in docs/Minikube-OAuth.html.
 set -euo pipefail
 kube=(kubectl --context minikube)
 work=$(mktemp -d)

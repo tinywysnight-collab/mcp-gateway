@@ -58,6 +58,14 @@ helm template mcp-gateway "$chart" --set authMode=entra,ingress.enabled=true,ent
 grep -q 'path: "/oauth/register"' "$work/dynamic"
 test "$(grep -c '^kind: ExternalSecret$' "$work/eks")" -eq 16
 test "$(grep -c '^kind: Certificate$' "$work/entra")" -eq 7
+render --set workloads.a2ui.enabled=true > "$work/a2ui"
+test "$(grep -c '^kind: Certificate$' "$work/a2ui")" -eq 8
+test "$(grep -c '^kind: Ingress$' "$work/a2ui")" -eq 2
+grep -q 'name: a2ui-tls' "$work/a2ui"
+grep -q 'anonymous: true' "$work/a2ui"
+grep -q 'serverName: a2ui.business.svc.cluster.local' "$work/a2ui"
+grep -q 'name: a2ui$' "$work/a2ui"
+if grep -q 'subPath:' "$work/a2ui"; then exit 1; fi
 for setting in entra.oauth.issuerURL=https://gateway.localhost:18443 entra.oauth.enabled=false entra.oauth.publicURL=https://example.org/path 'ingress.restPrefixes[0]=/'; do
   if render --set authMode=entra --set "$setting" > /dev/null 2>&1; then
     echo "Unexpected success for $setting" >&2

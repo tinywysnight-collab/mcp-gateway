@@ -120,7 +120,7 @@ func (g *Gateway) metadata(w http.ResponseWriter, r *http.Request, a *telemetry.
 		data = g.oauth.AuthServerMetadata()
 	default:
 		group := strings.TrimPrefix(r.URL.Path, resourceMeta+"/mcp/")
-		if group == "" || strings.Contains(group, "/") || !g.routes.HasGroup(group) {
+		if group == "" || strings.Contains(group, "/") || !g.hasProtectedGroup(group) {
 			reject(w, r, a, 404, "NOT_FOUND", "No such group.")
 			return
 		}
@@ -196,6 +196,10 @@ var approval = template.Must(template.New("consent").Parse(`<!doctype html>
 <form method="post" action="/oauth/authorize"><input type="hidden" name="ticket" value="{{.Ticket}}">
 <button name="decision" value="allow">Allow and continue</button> <button name="decision" value="deny">Cancel</button></form></main></body></html>`))
 
+func (g *Gateway) hasProtectedGroup(group string) bool {
+	return g.routes.HasGroup(group) && !g.routes.IsAnonymousGroup(group)
+}
+
 func (g *Gateway) authorize(w http.ResponseWriter, r *http.Request, a *telemetry.Access) {
 	q, ok := params(w, r)
 	if !ok {
@@ -203,7 +207,7 @@ func (g *Gateway) authorize(w http.ResponseWriter, r *http.Request, a *telemetry
 		return
 	}
 	if g.oauth.PreauthorizedOnly() {
-		target, state, err := g.oauth.DirectAuthorize(q, g.routes.HasGroup)
+		target, state, err := g.oauth.DirectAuthorize(q, g.hasProtectedGroup)
 		if err != nil {
 			writeOAuthError(w, a, 400, err.Error())
 			return
@@ -214,7 +218,7 @@ func (g *Gateway) authorize(w http.ResponseWriter, r *http.Request, a *telemetry
 		w.WriteHeader(http.StatusFound)
 		return
 	}
-	c, err := g.oauth.Prepare(q, g.routes.HasGroup)
+	c, err := g.oauth.Prepare(q, g.hasProtectedGroup)
 	if err != nil {
 		writeOAuthError(w, a, 400, err.Error())
 		return

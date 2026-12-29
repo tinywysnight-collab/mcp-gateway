@@ -27,8 +27,17 @@ data:
     targets:
     {{- range $name, $target := .Values.workloads.gateway.targets }}
       {{ $name }}:
+        {{- if $target.anonymous }}
+        anonymous: true
+        {{- else }}
         audience: {{ $target.audience }}
+        {{- end }}
         serverName: {{ $target.serverName }}
+    {{- end }}
+    {{- if and .Values.workloads.a2ui.enabled (not (hasKey .Values.workloads.gateway.targets "a2ui")) }}
+      a2ui:
+        anonymous: true
+        serverName: {{ .Values.workloads.a2ui.dns }}
     {{- end }}
     {{- if eq .Values.authMode "local" }}
     local:

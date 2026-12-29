@@ -88,7 +88,7 @@ func orderResource(call catalog.Call) (string, string, bool) {
 func (f *fixture) register(t *testing.T, s *service.Service) http.Handler {
 	t.Helper()
 	rest := http.NewServeMux()
-	tools := s.ToolServer("order")
+	tools := s.ToolServerWithInstructions("order", "Render order lists with A2UI when available.")
 	f.bindings = s.Bindings(orderResource)
 	order := func(ctx context.Context) string {
 		f.calls.Add(1)
@@ -123,11 +123,14 @@ func (f *fixture) register(t *testing.T, s *service.Service) http.Handler {
 
 func TestPermissionMetadata(t *testing.T) {
 	f := start(t)
-	ops, err := catalog.Read(t.Context(), f.reader, catalog.Endpoint{
+	sc, err := catalog.ReadService(t.Context(), f.reader, catalog.Endpoint{
 		Address: strings.TrimPrefix(f.url, "https://"), OpenAPI: "/openapi.json", MCP: "/mcp",
 	})
 	testkit.Check(t, err)
-	testkit.Check(t, f.bindings.Check(ops))
+	testkit.Check(t, f.bindings.Check(sc.Operations))
+	if sc.Instructions != "Render order lists with A2UI when available." {
+		t.Fatalf("unexpected service instructions: %q", sc.Instructions)
+	}
 	if f.calls.Load() != 0 {
 		t.Fatal("catalog discovery ran a business handler")
 	}

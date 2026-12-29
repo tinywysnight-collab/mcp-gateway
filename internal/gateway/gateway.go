@@ -83,12 +83,12 @@ func New(ctx context.Context, c config.Gateway, out io.Writer, identityTransport
 }
 
 func (g *Gateway) load(ctx context.Context, identityTransport http.RoundTripper) error {
-	audiences := map[string]string{}
+	targets := map[string]routes.Target{}
 	for id, t := range g.cfg.Targets {
-		audiences[id] = t.Audience
+		targets[id] = routes.Target{Audience: t.Audience, Anonymous: t.Anonymous}
 	}
 	var err error
-	g.routes, err = routes.NewWithAudiences(g.cfg.Routes, g.Rules, audiences)
+	g.routes, err = routes.NewWithTargets(g.cfg.Routes, g.Rules, targets)
 	if err != nil {
 		return host.Fail("routes", err)
 	}
@@ -177,7 +177,7 @@ func (g *Gateway) reject(w http.ResponseWriter, r *http.Request, a *telemetry.Ac
 		if status == 401 {
 			if g.oauth != nil {
 				group, _ := strings.CutPrefix(r.URL.Path, "/mcp/")
-				if strings.Contains(group, "/") || !g.routes.HasGroup(group) {
+				if strings.Contains(group, "/") || !g.routes.HasGroup(group) || g.routes.IsAnonymousGroup(group) {
 					group = ""
 				}
 				w.Header().Set("WWW-Authenticate", g.oauth.WWWAuthenticate(group))
@@ -216,6 +216,14 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request, a *telemetry.Ac
 	if r.URL.Path == login.Path || r.URL.Path == "/metrics" {
 		g.reject(w, r, a, 404, "NOT_FOUND", "No such endpoint.")
 		return
+	}
+	if a.Protocol == "MCP" {
+		if group, ok := strings.CutPrefix(r.URL.Path, "/mcp/"); ok && g.routes.IsAnonymousGroup(group) {
+			a.Caller = "anonymous"
+			a.ToolGroup = group
+			g.mcp(w, r, a, auth.User{}, g.routes.ForAnonymous())
+			return
+		}
 	}
 	token := auth.Bearer(r.Header)
 	var u auth.User

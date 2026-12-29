@@ -13,10 +13,12 @@ go test -count=1 -v ./demos/integration
 go test -race -count=1 ./...
 ```
 
-- [手动启动与登录](docs/Local-Demo.md)包含两个 MCP 地址、分页调用、订单归属验证和三个独立的指标抓取示例。
-- [Minikube 双入口与 Entra 登录](docs/Minikube-OAuth.md)包含两张入口证书、独立控制器、真实租户配置和本地回滚。
+- [文档总索引（中英双语 HTML）](docs/index.html)
+- [手动启动与登录](docs/Local-Demo.html)包含两个 MCP 地址、分页调用、订单归属验证和三个独立的指标抓取示例。
+- [Minikube 双入口与 Entra 登录](docs/Minikube-OAuth.html)包含两张入口证书、独立控制器、真实租户配置、A2UI 接入和本地回滚。
 - [Kubernetes 中文部署手册](deploy/kubernetes/v1/README.zh-CN.md)包含两种认证模式、ServiceMonitor、Collector、Tempo 写入 S3 和恢复验证。另有[中文版 PDF](output/pdf/mcp-gateway-v1-deployment-zh-CN.pdf) 和[英文版](deploy/kubernetes/v1/README.md)。
-- [验收记录](docs/Verification.md)区分本地测试、隔离集群测试和真实 Entra 租户验收。
+- [验收记录](docs/Verification.html)区分本地测试、隔离集群测试和真实 Entra 租户验收。
+- [后端服务接入规范](docs/Service-Onboarding.html)提供语言无关的 mTLS、元数据与 Kubernetes 接入需求。
 
 ## 首版认证方式
 
@@ -37,16 +39,16 @@ go test -race -count=1 ./...
 - `review/` 提供首版本地演示配置，Entra 映射扩展示例见 `SPEC.md`。`deploy/gateway/routes.yaml` 是已有模块的订单流程示例，指定可发现的服务地址和允许公开的路由。Order 同时提供 REST 和 MCP。Inventory 和 Logistics 只提供给内部调用。
 - `deploy/gateway/permissions.yaml` 定义角色权限和服务间授权。Gateway 根据所选模式解析本地角色。接收服务按直连客户端证书上的 DNS SAN 和当前操作检查规则。
 
-`docs/Architecture-EN.md` 包含英文 Mermaid 图。追踪、指标、事件日志和访问审计配置见 `docs/Observability.md`。公共 SDK 计划见 `ROADMAP.md`。
+`docs/Architecture.html` 包含中英文架构说明与 Mermaid 图。追踪、指标、事件日志和访问审计配置见 `docs/Observability.html`。公共 SDK 计划见 `ROADMAP.md`。
 
-REST 业务响应见 `docs/API-Responses.md`。MCP 保持官方响应格式。日志以单行 JSON 输出到 stdout。集群部署通过 OpenTelemetry Collector 将追踪发送到 Tempo，Tempo 把数据块写入 Amazon S3。Grafana 通过 Tempo 查询，见[追踪部署示例](deploy/kubernetes/v1/README.md#trace-storage-and-collection)。
+REST 业务响应见 `docs/API-Responses.html`。MCP 保持官方响应格式。日志以单行 JSON 输出到 stdout。集群部署通过 OpenTelemetry Collector 将追踪发送到 Tempo，Tempo 把数据块写入 Amazon S3。Grafana 通过 Tempo 查询，见[追踪部署示例](deploy/kubernetes/v1/README.md#trace-storage-and-collection)。
 
 ## Prometheus 监控
 
 Gateway 和各业务服务在进程内使用 `prometheus/client_golang` 和 `promhttp`，通过独立内网端口提供 `GET /metrics`。Prometheus 主动拉取各副本的请求量、耗时、拒绝、错误和 Gateway 重试次数。应用无需配置 Prometheus 地址，也无需部署独立 Exporter。
 
 - 集群使用 Prometheus Operator。每个工作负载使用一个 ServiceMonitor，按 Service 标签和名为 `metrics` 的端口发现各副本。示例使用 9090 端口。
-- 监控端口仅允许 Prometheus 访问。使用双向 TLS（mTLS）认证，逐次检查 `metrics.read`。业务入口不暴露指标。示例配置与验收见[监控指南](docs/Observability.md#kubernetes-discovery)。
+- 监控端口仅允许 Prometheus 访问。使用双向 TLS（mTLS）认证，逐次检查 `metrics.read`。业务入口不暴露指标。示例配置与验收见[监控指南](docs/Observability.html#kubernetes-discovery)。
 - 只有追踪数据经 OTLP 发送到 OpenTelemetry Collector。未设置追踪端点时仍生成 trace ID、访问日志和本地指标。首版三个 ServiceMonitor 见 [monitors.yaml](deploy/kubernetes/v1/base/monitors.yaml)。
 
 ## 自动发现
@@ -83,7 +85,7 @@ paths:
 
 ## 重试
 
-REST GET 默认最多重试 3 次，首次调用不计入。注册时可用 `RESTWithRetry` 减少次数或关闭重试。其他 HTTP 方法与 MCP 工具不重试。OpenAPI 和工具列表要公开完整策略。API 接收方本地测试会对比文档和真实注册值。调用示例见 `docs/Observability.md`。
+REST GET 默认最多重试 3 次，首次调用不计入。注册时可用 `RESTWithRetry` 减少次数或关闭重试。其他 HTTP 方法与 MCP 工具不重试。OpenAPI 和工具列表要公开完整策略。API 接收方本地测试会对比文档和真实注册值。调用示例见 `docs/Observability.html`。
 
 ## 模块接入
 

@@ -26,10 +26,10 @@ func MCPHandlerWithOrigins(s *mcp.Server, origins []string) http.Handler {
 				return nil, errors.New("missing request telemetry")
 			}
 			switch method {
-			case "server/discover", "initialize", "notifications/initialized", "ping", "tools/list":
+			case "server/discover", "initialize", "notifications/initialized", "ping", "tools/list", "resources/list":
 				a.Operation = method
-			case "tools/call":
-				// A registered callback sets the name after checking the call.
+			case "tools/call", "resources/read":
+				// A registered callback sets the operation after checking the call.
 				a.Operation = "unmatched"
 			default:
 				a.Operation = "unmatched"
@@ -46,6 +46,10 @@ func MCPHandlerWithOrigins(s *mcp.Server, origins []string) http.Handler {
 					a.Decision = "deny"
 					a.Outcome = "denied"
 					a.Reason = "unknown_tool"
+				} else if method == "resources/read" && a.Operation == "unmatched" {
+					a.Decision = "deny"
+					a.Outcome = "denied"
+					a.Reason = "unknown_resource"
 				} else if a.Outcome == "" {
 					a.Outcome = "error"
 				}

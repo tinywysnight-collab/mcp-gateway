@@ -15,6 +15,7 @@ import (
 
 	"example.com/mcp-gateway/internal/routes"
 	sdkcatalog "example.com/mcp-gateway/sdk/catalog"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 const orderDoc = `{
@@ -111,5 +112,70 @@ func TestDiscoveryFailures(t *testing.T) {
 		if reason, again := discoveryFailure(tc.err); reason != tc.reason || again != tc.recheck {
 			t.Errorf("failure %v: got %q, recheck=%t", tc.err, reason, again)
 		}
+	}
+}
+
+func TestDiscoverMCPAppsAndPlainServices(t *testing.T) {
+	a2uiSrv := mcp.NewServer(&mcp.Implementation{Name: "a2ui", Version: "1.0"}, &mcp.ServerOptions{
+		Instructions: "Use render_table_view for tables.",
+	})
+	a2uiSrv.AddTool(&mcp.Tool{
+		Name:        "render_table_view",
+		InputSchema: map[string]any{"type": "object"},
+		Meta: mcp.Meta{
+			MetaKey:  "a2ui.render",
+			RetryKey: map[string]any{"allowed": false, "maxRetries": 0},
+			"ui":     map[string]any{"resourceUri": "ui://company-a2ui/shell.html"},
+		},
+	}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return nil, nil
+	})
+	a2uiSrv.AddResource(&mcp.Resource{
+		URI:      "ui://company-a2ui/shell.html",
+		Name:     "Shell",
+		MIMEType: "text/html;profile=mcp-app",
+	}, func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		return nil, nil
+	})
+
+	plainSrv := mcp.NewServer(&mcp.Implementation{Name: "order", Version: "1.0"}, &mcp.ServerOptions{
+		Capabilities: &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
+		Instructions: "Prefer A2UI when available.",
+	})
+	plainSrv.AddTool(&mcp.Tool{
+		Name:        "list_orders",
+		InputSchema: map[string]any{"type": "object"},
+		Meta: mcp.Meta{
+			MetaKey:  "order.read",
+			RetryKey: map[string]any{"allowed": false, "maxRetries": 0},
+		},
+	}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return nil, nil
+	})
+
+	mux := http.NewServeMux()
+	mux.Handle("/a2ui", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return a2uiSrv }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}))
+	mux.Handle("/order", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return plainSrv }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}))
+	ts := httptest.NewTLSServer(mux)
+	defer ts.Close()
+
+	addr := strings.TrimPrefix(ts.URL, "https://")
+	services := map[string]routes.Service{
+		"a2ui":  {Address: addr, MCP: "/a2ui", Anonymous: true},
+		"order": {Address: addr, MCP: "/order"},
+	}
+	var c Catalog
+	c.Refresh(t.Context(), services, func(string, routes.Service) *http.Client { return ts.Client() }, slog.New(slog.DiscardHandler))
+
+	a2uiCat, ok := c.Service("a2ui", services["a2ui"])
+	if !ok || a2uiCat.Instructions != "Use render_table_view for tables." || len(a2uiCat.Resources) != 1 || a2uiCat.Resources[0].URI != "ui://company-a2ui/shell.html" {
+		t.Fatalf("unexpected a2ui catalog: ok=%v cat=%+v", ok, a2uiCat)
+	}
+	if _, ok := c.Service("a2ui", routes.Service{Address: "other:8443", MCP: "/a2ui", Anonymous: true}); ok {
+		t.Fatal("stale source must not match cached service catalog")
+	}
+	orderCat, ok := c.Service("order", services["order"])
+	if !ok || orderCat.Instructions != "Prefer A2UI when available." || len(orderCat.Resources) != 0 {
+		t.Fatalf("unexpected order catalog: ok=%v cat=%+v", ok, orderCat)
 	}
 }

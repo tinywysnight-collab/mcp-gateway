@@ -124,10 +124,23 @@ func OwnerAndScope(t *testing.T, d records.Definition) {
 	detail := func(id string) string { return token("local", "u-17", d.Permission, d.Get, id) }
 	checkList := func(data []byte, want string) {
 		t.Helper()
-		var rows []map[string]string
+		var rows []map[string]any
 		testkit.Check(t, json.Unmarshal(data, &rows))
-		if rows == nil || (want == "" && len(rows) != 0) || (want != "" && (len(rows) != 1 || len(rows[0]) != 1 || rows[0][d.Field] != want)) {
-			t.Fatalf("unexpected owner list for %s", d.Field)
+		if rows == nil || (want == "" && len(rows) != 0) || (want != "" && (len(rows) != 1 || rows[0][d.Field] != want)) {
+			t.Fatalf("unexpected owner list for %s: %s", d.Field, data)
+		}
+		if want != "" {
+			for _, required := range []string{"status", "statusLabel", "createdAt", "updatedAt", "tags"} {
+				if rows[0][required] == nil {
+					t.Fatalf("missing rich field %s in %s payload", required, d.Name)
+				}
+			}
+			if d.Field == "orderID" && (rows[0]["items"] == nil || rows[0]["shipping"] == nil || rows[0]["timeline"] == nil || rows[0]["total"] == nil) {
+				t.Fatalf("missing rich order sections: %s", data)
+			}
+			if d.Field == "ticketID" && (rows[0]["subject"] == nil || rows[0]["sla"] == nil || rows[0]["comments"] == nil || rows[0]["checklist"] == nil) {
+				t.Fatalf("missing rich ticket sections: %s", data)
+			}
 		}
 	}
 	for _, tc := range []struct{ tenant, id, want, other string }{

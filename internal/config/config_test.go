@@ -113,3 +113,34 @@ func TestPreauthorizedClients(t *testing.T) {
 		}
 	}
 }
+
+func TestAnonymousTargetConfig(t *testing.T) {
+	dir := t.TempDir()
+	load := func(targets string) (Gateway, error) {
+		f := filepath.Join(dir, "gateway.yaml")
+		content := strings.Replace(base, "targets: {order: {audience: orders}}", targets, 1) + local
+		if err := os.WriteFile(f, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return GatewayArgs([]string{"--config=" + f, "--auth-mode=local"})
+	}
+	c, err := load("targets:\n  order: {audience: orders}\n  a2ui: {anonymous: true, serverName: a2ui.test}")
+	if err != nil {
+		t.Fatalf("valid anonymous target rejected: %v", err)
+	}
+	if !c.Targets["a2ui"].Anonymous || c.Targets["a2ui"].Audience != "" || c.Targets["a2ui"].ServerName != "a2ui.test" {
+		t.Fatalf("unexpected target config: %+v", c.Targets["a2ui"])
+	}
+	for _, tc := range []struct {
+		name, targets string
+	}{
+		{"anonymous with audience", "targets:\n  order: {audience: orders}\n  a2ui: {anonymous: true, audience: a2ui-api}"},
+		{"non-anonymous without audience", "targets:\n  order: {audience: orders}\n  a2ui: {serverName: a2ui.test}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := load(tc.targets); err == nil || Component(err) != "targets" {
+				t.Fatalf("expected targets error, got %v (component=%s)", err, Component(err))
+			}
+		})
+	}
+}

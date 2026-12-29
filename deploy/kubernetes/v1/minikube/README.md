@@ -1,6 +1,6 @@
 # MCP Gateway Minikube Deployment (cert-manager + Prometheus Operator + Grafana)
 
-For two HTTPS hosts, follow the [split ingress guide](../../../../docs/Minikube-OAuth.md) after step 4. The base overlay alone has no Ingress.
+For two HTTPS hosts, follow the [split ingress guide](../../../../docs/Minikube-OAuth.html) after step 4. The base overlay alone has no Ingress.
 
 This overlay deploys `gateway`, `order`, and `support` (`--auth-mode=local`) to a local Minikube cluster without External Secrets Operator or AWS Secrets Manager:
 

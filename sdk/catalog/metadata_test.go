@@ -255,3 +255,65 @@ func TestRetryMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestReadServiceMCPAppsResourcesAndInstructions(t *testing.T) {
+	srv := mcp.NewServer(&mcp.Implementation{Name: "a2ui", Version: "1.0"}, &mcp.ServerOptions{
+		PageSize:     1,
+		Instructions: "  Render lists with render_table_view.  ",
+	})
+	bind := NewBindings(func(_ context.Context, a Call) bool { return a.Permission == "catalog.read" })
+	tool := &mcp.Tool{
+		Name:        "render_table_view",
+		Description: "Render table",
+		InputSchema: map[string]any{"type": "object"},
+		Meta: mcp.Meta{
+			"ui": map[string]any{"resourceUri": "ui://company-a2ui/shell.html"},
+		},
+	}
+	bind.Tool(srv, tool, "a2ui.render", func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		t.Error("discovery must not call tools")
+		return nil, nil
+	})
+	srv.AddResource(&mcp.Resource{
+		URI:      "ui://company-a2ui/shell.html",
+		Name:     "A2UI Shell",
+		MIMEType: "text/html;profile=mcp-app",
+	}, func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		t.Error("discovery must not read resource content")
+		return nil, nil
+	})
+	srv.AddResource(&mcp.Resource{
+		URI:      "ui://company-a2ui/a-theme.css",
+		Name:     "Theme",
+		MIMEType: "text/css",
+	}, func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		t.Error("discovery must not read resource content")
+		return nil, nil
+	})
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}))
+	ts := httptest.NewTLSServer(mux)
+	defer ts.Close()
+
+	sc, err := ReadService(t.Context(), ts.Client(), Endpoint{
+		Address: strings.TrimPrefix(ts.URL, "https://"),
+		MCP:     "/mcp",
+	})
+	if err != nil {
+		t.Fatalf("ReadService failed: %v", err)
+	}
+	if sc.Instructions != "Render lists with render_table_view." {
+		t.Fatalf("unexpected instructions: %q", sc.Instructions)
+	}
+	op, ok := sc.Operations["MCP render_table_view"]
+	if !ok || op.Permission != "a2ui.render" || op.Tool == nil {
+		t.Fatalf("missing discovered tool: %+v", sc.Operations)
+	}
+	uiMeta, ok := op.Tool.Meta["ui"].(map[string]any)
+	if !ok || uiMeta["resourceUri"] != "ui://company-a2ui/shell.html" {
+		t.Fatalf("extra _meta.ui was not preserved: %#v", op.Tool.Meta)
+	}
+	if len(sc.Resources) != 2 || sc.Resources[0].URI != "ui://company-a2ui/a-theme.css" || sc.Resources[1].URI != "ui://company-a2ui/shell.html" {
+		t.Fatalf("expected two sorted resources, got %+v", sc.Resources)
+	}
+}

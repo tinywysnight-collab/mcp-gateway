@@ -14,7 +14,7 @@ func TestCatalogRetryFor(t *testing.T) {
 	if err := sdkcatalog.ReadOpenAPI(strings.NewReader(orderDoc), ops); err != nil {
 		t.Fatal(err)
 	}
-	c := Catalog{entries: map[string]Operations{"order": ops}}
+	c := Catalog{services: map[string]ServiceCatalog{"order": {Operations: ops}}}
 	route := routes.Route{Method: "GET", Path: "/orders/{orderID}", Permission: "order.read"}
 	if c.RetryFor("order", route) != retry.Default("GET") || c.RetryFor("missing", route).Allowed {
 		t.Fatal("catalog mismatch")

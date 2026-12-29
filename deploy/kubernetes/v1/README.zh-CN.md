@@ -450,4 +450,4 @@ done
 > 生产上线前验收
 > 使用获准的真实 Entra 测试租户复测 E12 至 E16 的适用场景。核实真实登录、v2 访问令牌、委托作用域、密钥发现、组映射与撤权。只记录日期、版本和脱敏结果，不得将密码、签名密钥或令牌写入仓库。
 
-验收依据见 [首版规格](../../../SPEC.md)、[验收记录](../../../docs/Verification.md)、[监控指南](../../../docs/Observability.md)、[OpenSpec 主规格](../../../openspec/specs/) 和 [已归档任务清单](../../../openspec/changes/archive/2026-12-29-mcp-gateway-v1/tasks.md)。
+验收依据见 [首版规格](../../../SPEC.md)、[验收记录](../../../docs/Verification.html)、[监控指南](../../../docs/Observability.html)、[OpenSpec 主规格](../../../openspec/specs/) 和 [已归档任务清单](../../../openspec/changes/archive/2026-12-29-mcp-gateway-v1/tasks.md)。

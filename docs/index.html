@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en" data-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MCP Gateway Documentation</title>
+  <link rel="stylesheet" href="assets/doc.css">
+  <script src="assets/doc.js"></script>
+</head>
+<body>
+<main>
+  <h1 data-lang="zh">MCP Gateway 文档中心</h1>
+  <h1 data-lang="en">MCP Gateway Documentation</h1>
+
+  <p class="lead" data-lang="zh">所有项目文档均提供中英文双语 HTML，点击右上角即可切换语言。正式规格文件（<code>SPEC.md</code> 与 <code>openspec/</code>）继续保持纯英文 Markdown。</p>
+  <p class="lead" data-lang="en">All project guides are single-file bilingual HTML pages with a Chinese / English toggle in the top right. Normative specifications (<code>SPEC.md</code> and <code>openspec/</code>) remain English-only Markdown.</p>
+
+  <div class="card-grid">
+    <a class="doc-card" href="Architecture.html">
+      <span class="badge">Core · Mermaid</span>
+      <h3 data-lang="zh">架构与请求流程</h3>
+      <h3 data-lang="en">Architecture &amp; Request Flows</h3>
+      <p data-lang="zh">本地/Entra 认证、mTLS 与内部 JWT、目录发现、证书与策略热更新、可观测性及 MCP Apps（A2UI）完整时序图。</p>
+      <p data-lang="en">Local and Entra auth, mTLS and internal JWTs, catalog discovery, hot reload, observability, and MCP Apps (A2UI) sequence diagrams.</p>
+    </a>
+
+    <a class="doc-card" href="Service-Onboarding.html">
+      <span class="badge">Backend Guide</span>
+      <h3 data-lang="zh">后端服务接入规范</h3>
+      <h3 data-lang="en">Backend Service Onboarding</h3>
+      <p data-lang="zh">面向 Go / Node.js / Python 服务的通用接入需求：模式 A/B、mTLS、元数据声明、K8s 清单模板与独立测试清单。</p>
+      <p data-lang="en">Language-agnostic onboarding guide for Mode A (authenticated) and Mode B (anonymous MCP Apps) services, mTLS, metadata, K8s manifests, and tests.</p>
+    </a>
+
+    <a class="doc-card" href="API-Responses.html">
+      <span class="badge">Contract</span>
+      <h3 data-lang="zh">REST 与 MCP 响应规范</h3>
+      <h3 data-lang="en">REST &amp; MCP Response Guide</h3>
+      <p data-lang="zh">REST 成功包络、RFC 9457 Problem Details 错误格式、X-Trace-Id 关联及 MCP 原生协议约定。</p>
+      <p data-lang="en">REST JSON envelopes, RFC 9457 Problem Details errors, X-Trace-Id correlation, and native MCP response rules.</p>
+    </a>
+
+    <a class="doc-card" href="Observability.html">
+      <span class="badge">Audit &amp; Metrics</span>
+      <h3 data-lang="zh">可观测性与审计指南</h3>
+      <h3 data-lang="en">Observability &amp; Audit Guide</h3>
+      <p data-lang="zh">追踪、Prometheus mTLS 指标抓取、ServiceMonitor、单行 JSON 访问/事件日志与敏感信息脱敏。</p>
+      <p data-lang="en">Tracing, mTLS Prometheus scraping, ServiceMonitors, single-line JSON access and event logs, and telemetry redaction.</p>
+    </a>
+
+    <a class="doc-card" href="Local-Demo.html">
+      <span class="badge">Local Run</span>
+      <h3 data-lang="zh">本地三进程运行指南</h3>
+      <h3 data-lang="en">Local Three-Process Walkthrough</h3>
+      <p data-lang="zh">零集群本地启动 Gateway、Orders、Support，体验本地登录、MCP 分组分页与 mTLS 指标抓取。</p>
+      <p data-lang="en">Run Gateway, Orders, and Support locally without a cluster, covering login, paginated MCP groups, and mTLS metrics scraping.</p>
+    </a>
+
+    <a class="doc-card" href="Minikube-OAuth.html">
+      <span class="badge">Minikube &amp; Entra</span>
+      <h3 data-lang="zh">Minikube 双入口与 Entra 登录</h3>
+      <h3 data-lang="en">Minikube Split Ingress &amp; Entra Login</h3>
+      <p data-lang="zh">双 HTTPS 入口部署、Entra OAuth 2.1 Broker、VS Code Copilot 接入以及免认证 MCP Apps（A2UI）挂载。</p>
+      <p data-lang="en">Split HTTPS ingress deployment, Entra OAuth 2.1 broker, VS Code Copilot setup, and anonymous MCP Apps (A2UI) hosting.</p>
+    </a>
+
+    <a class="doc-card" href="Verification.html">
+      <span class="badge">Evidence</span>
+      <h3 data-lang="zh">验收与测试记录</h3>
+      <h3 data-lang="en">Verification Record</h3>
+      <p data-lang="zh">本地可重复测试、E01–E18 验收结果、受限集群验证与生产上线前 Entra 验收清单。</p>
+      <p data-lang="en">Repeatable local suites, E01–E18 acceptance results, restricted cluster trials, and pre-release Entra checks.</p>
+    </a>
+  </div>
+
+  <div class="callout">
+    <p data-lang="zh"><strong>规范文件（纯英文 Markdown）：</strong><a href="../SPEC.md">SPEC.md</a> · <a href="../openspec/specs/">openspec/specs/</a> · <a href="../README.md">README.md</a> · <a href="../ROADMAP.md">ROADMAP.md</a></p>
+    <p data-lang="en"><strong>Normative Specs (English Markdown):</strong> <a href="../SPEC.md">SPEC.md</a> · <a href="../openspec/specs/">openspec/specs/</a> · <a href="../README.md">README.md</a> · <a href="../ROADMAP.md">ROADMAP.md</a></p>
+  </div>
+</main>
+</body>
+</html>
