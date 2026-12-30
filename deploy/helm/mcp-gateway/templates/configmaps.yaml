@@ -1,5 +1,15 @@
 {{- include "mcp-gateway.validate" . -}}
 {{- $gw := .Values.workloads.gateway -}}
+{{- $targets := deepCopy $gw.targets -}}
+{{- if .Values.workloads.a2ui.enabled -}}
+  {{- $ui := .Values.workloads.a2ui -}}
+  {{- $entry := get $targets "a2ui" | default dict -}}
+  {{- if or (and (hasKey $entry "anonymous") (not (deepEqual $entry.anonymous true))) $entry.audience (and (hasKey $entry "protocols") (not (deepEqual $entry.protocols (list "mcp")))) -}}
+    {{- fail "the managed a2ui must be anonymous MCP without an audience" -}}
+  {{- end -}}
+  {{- $defaults := dict "anonymous" true "serverName" $ui.dns "protocols" (list "mcp") "address" (printf "%s:%d" $ui.dns (int $ui.port)) -}}
+  {{- $_ := set $targets "a2ui" (mergeOverwrite $defaults $entry) -}}
+{{- end -}}
 {{- $starters := dict "mcp-notes" .Values.workloads.mcpNotes "mcp-projects" .Values.workloads.mcpProjects "rest-profile" .Values.workloads.restProfile "rest-reports" .Values.workloads.restReports -}}
 apiVersion: v1
 kind: ConfigMap
@@ -51,7 +61,7 @@ data:
     {{- end }}
     {{- end }}
     targets:
-    {{- range $name, $target := $gw.targets }}
+    {{- range $name, $target := $targets }}
       {{- $svc := get $starters $name }}
       {{- if or (not $svc) $svc.enabled $target.address $target.serverName }}
       {{- $entry := deepCopy $target }}
@@ -76,15 +86,6 @@ data:
       {{ $name }}:
         {{- toYaml $entry | nindent 8 }}
       {{- end }}
-    {{- end }}
-    {{- if and .Values.workloads.a2ui.enabled (not (hasKey $gw.targets "a2ui")) }}
-      a2ui:
-        anonymous: true
-        serverName: {{ .Values.workloads.a2ui.dns }}
-        {{- if not $gw.legacyRoutes }}
-        protocols: [mcp]
-        address: {{ printf "%s:%d" .Values.workloads.a2ui.dns (int .Values.workloads.a2ui.port) | quote }}
-        {{- end }}
     {{- end }}
     {{- if eq .Values.authMode "local" }}
     local:

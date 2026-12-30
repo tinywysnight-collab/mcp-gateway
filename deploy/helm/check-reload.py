@@ -119,7 +119,7 @@ def main():
         check(documents("kubectl", "kustomize", KUBE / folder), STARTERS, combined, helm_chart=False)
     def checksums(docs):
         return {d["metadata"]["name"]: d["spec"]["template"]["metadata"]["annotations"]["checksum/settings"]
-                for d in docs if d["kind"] == "Deployment"}
+                for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] != "a2ui"}
 
     initial = helm("eks")
     withdrawn = helm("eks", "--set-string", "workloads.gateway.targets.mcp-notes.approvedDigest=")
@@ -135,6 +135,21 @@ def main():
     assert any(d["kind"] == "ExternalSecret" and d["metadata"]["name"] == "gateway-routes" for d in legacy)
     optional = helm("eks", "--set", "monitoring.reload.enabled=true,workloads.a2ui.enabled=true")
     assert not settings(optional)["targets"]["a2ui"].get("approvedDigest")
+    ui = ("--set", "workloads.a2ui.enabled=true,workloads.a2ui.port=9443,workloads.gateway.toolGroupSettings.a2ui.auth=none")
+    digest = "sha256:" + "a" * 64
+    before = helm("eks", *ui)
+    approved = helm("eks", *ui, "--set-string", "workloads.gateway.targets.a2ui.approvedDigest=" + digest)
+    assert settings(approved)["targets"]["a2ui"] == {
+        "anonymous": True, "protocols": ["mcp"], "serverName": "a2ui.business.svc.cluster.local",
+        "address": "a2ui.business.svc.cluster.local:9443", "approvedDigest": digest,
+    }
+    assert checksums(before) == checksums(approved)
+    legacy_ui = helm("eks", *ui, "--set", "workloads.gateway.legacyRoutes=true")
+    assert settings(legacy_ui)["targets"]["a2ui"] == {"anonymous": True, "serverName": "a2ui.business.svc.cluster.local"}
+    for invalid in ("anonymous=false", "audience=private", "protocols[0]=rest"):
+        bad = subprocess.run(["helm", "template", "test", CHART, *ui, "--set",
+                              "workloads.gateway.targets.a2ui." + invalid], text=True, capture_output=True)
+        assert bad.returncode and "a2ui must be anonymous MCP" in bad.stderr, bad.stderr
     for doc in optional:
         if doc["kind"] == "Deployment":
             pod = doc["spec"]["template"]["spec"]
