@@ -5,7 +5,8 @@ For two HTTPS hosts, follow the [split ingress guide](../../../../docs/Minikube-
 This overlay deploys `gateway`, `mcp-notes`, `mcp-projects`, `rest-profile`, and `rest-reports` (`--auth-mode=local`) to a local Minikube cluster without External Secrets Operator or AWS Secrets Manager:
 
 - **cert-manager** issues and auto-renews mTLS certificates (`gateway-tls`, `mcp-notes-tls`, `mcp-projects-tls`, `rest-profile-tls`, `rest-reports-tls`, `prometheus-scrape-tls`) from a self-signed Root CA `ClusterIssuer` (`mcp-gateway-ca`).
-- **Kubernetes Secrets** store `permissions.yaml`, `routes.yaml`, `users.yaml`, and the JWT signing/verification keys directly in `business`.
+- **Gateway settings** pin the four reviewed service digests and a shared internal audience. No route Secret is required. Use [the approval guide](../../../../docs/Routes-and-Permissions.html#approval) when changing the demo contracts.
+- **Kubernetes Secrets** store `permissions.yaml`, `users.yaml`, and the JWT signing/verification keys directly in `business`.
 - **kube-prometheus-stack** installs Prometheus Operator, Prometheus, and Grafana in `observability`. Prometheus discovers the Gateway `ServiceMonitor` (`team: gateway`) and scrapes the Gateway's mTLS `:9090/metrics` endpoint using `prometheus-scrape-tls`.
 - **Grafana** automatically loads the `MCP Gateway Overview` dashboard from the `mcp-gateway-dashboard` ConfigMap.
 
@@ -58,7 +59,6 @@ TMP=$(mktemp -d)
 go run ./cmd/demo-init -out "$TMP" -review review
 
 kubectl -n business create secret generic gateway-permissions --from-file=permissions.yaml=deploy/kubernetes/v1/permissions.example.yaml --dry-run=client -o yaml | kubectl apply -f -
-kubectl -n business create secret generic gateway-routes --from-file=routes.yaml=review/routes.yaml --dry-run=client -o yaml | kubectl apply -f -
 kubectl -n business create secret generic gateway-users --from-file=users.yaml="$TMP/gateway/users.yaml" --dry-run=client -o yaml | kubectl apply -f -
 kubectl -n business create secret generic gateway-internal-signing --from-file=internal.key="$TMP/gateway/internal.key" --dry-run=client -o yaml | kubectl apply -f -
 kubectl -n business create secret generic internal-jwt-public --from-file=internal.pem="$TMP/mcp-notes/internal.pem" --dry-run=client -o yaml | kubectl apply -f -

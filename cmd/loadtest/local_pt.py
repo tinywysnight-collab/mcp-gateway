@@ -105,11 +105,8 @@ class Lab:
                     "mcpPageSize: 1\n", "mcpPageSize: 64\n"
                 )
                 body += "drainDelay: 1s\nshutdownTimeout: 10s\n"
-                routes = file.with_name("routes.yaml")
-                text = routes.read_text()
                 for i, service in enumerate(SERVICES):
-                    text = text.replace(f"127.0.0.1:{9443 + i}", f"127.0.0.1:{self.ports[service]}")
-                routes.write_text(text)
+                    body = body.replace(f"127.0.0.1:{9443 + i}", f"127.0.0.1:{self.ports[service]}")
             else:
                 body += "drainDelay: 100ms\n"
             file.write_text(body)

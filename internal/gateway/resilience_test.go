@@ -188,7 +188,7 @@ func TestRESTCircuitBreakerAndTargetIsolation(t *testing.T) {
 	defer upstream.Close()
 	ports := demokit.DefaultPorts()
 	ports.RESTProfile = upstream.Listener.Addr().String()
-	testkit.Check(t, demokit.Generate(dir, "../../review", ports))
+	testkit.Check(t, demokit.GenerateLegacy(dir, "../../review", ports))
 
 	svcCfg, err := config.ServiceArgs("rest-profile", []string{"--config=" + filepath.Join(dir, "rest-profile/rest-profile.yaml")})
 	testkit.Check(t, err)
@@ -378,7 +378,7 @@ func TestMCPCircuitBreakerToolAndResource(t *testing.T) {
 
 	ports := demokit.DefaultPorts()
 	ports.MCPNotes = upstream.Listener.Addr().String()
-	testkit.Check(t, demokit.Generate(dir, "../../review", ports))
+	testkit.Check(t, demokit.GenerateLegacy(dir, "../../review", ports))
 
 	svcCfg, err := config.ServiceArgs("mcp-notes", []string{"--config=" + filepath.Join(dir, "mcp-notes/mcp-notes.yaml")})
 	testkit.Check(t, err)
@@ -555,7 +555,7 @@ func TestPerTargetTimeoutsAndWriteTimeout(t *testing.T) {
 	defer upstream.Close()
 	ports := demokit.DefaultPorts()
 	ports.RESTProfile = upstream.Listener.Addr().String()
-	testkit.Check(t, demokit.Generate(dir, "../../review", ports))
+	testkit.Check(t, demokit.GenerateLegacy(dir, "../../review", ports))
 
 	svcCfg, err := config.ServiceArgs("rest-profile", []string{"--config=" + filepath.Join(dir, "rest-profile/rest-profile.yaml")})
 	testkit.Check(t, err)
@@ -676,7 +676,7 @@ func TestForwardHeadersAndGzipPassthrough(t *testing.T) {
 	defer upstream.Close()
 	ports := demokit.DefaultPorts()
 	ports.RESTProfile = upstream.Listener.Addr().String()
-	testkit.Check(t, demokit.Generate(dir, "../../review", ports))
+	testkit.Check(t, demokit.GenerateLegacy(dir, "../../review", ports))
 
 	svcCfg, err := config.ServiceArgs("rest-profile", []string{"--config=" + filepath.Join(dir, "rest-profile/rest-profile.yaml")})
 	testkit.Check(t, err)

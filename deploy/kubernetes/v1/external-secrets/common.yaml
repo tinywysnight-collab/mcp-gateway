@@ -15,20 +15,6 @@ spec:
 apiVersion: external-secrets.io/v1
 kind: ExternalSecret
 metadata:
-  name: gateway-routes
-  namespace: business
-spec:
-  refreshPolicy: Periodic
-  refreshInterval: 1m
-  secretStoreRef: {kind: ClusterSecretStore, name: aws-secrets-manager}
-  target: {name: gateway-routes}
-  data:
-    - secretKey: routes.yaml
-      remoteRef: {key: mcp/gateway/routes}
----
-apiVersion: external-secrets.io/v1
-kind: ExternalSecret
-metadata:
   name: gateway-internal-signing
   namespace: business
 spec:

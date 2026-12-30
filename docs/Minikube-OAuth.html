@@ -96,6 +96,20 @@ entra:
         - "http://127.0.0.1/callback"
     allowedBrowserOrigins: ["https://vscode.dev"]</code></pre>
 
+  <h2 id="direct-agents">
+    <span data-lang="zh">企业 Agent 直连</span>
+    <span data-lang="en">Direct access for enterprise agents</span>
+  </h2>
+  <p data-lang="zh">上面的回调和密钥属于 Gateway 的 OAuth 代理。企业 Agent 如支持服务端委托登录，可直接向 Entra 请求 Gateway 的用户访问令牌。只需要向 Gateway 发送一个访问令牌。</p>
+  <p data-lang="en">The callback and credential above belong to the Gateway broker. A server-side agent can request a delegated user access token for the Gateway directly from Entra. It sends one access token to the Gateway.</p>
+  <ol>
+    <li><span data-lang="zh">在 Gateway 应用 A 中公开 <code>gateway.access</code>。为 Agent 应用 B 注册自己的 Web 回调，添加该委托权限，并按租户要求取得同意。</span><span data-lang="en">Expose <code>gateway.access</code> on Gateway app A. Register the agent’s own web callback on app B. Add this delegated permission and obtain consent under tenant policy.</span></li>
+    <li><span data-lang="zh">B 后端使用<a href="https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow">授权码流程</a>和 PKCE 发起员工登录，申请 <code>api://&lt;A-client-id&gt;/gateway.access</code>。B 保管自己的凭据，按员工隔离令牌缓存并负责续期。只给 Gateway 发送 <code>Authorization: Bearer &lt;access-token&gt;</code>。应用独立凭据模式缺少员工身份，会被拒绝。</span><span data-lang="en">Use the <a href="https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow">authorization code flow</a> with Proof Key for Code Exchange (PKCE). Request <code>api://&lt;A-client-id&gt;/gateway.access</code>. B holds its own credential and renews tokens in a per-user cache. Send <code>Authorization: Bearer &lt;access-token&gt;</code>. An app-only token lacks a user and fails authentication.</span></li>
+    <li><span data-lang="zh">把 B 的应用客户端 ID 配置到对应租户的 <code>entraClientRoles</code>。Gateway 校验 v2 令牌中的 <code>aud</code> 为 A、<code>azp</code> 为已登记的 B、<code>azpacr</code> 为字符串 <code>1</code>（密钥）或 <code>2</code>（证书），再取员工与应用权限的交集。</span><span data-lang="en">Map B’s application client ID in the tenant’s <code>entraClientRoles</code>. The Gateway checks that the v2 token targets A (<code>aud</code>) and identifies an approved B (<code>azp</code>). It accepts <code>azpacr</code> strings <code>1</code> for secrets or <code>2</code> for certificates. Only permissions shared by the user and B apply.</span></li>
+  </ol>
+  <p data-lang="zh">未登记的直连应用返回 HTTP 403。没有应用映射时所有受保护的直连请求均被拒绝。现有 Broker 客户端无需新增映射。详见<a href="Routes-and-Permissions.html">配置与迁移示例</a>。</p>
+  <p data-lang="en">Unregistered direct clients receive HTTP 403. Omitting the client map denies all protected direct access. Existing broker clients need no application mapping. See <a href="Routes-and-Permissions.html">configuration and migration examples</a>.</p>
+
   <h2 id="a2ui-mcp-apps">
     <span data-lang="zh">挂载免用户认证的 MCP Apps 服务（如 A2UI）</span>
     <span data-lang="en">Mount an anonymous MCP Apps service (such as A2UI)</span>
@@ -103,25 +117,13 @@ entra:
   <p data-lang="zh">无状态、不含用户数据的纯 UI 渲染 MCP（例如独立仓库部署的 <code>a2ui</code>）只需作为集群内 mTLS ClusterIP Service 运行（无需为 <code>a2ui</code> 单独建 Ingress），即可通过现有 <code>mcp-api</code> 入口 <code>https://gateway.localhost:18443/mcp/a2ui</code> 对外提供服务。后端服务需遵循 <a href="Service-Onboarding.html">服务接入规范</a> 的模式 B。</p>
   <p data-lang="en">A stateless pure-UI renderer MCP (such as <code>a2ui</code> deployed from its own repository) runs only as an internal mTLS ClusterIP Service with no separate Ingress. Gateway exposes it through the existing <code>mcp-api</code> Ingress at <code>https://gateway.localhost:18443/mcp/a2ui</code>. Follow Mode B in the <a href="Service-Onboarding.html">Backend service onboarding guide</a>.</p>
 
-  <p data-lang="zh">1. 在 Gateway 配置（<code>settings.yaml</code> / Helm <code>workloads.gateway.targets</code>）中将 <code>a2ui</code> 标记为匿名目标（<code>anonymous: true</code>，不设 <code>audience</code>），并在 <code>routes.yaml</code> 配置纯 MCP 路由、<code>toolGroupSettings.a2ui.auth: none</code> 及条件式渲染提示：</p>
-  <p data-lang="en">1. Register <code>a2ui</code> in Gateway <code>targets</code> with <code>anonymous: true</code> (and no JWT <code>audience</code>), then configure MCP-only routes, <code>toolGroupSettings.a2ui.auth: none</code>, and conditional rendering hints in <code>routes.yaml</code>:</p>
-<pre><code>services:
+  <p data-lang="en">1. Mark the MCP target anonymous and configure its group in Gateway settings. The rendering service must declare <code>com.example/toolGroups: [a2ui]</code> and valid permission and retry metadata for each tool. Keep the endpoint offline until the <a href="Routes-and-Permissions.html#approval">reviewed digest</a> is set. For a renderer that has not adopted these fields, keep the explicit file deployment during migration.</p>
+  <p data-lang="zh">1. 在 Gateway 设置中声明匿名 MCP 目标与对应工具组。渲染服务每个工具都要声明 <code>com.example/toolGroups: [a2ui]</code>，并提供有效的权限及重试元数据。填入<a href="Routes-and-Permissions.html#approval">审批摘要</a>后才会发布。渲染服务尚未支持这些字段时，可在迁移期间沿用手写路由模式。</p>
+<pre><code>targets:
   a2ui:
-    address: a2ui.business.svc.cluster.local:8443
-    mcp: /mcp
+    protocols: [mcp]
     anonymous: true
-routes:
-  - tool: render_table_view
-    target: a2ui
-    permission: a2ui.render
-  - tool: render_form_card
-    target: a2ui
-    permission: a2ui.render
-  - tool: render_a2ui
-    target: a2ui
-    permission: a2ui.render
-toolGroups:
-  a2ui: [render_table_view, render_form_card, render_a2ui]
+    approvedDigest: ""
 toolGroupSettings:
   a2ui:
     auth: none

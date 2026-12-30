@@ -188,6 +188,8 @@ secrets:
 jwt:
   internalIssuer: https://gateway.example.com/internal
   internalKid: internal-1
+  # Shared only by the four starters. A target audience overrides this value.
+  internalAudience: business-internal-api
   localIssuer: https://gateway.example.com/local
   localAudience: mcp-gateway
   localKid: local-1
@@ -233,19 +235,22 @@ workloads:
       certSecret: gateway-tls-cert
       keySecret: gateway-tls-key
       combinedSecret: gateway-tls
+    # Set true only during migration from an explicit routes.yaml Secret.
+    legacyRoutes: false
+    toolGroupSettings: {}
     targets:
       mcp-notes:
-        audience: mcp-notes-api
-        serverName: mcp-notes.business.svc.cluster.local
+        protocols: [mcp]
+        approvedDigest: sha256:0ce8c2d395926329c84de042c97f8d6861f20a147ebda33ca2dce66d62d1ff08
       mcp-projects:
-        audience: mcp-projects-api
-        serverName: mcp-projects.business.svc.cluster.local
+        protocols: [mcp]
+        approvedDigest: sha256:bbe5b471686bbae721be27be1c1760540d51f85ac09b2888229557a611f49969
       rest-profile:
-        audience: rest-profile-api
-        serverName: rest-profile.business.svc.cluster.local
+        protocols: [rest]
+        approvedDigest: sha256:1e5c6a48eb793aa29c966f15866760e3447f827fdd636b7d03ab6081dd6521f8
       rest-reports:
-        audience: rest-reports-api
-        serverName: rest-reports.business.svc.cluster.local
+        protocols: [rest]
+        approvedDigest: sha256:c3a7bce97bf49312d2246cef29f9dbff97ce8a2a3c2d8a3f3fef3e8297b510b8
     resources:
       requests:
         cpu: 50m
@@ -264,7 +269,6 @@ workloads:
       pullPolicy: IfNotPresent
     dns: mcp-notes.business.svc.cluster.local
     companyDNS: mcp-notes.internal.company.com
-    audience: mcp-notes-api
     healthListen: ":8081"
     terminationGracePeriodSeconds: 30
     tls:
@@ -287,7 +291,6 @@ workloads:
       pullPolicy: IfNotPresent
     dns: mcp-projects.business.svc.cluster.local
     companyDNS: mcp-projects.internal.company.com
-    audience: mcp-projects-api
     healthListen: ":8081"
     terminationGracePeriodSeconds: 30
     tls:
@@ -310,7 +313,6 @@ workloads:
       pullPolicy: IfNotPresent
     dns: rest-profile.business.svc.cluster.local
     companyDNS: rest-profile.internal.company.com
-    audience: rest-profile-api
     healthListen: ":8081"
     terminationGracePeriodSeconds: 30
     tls:
@@ -333,7 +335,6 @@ workloads:
       pullPolicy: IfNotPresent
     dns: rest-reports.business.svc.cluster.local
     companyDNS: rest-reports.internal.company.com
-    audience: rest-reports-api
     healthListen: ":8081"
     terminationGracePeriodSeconds: 30
     tls:

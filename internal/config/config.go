@@ -3,6 +3,7 @@ package config
 
 import (
 	"errors"
+	"example.com/mcp-gateway/internal/routes"
 	"flag"
 	"io"
 	"net/url"
@@ -16,13 +17,14 @@ import (
 
 type Signing struct {
 	Issuer, Kid string
+	Audience    string `yaml:"audience,omitempty"`
 	SigningKey  string `yaml:"signingKey"`
 }
 
 func (s Signing) valid() bool { return s.Issuer != "" && s.Kid != "" && s.SigningKey != "" }
 
 type Local struct {
-	Users, Audience     string
+	Users               string
 	Signing             `yaml:",inline"`
 	Verify              Verification
 	MaxConcurrentLogins int `yaml:"maxConcurrentLogins,omitempty"`
@@ -137,10 +139,15 @@ type EffectiveTargetResilience struct {
 }
 
 type Target struct {
-	Audience  string
-	Anonymous bool `yaml:"anonymous,omitempty"`
+	Protocols      Protocols `yaml:"protocols,omitempty"`
+	Address        string    `yaml:"address,omitempty"`
+	OpenAPI        string    `yaml:"openapi,omitempty"`
+	MCP            string    `yaml:"mcp,omitempty"`
+	ApprovedDigest string    `yaml:"approvedDigest,omitempty"`
+	Audience       string    `yaml:"audience,omitempty"`
+	Anonymous      bool      `yaml:"anonymous,omitempty"`
 	// ServerName pins the service's DNS identity for loopback demos.
-	ServerName  string            `yaml:"serverName"`
+	ServerName  string            `yaml:"serverName,omitempty"`
 	RESTTimeout *time.Duration    `yaml:"restTimeout,omitempty"`
 	MCPTimeout  *time.Duration    `yaml:"mcpTimeout,omitempty"`
 	Resilience  *TargetResilience `yaml:"resilience,omitempty"`
@@ -177,14 +184,16 @@ func DefaultMaxConcurrentLogins() int {
 	return min(4, max(2, runtime.GOMAXPROCS(0)))
 }
 
-func Int(v int) *int                    { return &v }
-func Float64(v float64) *float64        { return &v }
+func Int(v int) *int                          { return &v }
+func Float64(v float64) *float64              { return &v }
 func Duration(d time.Duration) *time.Duration { return &d }
 
 type Gateway struct {
 	Server            `yaml:",inline"`
-	Mode              string `yaml:"-"`
-	Routes            string
+	Mode              string                              `yaml:"-"`
+	SettingsFile      string                              `yaml:"-"`
+	Routes            string                              `yaml:"routes,omitempty"`
+	ToolGroupSettings map[string]routes.ToolGroupSettings `yaml:"toolGroupSettings,omitempty"`
 	Internal          Signing
 	Targets           map[string]Target
 	Local             *Local
@@ -420,13 +429,14 @@ func GatewayArgs(args []string) (Gateway, error) {
 	if err := Read(*path, &c); err != nil {
 		return c, err
 	}
+	c.SettingsFile = *path
 	dir := filepath.Dir(*path)
 	if err := c.Server.Validate(dir); err != nil {
 		return c, err
 	}
 	switch {
-	case c.Routes == "":
-		return c, Invalid("routes", "routes file required")
+	case c.Routes != "" && c.ToolGroupSettings != nil:
+		return c, Invalid("routes", "file mode must keep group settings in the route file")
 	case !c.Internal.valid():
 		return c, Invalid("internal_signer", "internal signing settings required")
 	case len(c.Targets) == 0:
@@ -473,6 +483,9 @@ func GatewayArgs(args []string) (Gateway, error) {
 	if c.Internal.SigningKey == c.TLS.Key {
 		return c, Invalid("internal_signer", "separate TLS and signing keys required")
 	}
+	if err := c.resolvePublication(); err != nil {
+		return c, err
+	}
 	for name, t := range c.Targets {
 		if name == "" {
 			return c, Invalid("targets", "target name required")
@@ -494,13 +507,7 @@ func GatewayArgs(args []string) (Gateway, error) {
 				return c, err
 			}
 		}
-		if t.Anonymous {
-			if strings.TrimSpace(t.Audience) != "" {
-				return c, Invalid("targets", "anonymous target must not set audience")
-			}
-			continue
-		}
-		if strings.TrimSpace(t.Audience) == "" {
+		if !t.Anonymous && strings.TrimSpace(t.Audience) == "" {
 			return c, Invalid("targets", "target audience required")
 		}
 	}

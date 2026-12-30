@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"example.com/mcp-gateway/internal/policy"
 	"example.com/mcp-gateway/internal/refresh"
@@ -26,7 +27,8 @@ import (
 
 type Service struct {
 	Address, OpenAPI, MCP string
-	Anonymous             bool `yaml:"anonymous,omitempty"`
+	ApprovedDigest        string `yaml:"-"`
+	Anonymous             bool   `yaml:"anonymous,omitempty"`
 }
 
 type Target struct {
@@ -39,6 +41,11 @@ type Route struct {
 	ResourceParam                          string `yaml:"resourceParam,omitempty"`
 	DescriptionSuffix                      string `yaml:"descriptionSuffix,omitempty"`
 	Service                                string `yaml:"-"`
+}
+
+// ValidGroupName requires one unambiguous URL segment.
+func ValidGroupName(group string) bool {
+	return group != "" && group != "." && group != ".." && !strings.ContainsAny(group, "/?#%*\\") && strings.IndexFunc(group, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) < 0
 }
 
 type ToolGroupSettings struct {
@@ -59,14 +66,15 @@ type table struct {
 }
 
 type Gateway struct {
-	State       refresh.Tracker
-	file        string
-	permissions *policy.Store
-	targets     map[string]Target
-	mu          sync.Mutex
-	nextGen     uint64
-	current     atomic.Pointer[table]
-	changes     chan struct{}
+	State         refresh.Tracker
+	file          string
+	permissions   *policy.Store
+	targets       map[string]Target
+	groupSettings map[string]ToolGroupSettings
+	mu            sync.Mutex
+	nextGen       uint64
+	current       atomic.Pointer[table]
+	changes       chan struct{}
 }
 
 func New(file string, permissions *policy.Store) (*Gateway, error) {
@@ -129,6 +137,162 @@ func pathPlaceholders(p string) ([]string, bool) {
 	return out, true
 }
 
+type document struct {
+	Version       string
+	Services      map[string]Service
+	Routes        []Route
+	Groups        map[string][]string          `yaml:"toolGroups"`
+	GroupSettings map[string]ToolGroupSettings `yaml:"toolGroupSettings"`
+}
+
+func (g *Gateway) buildTable(doc document, b []byte) (*table, error) {
+	t := &table{
+		version:       doc.Version,
+		raw:           b,
+		mux:           http.NewServeMux(),
+		http:          map[string]Route{},
+		tools:         map[string]Route{},
+		services:      doc.Services,
+		groupSettings: map[string]ToolGroupSettings{},
+	}
+	if doc.Services == nil {
+		return nil, errors.New("missing service addresses")
+	}
+	for name, svc := range doc.Services {
+		if g.targets != nil {
+			target, ok := g.targets[name]
+			if !ok {
+				return nil, errors.New("unmapped service audience")
+			}
+			if svc.Anonymous != target.Anonymous {
+				return nil, errors.New("service anonymous mode does not match gateway target")
+			}
+			if !svc.Anonymous && strings.TrimSpace(target.Audience) == "" {
+				return nil, errors.New("unmapped service audience")
+			}
+		}
+		addr := svc.Address
+		for _, path := range []string{svc.OpenAPI, svc.MCP} {
+			if path != "" && (!strings.HasPrefix(path, "/") || strings.ContainsAny(path, "?#") || path == "/metrics") {
+				return nil, errors.New("expected a local API path")
+			}
+		}
+		host, port, err := net.SplitHostPort(addr)
+		if name == "" || err != nil || host == "" || !validPort(port) || strings.ContainsAny(addr, "/@?#") {
+			return nil, errors.New("each service needs a name and host:port")
+		}
+	}
+	for _, r := range doc.Routes {
+		if strings.ContainsAny(r.Permission, "* \t\r\n") || r.Permission == "" || r.Permission == "auth.login" || r.Permission == "catalog.read" || r.Permission == "metrics.read" {
+			return nil, errors.New("invalid or reserved business route")
+		}
+		r.Service = r.Target
+		svc, ok := doc.Services[r.Service]
+		if !ok || svc.Address == "" {
+			return nil, errors.New("each route needs a configured service")
+		}
+		r.Target = svc.Address
+		r.DescriptionSuffix = strings.TrimSpace(r.DescriptionSuffix)
+		if r.DescriptionSuffix != "" && r.Tool == "" {
+			return nil, errors.New("descriptionSuffix requires a tool")
+		}
+		hasREST := r.Method != "" || r.Path != ""
+		if hasREST {
+			if svc.Anonymous {
+				return nil, errors.New("anonymous services cannot expose REST routes")
+			}
+			if r.Method == "" || !strings.HasPrefix(r.Path, "/") {
+				return nil, errors.New("each REST route needs method and path")
+			}
+			if svc.OpenAPI == "" {
+				return nil, errors.New("REST route requires service openapi path")
+			}
+			if r.Path == "/auth/login" || r.Path == "/metrics" || r.Path == "/healthz" || r.Path == "/readyz" || r.Path == "/mcp" || strings.HasPrefix(r.Path, "/mcp/") {
+				return nil, errors.New("invalid or reserved business route")
+			}
+		} else if r.Tool == "" {
+			return nil, errors.New("each route needs REST method/path or an MCP tool")
+		}
+		if r.Tool != "" && svc.MCP == "" {
+			return nil, errors.New("MCP tool route requires service mcp path")
+		}
+		if field := r.ResourceParam; field != "" {
+			if svc.Anonymous || strings.ContainsAny(field, " /{}\t\n\r") {
+				return nil, errors.New("resourceParam requires a non-anonymous route and a valid parameter name")
+			}
+		}
+		if hasREST {
+			params, ok := pathPlaceholders(r.Path)
+			if !ok {
+				return nil, errors.New("invalid path placeholder")
+			}
+			switch len(params) {
+			case 0:
+				if r.ResourceParam != "" {
+					return nil, errors.New("resourceParam requires a matching path placeholder")
+				}
+			case 1:
+				if r.ResourceParam != "" && r.ResourceParam != params[0] {
+					return nil, errors.New("resourceParam must match the REST path placeholder")
+				}
+			default:
+				if r.ResourceParam == "" || !slices.Contains(params, r.ResourceParam) {
+					return nil, errors.New("multi-parameter REST route requires a matching resourceParam")
+				}
+			}
+		}
+		if hasREST {
+			pattern := r.Method + " " + r.Path
+			if r.Path == "/" && g.file == "" {
+				pattern += "{$}"
+			}
+			if err := register(t.mux, pattern); err != nil {
+				return nil, err
+			}
+			t.http[pattern] = r
+		}
+		if r.Tool != "" {
+			if _, exists := t.tools[r.Tool]; exists {
+				return nil, errors.New("duplicate tool name")
+			}
+			t.tools[r.Tool] = r
+		}
+	}
+	for group, names := range doc.Groups {
+		if !ValidGroupName(group) {
+			return nil, errors.New("invalid MCP group")
+		}
+		for _, name := range names {
+			if _, exists := t.tools[name]; !exists {
+				return nil, errors.New("group references an unknown tool")
+			}
+		}
+		slices.Sort(names)
+		doc.Groups[group] = slices.Compact(names)
+	}
+	for group, cfg := range doc.GroupSettings {
+		if _, exists := doc.Groups[group]; !exists {
+			return nil, errors.New("toolGroupSettings references an unknown group")
+		}
+		switch cfg.Auth {
+		case "", "required":
+		case "none":
+			for _, name := range doc.Groups[group] {
+				if !doc.Services[t.tools[name].Service].Anonymous {
+					return nil, errors.New("anonymous tool group cannot include authenticated service tools")
+				}
+			}
+		default:
+			return nil, errors.New("invalid tool group auth mode")
+		}
+		cfg.Instructions = strings.TrimSpace(cfg.Instructions)
+		cfg.DescriptionSuffix = strings.TrimSpace(cfg.DescriptionSuffix)
+		t.groupSettings[group] = cfg
+	}
+	t.groups = doc.Groups
+	return t, nil
+}
+
 func (g *Gateway) Reload() (changed bool, err error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -145,159 +309,16 @@ func (g *Gateway) Reload() (changed bool, err error) {
 	if prev != nil && bytes.Equal(prev.raw, b) {
 		return false, nil
 	}
-	var doc struct {
-		Version       string
-		Services      map[string]Service
-		Routes        []Route
-		Groups        map[string][]string          `yaml:"toolGroups"`
-		GroupSettings map[string]ToolGroupSettings `yaml:"toolGroupSettings"`
-	}
+	var doc document
 	d := yaml.NewDecoder(bytes.NewReader(b))
 	d.KnownFields(true)
 	if d.Decode(&doc) != nil || d.Decode(new(any)) != io.EOF || doc.Version == "" || doc.Routes == nil {
 		return false, errors.New("expected a version and a list of routes")
 	}
-	t := &table{
-		version:       doc.Version,
-		raw:           b,
-		mux:           http.NewServeMux(),
-		http:          map[string]Route{},
-		tools:         map[string]Route{},
-		services:      doc.Services,
-		groupSettings: map[string]ToolGroupSettings{},
+	t, err := g.buildTable(doc, b)
+	if err != nil {
+		return false, err
 	}
-	if doc.Services == nil {
-		return false, errors.New("missing service addresses")
-	}
-	for name, svc := range doc.Services {
-		if g.targets != nil {
-			target, ok := g.targets[name]
-			if !ok {
-				return false, errors.New("unmapped service audience")
-			}
-			if svc.Anonymous != target.Anonymous {
-				return false, errors.New("service anonymous mode does not match gateway target")
-			}
-			if !svc.Anonymous && strings.TrimSpace(target.Audience) == "" {
-				return false, errors.New("unmapped service audience")
-			}
-		}
-		addr := svc.Address
-		for _, path := range []string{svc.OpenAPI, svc.MCP} {
-			if path != "" && (!strings.HasPrefix(path, "/") || strings.ContainsAny(path, "?#") || path == "/metrics") {
-				return false, errors.New("expected a local API path")
-			}
-		}
-		host, port, err := net.SplitHostPort(addr)
-		if name == "" || err != nil || host == "" || !validPort(port) || strings.ContainsAny(addr, "/@?#") {
-			return false, errors.New("each service needs a name and host:port")
-		}
-	}
-	for _, r := range doc.Routes {
-		if strings.ContainsAny(r.Permission, "* \t\r\n") || r.Permission == "" || r.Permission == "auth.login" || r.Permission == "catalog.read" || r.Permission == "metrics.read" {
-			return false, errors.New("invalid or reserved business route")
-		}
-		r.Service = r.Target
-		svc, ok := doc.Services[r.Service]
-		if !ok || svc.Address == "" {
-			return false, errors.New("each route needs a configured service")
-		}
-		r.Target = svc.Address
-		r.DescriptionSuffix = strings.TrimSpace(r.DescriptionSuffix)
-		if r.DescriptionSuffix != "" && r.Tool == "" {
-			return false, errors.New("descriptionSuffix requires a tool")
-		}
-		hasREST := r.Method != "" || r.Path != ""
-		if hasREST {
-			if svc.Anonymous {
-				return false, errors.New("anonymous services cannot expose REST routes")
-			}
-			if r.Method == "" || !strings.HasPrefix(r.Path, "/") {
-				return false, errors.New("each REST route needs method and path")
-			}
-			if svc.OpenAPI == "" {
-				return false, errors.New("REST route requires service openapi path")
-			}
-			if r.Path == "/auth/login" || r.Path == "/metrics" || r.Path == "/healthz" || r.Path == "/readyz" || r.Path == "/mcp" || strings.HasPrefix(r.Path, "/mcp/") {
-				return false, errors.New("invalid or reserved business route")
-			}
-		} else if r.Tool == "" {
-			return false, errors.New("each route needs REST method/path or an MCP tool")
-		}
-		if r.Tool != "" && svc.MCP == "" {
-			return false, errors.New("MCP tool route requires service mcp path")
-		}
-		if field := r.ResourceParam; field != "" {
-			if svc.Anonymous || strings.ContainsAny(field, " /{}\t\n\r") {
-				return false, errors.New("resourceParam requires a non-anonymous route and a valid parameter name")
-			}
-		}
-		if hasREST {
-			params, ok := pathPlaceholders(r.Path)
-			if !ok {
-				return false, errors.New("invalid path placeholder")
-			}
-			switch len(params) {
-			case 0:
-				if r.ResourceParam != "" {
-					return false, errors.New("resourceParam requires a matching path placeholder")
-				}
-			case 1:
-				if r.ResourceParam != "" && r.ResourceParam != params[0] {
-					return false, errors.New("resourceParam must match the REST path placeholder")
-				}
-			default:
-				if r.ResourceParam == "" || !slices.Contains(params, r.ResourceParam) {
-					return false, errors.New("multi-parameter REST route requires a matching resourceParam")
-				}
-			}
-		}
-		if hasREST {
-			pattern := r.Method + " " + r.Path
-			if err := register(t.mux, pattern); err != nil {
-				return false, err
-			}
-			t.http[pattern] = r
-		}
-		if r.Tool != "" {
-			if _, exists := t.tools[r.Tool]; exists {
-				return false, errors.New("duplicate tool name")
-			}
-			t.tools[r.Tool] = r
-		}
-	}
-	for group, names := range doc.Groups {
-		if group == "" || strings.ContainsAny(group, "/?# ") {
-			return false, errors.New("invalid MCP group")
-		}
-		for _, name := range names {
-			if _, exists := t.tools[name]; !exists {
-				return false, errors.New("group references an unknown tool")
-			}
-		}
-		slices.Sort(names)
-		doc.Groups[group] = slices.Compact(names)
-	}
-	for group, cfg := range doc.GroupSettings {
-		if _, exists := doc.Groups[group]; !exists {
-			return false, errors.New("toolGroupSettings references an unknown group")
-		}
-		switch cfg.Auth {
-		case "", "required":
-		case "none":
-			for _, name := range doc.Groups[group] {
-				if !doc.Services[t.tools[name].Service].Anonymous {
-					return false, errors.New("anonymous tool group cannot include authenticated service tools")
-				}
-			}
-		default:
-			return false, errors.New("invalid tool group auth mode")
-		}
-		cfg.Instructions = strings.TrimSpace(cfg.Instructions)
-		cfg.DescriptionSuffix = strings.TrimSpace(cfg.DescriptionSuffix)
-		t.groupSettings[group] = cfg
-	}
-	t.groups = doc.Groups
 	g.nextGen++
 	t.gen = g.nextGen
 	g.State.PublishVersion(doc.Version, func() { g.current.Store(t) })

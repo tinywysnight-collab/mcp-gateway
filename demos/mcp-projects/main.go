@@ -248,13 +248,13 @@ func buildServer(guard *gwauth.Guard) (http.Handler, *gwauth.MCPRegistry) {
 	})
 	reg := guard.NewMCPRegistry()
 
-	reg.AddTool(srv, &mcp.Tool{
+	reg.AddToolWithOptions(srv, &mcp.Tool{
 		Name:        "list_projects",
 		Title:       "List Projects",
 		Description: "List projects owned by the authenticated user.",
 		Annotations: readOnly("List Projects"),
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
-	}, "project.read", "", func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	}, "project.read", "", gwauth.ToolOptions{Groups: []string{"projects", "workspace"}}, func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		user, _ := gwauth.UserFromContext(ctx)
 		out := []project{}
 		if rec, ok := projectForUser(user); ok {
@@ -267,7 +267,7 @@ func buildServer(guard *gwauth.Guard) (http.Handler, *gwauth.MCPRegistry) {
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(raw)}}}, nil
 	})
 
-	reg.AddTool(srv, &mcp.Tool{
+	reg.AddToolWithOptions(srv, &mcp.Tool{
 		Name:        "get_project",
 		Title:       "Get Project",
 		Description: "Read one project owned by the authenticated user by projectID.",
@@ -280,7 +280,7 @@ func buildServer(guard *gwauth.Guard) (http.Handler, *gwauth.MCPRegistry) {
 			"required":             []string{"projectID"},
 			"additionalProperties": false,
 		},
-	}, "project.read", "projectID", func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	}, "project.read", "projectID", gwauth.ToolOptions{Groups: []string{"projects", "workspace"}}, func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		user, _ := gwauth.UserFromContext(ctx)
 		projectID := gwauth.ResourceIDFromContext(ctx)
 		if rec, ok := projectForUser(user); ok && rec.ProjectID == projectID {
@@ -296,7 +296,7 @@ func buildServer(guard *gwauth.Guard) (http.Handler, *gwauth.MCPRegistry) {
 		return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "Project not found."}}}, nil
 	})
 
-	reg.AddTool(srv, &mcp.Tool{
+	reg.AddToolWithOptions(srv, &mcp.Tool{
 		Name:        "get_project_metrics",
 		Title:       "Get Project Metrics",
 		Description: "Return chart-ready time-series trends (line/area), planned-vs-actual budget comparisons (bar), and task status breakdowns (pie/donut) for a project owned by the authenticated user.",
@@ -314,7 +314,7 @@ func buildServer(guard *gwauth.Guard) (http.Handler, *gwauth.MCPRegistry) {
 			"required":             []string{"projectID"},
 			"additionalProperties": false,
 		},
-	}, "project.read", "projectID", func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	}, "project.read", "projectID", gwauth.ToolOptions{Groups: []string{"projects", "workspace"}}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		user, _ := gwauth.UserFromContext(ctx)
 		projectID := gwauth.ResourceIDFromContext(ctx)
 		var args struct {

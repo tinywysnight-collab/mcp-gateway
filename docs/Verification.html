@@ -84,6 +84,11 @@ openspec validate --all --strict --no-interactive</code></pre>
     </table>
   </div>
 
+  <p data-lang="en">E19 and E20 run in <code>TestFiveProcesses</code> with local sign-in and a test Entra issuer. They cover approval withdrawal and restoration on open MCP sessions, a shared token at two receivers, a wrong audience, an isolated job certificate, limited report access and revocation. <code>TestApprovedDiscovery</code> covers late discovery, expiry and invalid contracts.</p>
+  <p data-lang="zh">E19、E20 由 <code>TestFiveProcesses</code> 在本地登录和模拟 Entra 模式下验证，覆盖已打开的 MCP 会话撤回和恢复审批、两个接收端共用令牌、错误受众、独立任务证书、报表数据范围和撤权。<code>TestApprovedDiscovery</code> 验证迟到的发现响应、过期和无效契约。</p>
+  <p data-lang="en"><code>TestDirectEntraClientAdmission</code> and <code>TestClientLimitReachesDownstream</code> verify direct applications with a local issuer. They check rejected clients, application and user audit fields, restricted internal tokens and revocation. <code>TestFiveProcesses/entra</code> repeats the same employee's calls through two clients after a reload. The resource test checks a cached administrator view against a read-only client. Repeat with real client registrations in the target test tenant before release.</p>
+  <p data-lang="zh"><code>TestDirectEntraClientAdmission</code> 与 <code>TestClientLimitReachesDownstream</code> 使用本地签发方验证未获准应用的拒绝、员工和应用审计字段、内部令牌收窄及撤权。<code>TestFiveProcesses/entra</code> 用同一员工、两个应用复测热更新。资源测试验证只读应用无法复用管理员缓存获得额外权限。上线前仍需用真实应用注册在目标测试租户复测。</p>
+
   <h2 id="reload-verification">
     <span data-lang="en">Verify pod reload evidence</span>
     <span data-lang="zh">验证各 Pod 热加载证据</span>

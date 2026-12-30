@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -92,12 +91,10 @@ func (e *Entra) reportAge(s *entraKeys) {
 	}
 }
 
-var tenantID = regexp.MustCompile(`(?i)^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`)
-
 // The issuer is always tenant-specific. Tests can supply a local transport
 // without allowing issuer URLs in the public configuration or in a token.
 func NewEntra(ctx context.Context, c config.Entra, transport http.RoundTripper) (*Entra, error) {
-	if !tenantID.MatchString(c.Tenant) || c.Application == "" || c.Scope == "" {
+	if !policy.ValidEntraID(c.Tenant) || c.Application == "" || c.Scope == "" {
 		return nil, errors.New("invalid Entra tenant, application or scope")
 	}
 	v := &Entra{cfg: c, issuer: "https://login.microsoftonline.com/" + c.Tenant + "/v2.0", client: &http.Client{
@@ -308,6 +305,7 @@ type entraClaims struct {
 	Version     string          `json:"ver"`
 	ObjectID    string          `json:"oid"`
 	Application string          `json:"azp"`
+	ClientAuth  string          `json:"azpacr"`
 	Scope       string          `json:"scp"`
 	Type        string          `json:"idtyp"`
 	Username    string          `json:"preferred_username"`
@@ -385,5 +383,14 @@ func (e *Entra) validate(c *entraClaims, now time.Time) (User, error) {
 		return User{}, ErrScope
 	}
 	groups, issue := c.memberships()
-	return User{Tenant: c.Tenant, ID: c.ObjectID, Name: c.Username, ClientID: c.Application, Groups: groups, GroupIssue: issue, Expires: c.Expiry.Time()}, nil
+	u := User{
+		Tenant: c.Tenant, ID: c.ObjectID, Name: c.Username, Groups: groups, GroupIssue: issue,
+		Expires: c.Expiry.Time(), AuthSource: SourceEntraDirect,
+		ConfidentialClient: c.ClientAuth == "1" || c.ClientAuth == "2",
+	}
+	// A missing or malformed identifier cannot be registered or logged as a client.
+	if policy.ValidEntraID(c.Application) {
+		u.ClientID = c.Application
+	}
+	return u, nil
 }

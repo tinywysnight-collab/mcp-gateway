@@ -7,17 +7,25 @@ tls:
   ca: /etc/mtls/ca.crt
   dns: gateway.business.svc.cluster.local
   companyDNS: gateway.internal.company.com
-routes: /etc/routes/routes.yaml
 discoveryInterval: 1m
 internal:
   issuer: https://gateway.example.com/internal
   kid: internal-1
   signingKey: /etc/internal/internal.key
+  audience: business-internal-api
 targets:
-  mcp-notes: {audience: mcp-notes-api, serverName: mcp-notes.business.svc.cluster.local}
-  mcp-projects: {audience: mcp-projects-api, serverName: mcp-projects.business.svc.cluster.local}
-  rest-profile: {audience: rest-profile-api, serverName: rest-profile.business.svc.cluster.local}
-  rest-reports: {audience: rest-reports-api, serverName: rest-reports.business.svc.cluster.local}
+  mcp-notes:
+    protocols: [mcp]
+    approvedDigest: sha256:0ce8c2d395926329c84de042c97f8d6861f20a147ebda33ca2dce66d62d1ff08
+  mcp-projects:
+    protocols: [mcp]
+    approvedDigest: sha256:bbe5b471686bbae721be27be1c1760540d51f85ac09b2888229557a611f49969
+  rest-profile:
+    protocols: [rest]
+    approvedDigest: sha256:1e5c6a48eb793aa29c966f15866760e3447f827fdd636b7d03ab6081dd6521f8
+  rest-reports:
+    protocols: [rest]
+    approvedDigest: sha256:c3a7bce97bf49312d2246cef29f9dbff97ce8a2a3c2d8a3f3fef3e8297b510b8
 local:
   users: /etc/accounts/users.yaml
   issuer: https://gateway.example.com/local

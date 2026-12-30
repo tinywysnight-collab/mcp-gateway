@@ -3,6 +3,7 @@
   var DOCS = [
     { href: "index.html", zh: "目录", en: "Index" },
     { href: "Architecture.html", zh: "架构", en: "Architecture" },
+    { href: "Routes-and-Permissions.html", zh: "路由与权限", en: "Routes & Permissions" },
     { href: "Service-Onboarding.html", zh: "服务接入", en: "Onboarding" },
     { href: "API-Responses.html", zh: "API 响应", en: "API Responses" },
     { href: "Observability.html", zh: "可观测性", en: "Observability" },

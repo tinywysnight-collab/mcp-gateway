@@ -1,4 +1,6 @@
 {{- include "mcp-gateway.validate" . -}}
+{{- $gw := .Values.workloads.gateway -}}
+{{- $starters := dict "mcp-notes" .Values.workloads.mcpNotes "mcp-projects" .Values.workloads.mcpProjects "rest-profile" .Values.workloads.restProfile "rest-reports" .Values.workloads.restReports -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -18,7 +20,9 @@ data:
       ca: /etc/mtls/ca.crt
       dns: {{ .Values.workloads.gateway.dns }}
       companyDNS: {{ .Values.workloads.gateway.companyDNS }}
+    {{- if $gw.legacyRoutes }}
     routes: /etc/routes/routes.yaml
+    {{- end }}
     discoveryInterval: {{ .Values.workloads.gateway.discoveryInterval }}
     {{- if .Values.workloads.gateway.drainDelay }}
     drainDelay: {{ .Values.workloads.gateway.drainDelay }}
@@ -37,30 +41,50 @@ data:
       issuer: {{ .Values.jwt.internalIssuer }}
       kid: {{ .Values.jwt.internalKid }}
       signingKey: /etc/internal/internal.key
-    targets:
-    {{- range $name, $target := .Values.workloads.gateway.targets }}
-      {{ $name }}:
-        {{- if $target.anonymous }}
-        anonymous: true
-        {{- else }}
-        audience: {{ $target.audience }}
-        {{- end }}
-        serverName: {{ $target.serverName }}
-        {{- if $target.restTimeout }}
-        restTimeout: {{ $target.restTimeout }}
-        {{- end }}
-        {{- if $target.mcpTimeout }}
-        mcpTimeout: {{ $target.mcpTimeout }}
-        {{- end }}
-        {{- with $target.resilience }}
-        resilience:
-          {{- toYaml . | nindent 10 }}
-        {{- end }}
+      {{- with .Values.jwt.internalAudience }}
+      audience: {{ . | quote }}
+      {{- end }}
+    {{- if not $gw.legacyRoutes }}
+    {{- with $gw.toolGroupSettings }}
+    toolGroupSettings:
+      {{- toYaml . | nindent 6 }}
     {{- end }}
-    {{- if and .Values.workloads.a2ui.enabled (not (hasKey .Values.workloads.gateway.targets "a2ui")) }}
+    {{- end }}
+    targets:
+    {{- range $name, $target := $gw.targets }}
+      {{- $svc := get $starters $name }}
+      {{- if or (not $svc) $svc.enabled $target.address $target.serverName }}
+      {{- $entry := deepCopy $target }}
+      {{- if and $svc $svc.audience }}
+        {{- if and $target.audience (ne $target.audience $svc.audience) }}{{ fail "conflicting Gateway and receiver audience" }}{{ end }}
+        {{- $_ := set $entry "audience" $svc.audience }}
+      {{- end }}
+      {{- if $gw.legacyRoutes }}
+        {{- $entry = omit $entry "protocols" "address" "openapi" "mcp" "approvedDigest" }}
+        {{- if and (not $entry.anonymous) (not $entry.audience) (not $.Values.jwt.internalAudience) }}
+          {{- $_ := set $entry "audience" (printf "%s-api" $name) }}
+        {{- end }}
+        {{- if and $svc (not $entry.serverName) }}
+          {{- $_ := set $entry "serverName" $svc.dns }}
+        {{- end }}
+      {{- else }}
+        {{- if and $entry.approvedDigest (not (regexMatch "^sha256:[a-f0-9]{64}$" $entry.approvedDigest)) }}{{ fail (printf "invalid approvedDigest for %s" $name) }}{{ end }}
+        {{- if and $svc (not $entry.address) (ne $svc.dns (printf "%s.business.svc.cluster.local" $name)) }}
+          {{- $_ := set $entry "address" (printf "%s:8443" $svc.dns) }}
+        {{- end }}
+      {{- end }}
+      {{ $name }}:
+        {{- toYaml $entry | nindent 8 }}
+      {{- end }}
+    {{- end }}
+    {{- if and .Values.workloads.a2ui.enabled (not (hasKey $gw.targets "a2ui")) }}
       a2ui:
         anonymous: true
         serverName: {{ .Values.workloads.a2ui.dns }}
+        {{- if not $gw.legacyRoutes }}
+        protocols: [mcp]
+        address: {{ printf "%s:%d" .Values.workloads.a2ui.dns (int .Values.workloads.a2ui.port) | quote }}
+        {{- end }}
     {{- end }}
     {{- if eq .Values.authMode "local" }}
     local:
@@ -102,7 +126,7 @@ data:
         {{- end }}
       {{- end }}
     {{- end }}
-{{- range $name, $svc := dict "mcp-notes" .Values.workloads.mcpNotes "mcp-projects" .Values.workloads.mcpProjects "rest-profile" .Values.workloads.restProfile "rest-reports" .Values.workloads.restReports }}
+{{- range $name, $svc := $starters }}
 {{- if $svc.enabled }}
 ---
 apiVersion: v1
@@ -131,7 +155,8 @@ data:
       dns: {{ $svc.dns }}
       companyDNS: {{ $svc.companyDNS }}
     issuer: {{ $.Values.jwt.internalIssuer }}
-    audience: {{ $svc.audience }}
+    {{- $target := get $gw.targets $name | default dict }}
+    audience: {{ coalesce $target.audience $svc.audience $.Values.jwt.internalAudience (printf "%s-api" $name) | quote }}
     verify:
       publicKey: /etc/jwt/internal.pem
       kid: {{ $.Values.jwt.internalKid }}

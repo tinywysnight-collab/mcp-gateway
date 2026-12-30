@@ -175,7 +175,7 @@ func TestReloadPermissionsStrictValidationAndDedup(t *testing.T) {
 	_, pubPEM := makeECKeyPEM(t)
 	permFile := filepath.Join(dir, "permissions.yaml")
 
-	// Shared Gateway permissions.yaml with roles + entraGroupRoles + services MUST be accepted.
+	// The receiver validates both Entra mappings but only uses its own rules.
 	const validShared = `version: v1
 roles:
   NotesReader: [note.read]
@@ -186,6 +186,9 @@ services:
 entraGroupRoles:
   "11111111-1111-4111-8111-111111111111":
     'CORP\Notes Readers': [NotesReader]
+entraClientRoles:
+  "11111111-1111-4111-8111-111111111111":
+    "33333333-3333-4333-8333-333333333333": [NotesReader]
 `
 	if err := os.WriteFile(permFile, []byte(validShared), 0600); err != nil {
 		t.Fatal(err)
@@ -242,6 +245,10 @@ entraGroupRoles:
 		{"reserved catalog.read in roles", "version: v2\nroles:\n  R: [note.read, catalog.read]\nservices:\n  mcp-notes: []\n"},
 		{"reserved metrics.read in roles", "version: v2\nroles:\n  R: [metrics.read]\nservices:\n  mcp-notes: []\n"},
 		{"unknown role in entraGroupRoles", "version: v2\nroles:\n  R: [note.read]\nservices:\n  mcp-notes: []\nentraGroupRoles:\n  t1:\n    grp: [Missing]\n"},
+		{"bad client ID", strings.Replace(validShared, "33333333-3333-4333-8333-333333333333", "*", 1)},
+		{"null client map", "version: v2\nservices: {}\nentraClientRoles:\n  11111111-1111-4111-8111-111111111111: null\n"},
+		{"empty client roles", strings.Replace(validShared, "333333333333\": [NotesReader]", "333333333333\": []", 1)},
+		{"unknown client role", strings.Replace(validShared, "333333333333\": [NotesReader]", "333333333333\": [Missing]", 1)},
 	}
 
 	for _, tc := range invalidDocs {
@@ -294,6 +301,91 @@ entraGroupRoles:
 	if len(events) != 1 || events[0]["reason"] != "file_read_failed" || events[0]["retained"] != true || strings.Contains(logBuf.String(), permFile) {
 		t.Fatalf("unexpected unreadable file record: %+v", events)
 	}
+}
+
+func TestGuardResolvesCallerRoles(t *testing.T) {
+	const policy = `version: v1
+roles:
+  Reader: [note.list, note.read]
+  List: [note.list]
+services:
+  notes:
+    - {caller: gateway.test, action: catalog.read, roles: [Reader, List]}
+    - {caller: gateway.test, action: note.list}
+    - {caller: worker.test, roles: [Reader]}
+  other:
+    - {caller: gateway.test, action: other.read}
+entraGroupRoles:
+  "11111111-1111-4111-8111-111111111111":
+    staff: {action: staff.read, roles: [List]}
+entraClientRoles:
+  "11111111-1111-4111-8111-111111111111":
+    "33333333-3333-4333-8333-333333333333": {action: client.read, roles: [Reader]}
+`
+	file := filepath.Join(t.TempDir(), "permissions.yaml")
+	write := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(file, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(policy)
+	_, pub := makeECKeyPEM(t)
+	guard, err := New(t.Context(), Options{
+		ServiceName: "notes", PermissionsFile: file, JWTPublicKeyData: pub,
+		Issuer: "gw", Audience: "notes-api", Logger: NewJSONLogger("notes", io.Discard),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Close(context.Background())
+	gateway := &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{{DNSNames: []string{"gateway.test"}}}}}
+	worker := &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{{DNSNames: []string{"worker.test"}}}}}
+	check := func(conn *tls.ConnectionState, action, version string, allowed bool) {
+		t.Helper()
+		if _, v, ok := guard.CheckCaller(conn, action); ok != allowed || v != version {
+			t.Fatalf("%s: got (%s, %v), want (%s, %v)", action, v, ok, version, allowed)
+		}
+	}
+	if n := len(guard.policy.Load().rules); n != 5 {
+		t.Fatalf("got %d caller rules, want 5 unique local rules", n)
+	}
+	for _, action := range []string{"catalog.read", "note.read", "note.list"} {
+		check(gateway, action, "v1", true)
+	}
+	for _, action := range []string{"other.read", "staff.read", "client.read", "Reader"} {
+		check(gateway, action, "v1", false)
+	}
+	check(worker, "catalog.read", "v1", false)
+	check(worker, "note.read", "v1", true)
+	check(nil, "note.read", "v1", false)
+
+	next := strings.Replace(policy, "version: v1", "version: v2", 1)
+	invalid := []string{
+		strings.Replace(next, "action: other.read", "roles: [Missing]", 1),
+		strings.Replace(next, "action: staff.read", "rolesOnly: [Reader]", 1),
+		strings.Replace(next, "action: client.read", "action: ''", 1),
+	}
+	for _, system := range []string{"catalog.read", "metrics.read", "auth.login"} {
+		for _, action := range []string{"staff.read", "client.read"} {
+			invalid = append(invalid, strings.Replace(next, action, system, 1))
+		}
+	}
+	for _, bad := range invalid {
+		write(bad)
+		if _, changed, err := guard.ReloadPermissions(); changed || err == nil {
+			t.Fatalf("invalid policy activated: %s", bad)
+		}
+		check(worker, "note.read", "v1", true)
+	}
+	write(strings.Replace(next, "Reader: [note.list, note.read]", "Reader: []", 1))
+	if version, changed, err := guard.ReloadPermissions(); !changed || err != nil || version != "v2" {
+		t.Fatalf("valid withdrawal: version=%q changed=%v err=%v", version, changed, err)
+	}
+	check(gateway, "note.read", "v2", false)
+	check(worker, "note.read", "v2", false)
+	check(gateway, "catalog.read", "v2", true)
+	check(gateway, "note.list", "v2", true)
 }
 
 func TestParseTokenVerifierMultiBlockPEMRotation(t *testing.T) {

@@ -258,15 +258,18 @@ func TestOAuthBrokerMultiReplicaFlowAndSecurity(t *testing.T) {
 	if _, _, err := replicaB.Token(t.Context(), form); err == nil {
 		t.Fatal("replayed code across replicas")
 	}
-	if _, err := replicaB.Authenticate(t.Context(), tok.AccessToken, "/mcp/orders"); err != nil {
-		t.Fatal(err)
+	if u, err := replicaB.Authenticate(t.Context(), tok.AccessToken, "/mcp/orders"); err != nil ||
+		u.AuthSource != SourceBroker || u.ConfidentialClient || u.ClientID != "mcp-"+pkceS256(reg.ClientID) ||
+		tokUser.AuthSource != SourceBroker || tokUser.ConfidentialClient {
+		t.Fatal("wrong broker identity", err)
 	}
 	for _, path := range []string{"/mcp/support", "/orders"} {
 		if _, err := replicaB.Authenticate(t.Context(), tok.AccessToken, path); err == nil {
 			t.Fatal("access token escaped resource", path)
 		}
 	}
-	if _, err := replicaB.Authenticate(t.Context(), mock.provider.Token(t, nil), "/orders"); err != nil {
+	if u, err := replicaB.Authenticate(t.Context(), mock.provider.Token(t, nil), "/orders"); err != nil ||
+		u.AuthSource != SourceEntraDirect || !u.ConfidentialClient || u.ClientID != testkit.ClientID {
 		t.Fatal("direct Entra token", err)
 	}
 	for _, f := range []url.Values{
@@ -294,6 +297,10 @@ func TestOAuthBrokerMultiReplicaFlowAndSecurity(t *testing.T) {
 	testkit.Check(t, err)
 	if !strings.HasPrefix(refreshed.RefreshToken, refreshPrefix) || refreshed.RefreshToken == tok.RefreshToken || mock.refreshCalls.Load() != 1 {
 		t.Fatal("unexpected refreshed token")
+	}
+	if u, err := replicaB.Authenticate(t.Context(), refreshed.AccessToken, "/mcp/orders"); err != nil ||
+		u.AuthSource != SourceBroker || u.ClientID != tokUser.ClientID || u.ConfidentialClient {
+		t.Fatal("refresh changed broker identity", err)
 	}
 
 	// 10. Expired state and expired code are rejected.

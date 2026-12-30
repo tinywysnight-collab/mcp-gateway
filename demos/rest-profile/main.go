@@ -57,6 +57,7 @@ type profilePayload struct {
 func buildServer(guard *gwauth.Guard) (http.Handler, *gwauth.RESTRegistry) {
 	reg := guard.NewRESTRegistry("1.0.0")
 	reg.Handle(gwauth.RESTRoute{
+		Expose:     true,
 		Method:     http.MethodGet,
 		Path:       "/profile",
 		ID:         "get_profile",

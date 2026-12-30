@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en" data-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Routes and permissions · MCP Gateway</title>
+  <link rel="stylesheet" href="assets/doc.css">
+  <script src="assets/doc.js"></script>
+  <style>
+    .example { border: 1px solid var(--border); background: var(--surface-alt); padding: 16px; border-radius: var(--radius); }
+    .example fieldset { border: 0; padding: 0; margin: 0 0 12px; min-width: 0; }
+    .example legend { font-weight: 650; padding: 0; margin-bottom: 5px; }
+    .example label { display: inline-flex; align-items: center; gap: .35rem; margin: 0 1.2rem .3rem 0; cursor: pointer; }
+    .example input { accent-color: var(--accent); margin: 0; width: 1rem; height: 1rem; }
+    .example output { display: block; padding: .8rem 1rem; background: var(--surface); border-radius: 7px; }
+    .example output p { margin: 0; overflow-wrap: anywhere; }
+    .example [data-permit="yes"] { color: var(--accent); font-weight: 650; }
+    .example [data-permit="no"] { color: #883719; }
+    .example [hidden] { display: none !important; }
+    summary { cursor: pointer; font-weight: 600; color: var(--accent); }
+    h2, h3 { scroll-margin-top: 9rem; }
+    main { overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+<main>
+  <h1 data-lang="en">Routes and permissions</h1>
+  <h1 data-lang="zh">路由与权限配置</h1>
+  <p class="lead" data-lang="en">Approve a service contract to publish its declared operations. Use permissions to decide who can run it. Start with two services and check how access changes when the same employee switches agents.</p>
+  <p class="lead" data-lang="zh">审批服务契约决定开放哪些操作，权限决定谁能执行。下面用两个服务演示同一员工切换 Agent 后的权限变化。</p>
+  <p data-lang="en"><a href="#example">Try an access decision</a> · <a href="#current">Current YAML</a> · <a href="#edits">What to edit</a> · <a href="#approval">Review and approve</a> · <a href="#rollout">Rollout</a></p>
+  <p data-lang="zh"><a href="#example">试算权限</a> · <a href="#current">当前可用 YAML</a> · <a href="#edits">日常改动</a> · <a href="#approval">审核发布</a> · <a href="#rollout">升级顺序</a></p>
+
+  <h2 id="example"><span data-lang="en">Try the two-service example</span><span data-lang="zh">试算两个服务的权限</span></h2>
+  <p data-lang="en">This offline example uses the policy below. Assume valid login, matching metadata, approved service callers and an employee who owns the records. The Gateway still checks those conditions on real calls. No data leaves this page.</p>
+  <p data-lang="zh">本地示例按下方策略计算。假设登录有效、元数据匹配、服务调用方已获准，且数据归这名员工所有。实际请求仍会逐项检查。页面不会发送数据。</p>
+
+  <div class="example" id="access-example">
+    <fieldset>
+      <legend><span data-lang="en">Employee’s Active Directory (AD) groups</span><span data-lang="zh">员工的 Active Directory（AD）组</span></legend>
+      <label><input type="checkbox" id="staff-notes" checked> CORP\NotesReaders</label>
+      <label><input type="checkbox" id="staff-reports" checked> CORP\ReportsReaders</label>
+    </fieldset>
+    <fieldset>
+      <legend><span data-lang="en">Entry path</span><span data-lang="zh">调用入口</span></legend>
+      <label><input type="radio" name="agent" value="notes" checked><span data-lang="en">Notes agent</span><span data-lang="zh">笔记 Agent</span></label>
+      <label><input type="radio" name="agent" value="reports"><span data-lang="en">Reports agent</span><span data-lang="zh">报表 Agent</span></label>
+      <label><input type="radio" name="agent" value="unknown"><span data-lang="en">Unregistered app</span><span data-lang="zh">未登记应用</span></label>
+      <label><input type="radio" name="agent" value="broker"><span data-lang="en">Broker ticket for notes</span><span data-lang="zh">限定笔记组的 Broker 票据</span></label>
+    </fieldset>
+    <output aria-live="polite">
+      <p><strong><code>get_note</code> · <code>/mcp/notes</code></strong> <span id="note-result"></span></p>
+      <p><strong><code>GET /reports</code></strong> <span id="report-result"></span></p>
+    </output>
+  </div>
+  <script>
+    (function () {
+      var demo = document.getElementById("access-example");
+      var labels = {
+        allow: ["Allowed by the example", "示例允许"],
+        unknown: ["403 · Unregistered application", "403 · 应用未登记"],
+        employee: ["Missing employee permission", "员工缺少权限"],
+        client: ["Outside the application’s permissions", "超出应用权限"],
+        binding: ["401 · Ticket bound to the notes group", "401 · 票据仅限笔记工具组"]
+      };
+      function render(id, kind, employee) {
+        var agent = demo.querySelector("input[name=agent]:checked").value;
+        var status = "allow";
+        if (agent === "unknown") status = "unknown";
+        else if (agent === "broker" && kind !== "notes") status = "binding";
+        else if (!document.getElementById(employee).checked) status = "employee";
+        else if (agent !== "broker" && agent !== kind) status = "client";
+        var target = document.getElementById(id);
+        target.dataset.permit = status === "allow" ? "yes" : "no";
+        target.replaceChildren();
+        ["en", "zh"].forEach(function (lang, i) {
+          var span = document.createElement("span");
+          span.dataset.lang = lang;
+          span.textContent = labels[status][i];
+          target.appendChild(span);
+        });
+      }
+      function update() {
+        render("note-result", "notes", "staff-notes");
+        render("report-result", "reports", "staff-reports");
+      }
+      demo.addEventListener("change", update);
+      update();
+    })();
+  </script>
+  <p data-lang="en">A direct application can use only permissions held by both the employee and the app. Expand roles to actions before taking this intersection. A broker ticket stays bound to its approved Model Context Protocol (MCP) group. It cannot be used on a REST endpoint. The broker does not attest the software on the user's device.</p>
+  <p data-lang="zh">直连时先分别把角色展开成权限，再取员工与应用权限的交集。通过代理登录的个人 Agent 使用绑定到指定模型上下文协议（MCP）工具组的票据，无法用这张票据调用 REST 接口。代理无法证明用户设备上运行的是哪款软件。</p>
+
+  <h2 id="current"><span data-lang="en">Current format · deployable examples</span><span data-lang="zh">当前支持的写法</span></h2>
+  <p data-lang="en">Use one Gateway settings file and a read-only permissions file for all receivers. Here is a settings excerpt for two services. Start with no approvals. See <a href="../deploy/kubernetes/v1/local/gateway-settings.yaml">the four-service example</a> and <a href="../deploy/kubernetes/v1/permissions.example.yaml">its permissions</a> for the complete deployment.</p>
+  <p data-lang="zh">Gateway 维护一份 settings，并与各接收端只读共享权限文件。下面摘录两个服务的 settings，初始没有批准任何服务。完整配置见<a href="../deploy/kubernetes/v1/local/gateway-settings.yaml">四服务示例</a>及<a href="../deploy/kubernetes/v1/permissions.example.yaml">对应权限</a>。</p>
+  <h3>gateway.yaml</h3>
+<pre><code id="current-routes">internal:
+  issuer: https://gateway.example.com/internal
+  signingKey: internal.key
+  kid: internal-1
+  audience: business-internal-api
+targets:
+  mcp-notes:
+    protocols: [mcp]
+    approvedDigest: ""
+  rest-reports:
+    protocols: [rest]
+    approvedDigest: ""</code></pre>
+  <p data-lang="en">A service name selects <code>&lt;name&gt;.business.svc.cluster.local:8443</code>. Protocols select <code>/openapi.json</code> and <code>/mcp</code>. Override <code>address</code>, <code>serverName</code>, <code>openapi</code> or <code>mcp</code> only when needed. Use <code>[rest, mcp]</code> for a service with both protocols. The service declares its public methods and groups at <a href="Service-Onboarding.html#publication">registration</a>.</p>
+  <p data-lang="zh">服务名默认对应 <code>&lt;name&gt;.business.svc.cluster.local:8443</code>。协议决定是否读取 <code>/openapi.json</code>、<code>/mcp</code>。仅按需覆盖 <code>address</code>、<code>serverName</code>、<code>openapi</code> 或 <code>mcp</code>。双协议服务写 <code>[rest, mcp]</code>。服务在<a href="Service-Onboarding.html#publication">注册时</a>声明希望发布的方法和工具组。</p>
+
+  <h3 id="bindings">permissions.yaml</h3>
+  <p data-lang="en">Mount the shared file read-only. The Gateway resolves the signed groups and direct client ID separately. Each receiver uses its own service rules to check the immediate caller's mutual TLS (mTLS) certificate. <code>catalog.read</code> permits discovery only. It never permits a business call.</p>
+  <p data-lang="zh">按只读方式共享。Gateway 分别计算已验证的员工组和直连应用 ID 对应的权限。每个接收端只使用自己服务的规则，按双向 TLS（mTLS）证书验证直接调用方。<code>catalog.read</code> 只允许目录发现，不能执行任何业务操作。</p>
+  <p data-lang="en">A service caller, an AD group and a direct Agent can each use one <code>action</code>, a list of <code>roles</code>, or both. The top-level <code>roles</code> are reusable permission groups. When both fields appear, combine their permissions. The shorter <code>[NotesReader]</code> still means <code>{roles: [NotesReader]}</code> for a group or app.</p>
+  <p data-lang="zh">服务调用方、AD 组、直连 Agent 都能写一个 <code>action</code>、一组 <code>roles</code>，或同时写两者取并集。顶层 <code>roles</code> 就是可复用的权限组。组和应用仍可把 <code>{roles: [NotesReader]}</code> 简写成 <code>[NotesReader]</code>。</p>
+<pre><code id="current-permissions">version: policy-2
+roles:
+  NotesReader: [note.read]
+  ReportsReader: [report.read]
+entraGroupRoles:
+  "11111111-1111-4111-8111-111111111111":
+    'CORP\NotesReaders': {roles: [NotesReader]}
+    'CORP\ReportsReaders': {action: report.read}
+entraClientRoles:
+  "11111111-1111-4111-8111-111111111111":
+    "33333333-3333-4333-8333-333333333333": {action: note.read}
+    "44444444-4444-4444-8444-444444444444": {roles: [ReportsReader]}
+services:
+  mcp-notes:
+    - caller: gateway.business.svc.cluster.local
+      action: catalog.read
+      roles: [NotesReader]
+  rest-reports:
+    - caller: gateway.business.svc.cluster.local
+      action: catalog.read
+      roles: [ReportsReader]
+    - caller: report-job.business.svc.cluster.local
+      mode: workload
+      roles: [ReportsReader]</code></pre>
+  <p data-lang="en">The notes group gets <code>note.read</code> from a role. The notes Agent names it directly. They match by permission. The notes service separately grants the Gateway discovery and the reader role. If the role grows, this Agent still has only the one named action.</p>
+  <p data-lang="zh">笔记组通过角色获得 <code>note.read</code>，笔记 Agent 直接写这个权限，两边按权限名匹配。笔记服务另行授予 Gateway 目录发现权限和读者角色。以后即使角色增加了权限，这个 Agent 仍只允许显式写出的这一项。</p>
+  <p data-lang="en">To reuse a pair of permissions, define <code>WorkspaceReader: [note.read, report.read]</code> once under <code>roles</code>. Then give <code>roles: [WorkspaceReader]</code> to each approved group or Agent. Keep the two receiver roles separate if each service needs only its own read permission.</p>
+  <p data-lang="zh">如果经常一起授权读笔记和读报表，可在顶层 <code>roles</code> 定义一次 <code>WorkspaceReader: [note.read, report.read]</code>，再给获批的组或 Agent 写 <code>roles: [WorkspaceReader]</code>。两个服务如果各自只需一种读取权限，仍分别引用自己的读者角色。</p>
+  <p data-lang="en">Use <code>action</code> on a caller for <code>catalog.read</code>, <code>metrics.read</code> or <code>auth.login</code>. These names are forbidden in roles, groups and apps. To withdraw a role's permissions set its definition to <code>NotesReader: []</code>. Separate actions still apply. An unknown role or a binding with <code>roles: []</code> rejects the entire update.</p>
+  <p data-lang="zh"><code>catalog.read</code>、<code>metrics.read</code> 和 <code>auth.login</code> 只能显式写在调用方的 <code>action</code> 中，不能写进角色、组或应用。将角色定义改成 <code>NotesReader: []</code> 可撤销该角色的权限，单独授予的权限仍生效。引用未知角色或在绑定中写 <code>roles: []</code> 会导致整次更新被拒绝。</p>
+  <p data-lang="en">Use the exact signed AD group values, including object IDs if supplied. The application IDs start with <code>3333</code> for notes and <code>4444</code> for reports. Use the application client ID in the signed <code>azp</code> field. A service principal object ID is a different identifier. See <a href="Minikube-OAuth.html#direct-agents">agent sign-in and required claims</a>.</p>
+  <p data-lang="zh">AD 组要和令牌中的值完全一致。若令牌给出组对象 ID，就填该 ID。笔记应用 ID 以 <code>3333</code> 开头，报表应用以 <code>4444</code> 开头。这里填已签名的 <code>azp</code> 所代表的应用客户端 ID。服务主体对象 ID 是另一个标识。见<a href="Minikube-OAuth.html#direct-agents">企业 Agent 的登录和必要声明</a>。</p>
+
+  <h2 id="edits"><span data-lang="en">What should change?</span><span data-lang="zh">日常需求要改哪里</span></h2>
+  <div class="table-wrap"><table>
+    <thead><tr>
+      <th><span data-lang="en">Request</span><span data-lang="zh">需求</span></th>
+      <th><span data-lang="en">Change</span><span data-lang="zh">改动</span></th>
+      <th><span data-lang="en">Review</span><span data-lang="zh">审核要点</span></th>
+    </tr></thead>
+    <tbody>
+      <tr>
+        <td><span data-lang="en">A new employee needs an existing role</span><span data-lang="zh">新员工要现有权限</span></td>
+        <td><span data-lang="en">Change membership in the mapped AD group.</span><span data-lang="zh">在 AD 管理已映射组的成员。</span></td>
+        <td><span data-lang="en">Check a fresh token. Existing tokens may still carry old groups.</span><span data-lang="zh">用新令牌确认。旧令牌可能仍带有原组信息。</span></td>
+      </tr>
+      <tr>
+        <td><span data-lang="en">Approve a new group or app</span><span data-lang="zh">新增员工组或企业应用</span></td>
+        <td><code>entraGroupRoles</code> / <code>entraClientRoles</code></td>
+        <td><span data-lang="en">Reuse existing roles. Compare two employees and two applications.</span><span data-lang="zh">复用已有角色。分别用两个员工、两个应用交叉验证。</span></td>
+      </tr>
+      <tr>
+        <td><span data-lang="en">Publish a tool with an existing permission</span><span data-lang="zh">用已有权限开放新工具</span></td>
+        <td><span data-lang="en">Review the tool and its groups. Update the approved digest.</span><span data-lang="zh">审核工具及所属分组，更新批准的摘要。</span></td>
+        <td><span data-lang="en">Everyone with that permission may gain access. Check the receiver rule.</span><span data-lang="zh">已有该权限的调用者可能都能使用它。核对接收端授权。</span></td>
+      </tr>
+      <tr>
+        <td><span data-lang="en">Restrict a sensitive operation</span><span data-lang="zh">单独限制敏感操作</span></td>
+        <td><span data-lang="en">Use a distinct permission in the handler, metadata, tests and reviewed contract. Approve role and caller grants.</span><span data-lang="zh">在处理函数、元数据、测试和审批契约中使用独立权限，再审核角色和调用方授权。</span></td>
+        <td><span data-lang="en">A group name cannot separate tools that share a permission across multiple paths.</span><span data-lang="zh">仅拆工具组无法隔离其他入口上共享同一个权限的操作。</span></td>
+      </tr>
+      <tr>
+        <td><span data-lang="en">Revoke one direct application</span><span data-lang="zh">撤销单个直连应用</span></td>
+        <td><span data-lang="en">Remove its client entry. Keep shared roles.</span><span data-lang="zh">删除这条应用映射，保留共享角色。</span></td>
+        <td><span data-lang="en">On every updated replica, repeat with the old token. Expect HTTP 403.</span><span data-lang="zh">在每个更新后的副本复用旧令牌，预期 HTTP 403。</span></td>
+      </tr>
+    </tbody>
+  </table></div>
+  <p data-lang="en">Give tools separate permissions when their audiences differ. If only one app may export notes, use a separate action such as <code>note.export</code>. A role change affects every caller, group and application that uses it. A route change can also affect existing users without any policy edit.</p>
+  <p data-lang="zh">需要分开管的工具应拆权限。比如只有一个应用能导出笔记，就单独定义 <code>note.export</code>。改一个角色会影响引用它的所有服务调用方、员工组和应用。即使权限文件没改，新增路由也可能扩大现有用户的访问范围。</p>
+
+  <h2 id="approval"><span data-lang="en">Review a service before publication</span><span data-lang="zh">发布前逐个审核服务</span></h2>
+  <p data-lang="en">Run the read-only command from the repository root with access to the Gateway settings and mutual TLS credentials. It needs catalog access. Omit <code>--service</code> to review every configured target. Use <code>--auth-mode=local</code> only in local development with <code>MCP_GATEWAY_LOCAL_AUTH=development</code>.</p>
+  <p data-lang="zh">在仓库根目录运行只读命令，需要可读的 Gateway 设置、双向 TLS 证书及目录访问权限。省略 <code>--service</code> 可查看全部配置目标。仅本地开发使用 <code>--auth-mode=local</code>，并先设置 <code>MCP_GATEWAY_LOCAL_AUTH=development</code>。</p>
+<pre><code>go run ./cmd/review-metadata --auth-mode=entra --config=gateway.yaml --service=mcp-notes</code></pre>
+  <ol>
+    <li><span data-lang="en">Compare the printed operations, permissions, retry rules, caller modes, resource parameters, groups, schemas and instructions with the intended release. The SHA-256 digest binds the service name and normalized contract. Review private entries too. Never copy the digest automatically.</span><span data-lang="zh">对照发布计划审查操作、权限、重试、调用模式、资源参数、工具组、参数结构和指令。SHA-256 摘要绑定服务名和规范化的契约，内部方法也要核对。不要自动填入摘要。</span></li>
+    <li><span data-lang="en">Set the approved value in <code>targets.&lt;name&gt;.approvedDigest</code>. Only this field can change live in the settings file. An invalid reload retains the previous approvals. Restart to change an endpoint, group policy or trust boundary. No grant is created by approval.</span><span data-lang="zh">把批准的值填入 <code>targets.&lt;name&gt;.approvedDigest</code>。settings 仅此字段可热更新，配置无效时继续使用上一次批准的值。修改地址、组策略或信任范围需重启。批准发布不会授予任何权限。</span></li>
+    <li><span data-lang="en">Remove the digest to withdraw all routes for a service. A successful discovery with changed or invalid metadata also withdraws them. A temporary network failure can retain a previously approved catalog up to its stale limit. The next matching discovery restores routes. A collision blocks both services. Other approved services stay available.</span><span data-lang="zh">删除摘要可撤回此服务的所有路由。发现的契约改变或元数据不合法也会撤回。短暂网络故障只在过期时限内保留此前已审批的目录。重新发现一致的契约后自动恢复。路由冲突会停用双方，其他已批准服务继续可用。</span></li>
+  </ol>
+  <p data-lang="en">Anonymous access requires an MCP-only target with <code>anonymous: true</code> and a matching <code>toolGroupSettings.&lt;group&gt;.auth: none</code>. Require an approved digest for it as well. Sending a user token to an anonymous target is forbidden.</p>
+  <p data-lang="zh">匿名访问同时要求仅启用 MCP 的目标配置 <code>anonymous: true</code>，且对应组设为 <code>toolGroupSettings.&lt;group&gt;.auth: none</code>。摘要也需要审批。不得向匿名目标发送用户令牌。</p>
+
+  <h2 id="hops"><span data-lang="en">Forward a user or run a job</span><span data-lang="zh">多级用户调用和后台任务</span></h2>
+  <p data-lang="en">Set <code>internal.audience</code> only for a shared trust boundary. A target override wins. Without either setting, discovery defaults to <code>&lt;name&gt;-api</code>. Each protected receiver configures the same expected audience locally. Forward the original signed token unchanged inside one boundary. Each hop checks the direct certificate, action, token and owner. A different audience rejects that token. Version 1 does not exchange tokens across boundaries.</p>
+  <p data-lang="zh">仅在同一信任域设置共享的 <code>internal.audience</code>，单服务覆盖优先。自动发现模式下两者都省略时默认 <code>&lt;name&gt;-api</code>。受保护的接收端在自身配置中设置相同的期望值。同域逐级转发原始签名令牌，每一跳校验证书、权限、令牌和归属。不同受众会拒绝该令牌，V1 不跨域换票。</p>
+  <p data-lang="en">Give the reports job a separate client certificate and the explicit workload rule above. Call <code>GET /reports</code> directly over mutual TLS without an Authorization header. The job can count reports only in <code>ws-eng</code>. User requests require their token and return owned data. The report detail endpoint stays user-only even with the same permission.</p>
+  <p data-lang="zh">报表任务使用独立的客户端证书和上面的 workload 规则，通过双向 TLS 直连 <code>GET /reports</code>，不发送 Authorization 头。任务仅能统计 <code>ws-eng</code>，用户调用仍需令牌且仅返回本人数据。详情接口即使使用相同权限，也只允许用户访问。</p>
+
+  <h2 id="rollout"><span data-lang="en">Roll out the current client policy</span><span data-lang="zh">上线当前的企业应用权限</span></h2>
+  <p data-lang="en">For migration, keep the existing <code>routes.yaml</code> while upgrading receivers and the Gateway. Review the new settings with the command above. Remove the <code>routes</code> key and restart with approved targets. The two formats cannot be mixed. For rollback restore compatible settings, routes and policy together.</p>
+  <p data-lang="zh">迁移时先保留原 <code>routes.yaml</code>，升级接收端和 Gateway。用上述命令审查新设置，再删除 <code>routes</code> 字段，带已批准目标重启。两种方式不可混用。回滚时一起恢复兼容的设置、路由和策略。</p>
+  <p data-lang="en">For a binding syntax upgrade, keep the old policy while updating all services and Gateway replicas. Then publish a fresh version using the new fields. To roll back, first restore compatible policy content under a fresh version.</p>
+  <p data-lang="zh">如果只升级授权写法，沿用现有权限文件，先更新所有业务服务和 Gateway 副本。再用新版本号发布新写法。回滚程序前，先用新版本号恢复兼容的策略内容。</p>
+  <p data-lang="en">When introducing direct client checks, update strict receiver parsers first. Pause direct traffic while updating Gateway replicas and publishing the client map. Old readers reject the new key. Updated Gateways without a client map deny direct requests. A broker-only installation can omit the map. No client secret belongs in either file.</p>
+  <p data-lang="zh">首次启用直连应用校验时，先升级业务服务的严格读取器。更新 Gateway 副本和发布应用映射期间，暂停直连流量。旧读取器会拒绝新字段，新 Gateway 在缺少应用映射时会拒绝直连。仅走 Broker 时可以省略此映射。两份配置都不要存应用密钥。</p>
+  <p data-lang="en">Check the active policy version on every replica. Test successful and denied calls, including a hidden tool called by name and a revoked application reusing an old token. An invalid reload retains the last valid policy. Keep direct traffic closed if reverting to a Gateway without client limits. See <a href="Observability.html#client-audit">audit fields</a> and <a href="../deploy/kubernetes/v1/README.md">deployment steps</a>.</p>
+  <p data-lang="zh">核对每个副本实际加载的版本，验证成功和拒绝两种情况，包括按名称直接调用隐藏工具、撤权后复用旧令牌。无效更新会保留上一份有效配置。若回滚到不限制应用的旧 Gateway，保持直连入口关闭。详见<a href="Observability.html#client-audit">审计字段</a>和<a href="../deploy/kubernetes/v1/README.md">部署步骤</a>。</p>
+</main>
+</body>
+</html>

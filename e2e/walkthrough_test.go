@@ -276,6 +276,7 @@ func (s *stack) walkthrough(t *testing.T) {
 	s.profiles(t)
 	s.metrics(t, notes, samWorkspace)
 	s.outage(t, notes, workspace)
+	s.reloadApprovals(t, notes, workspace)
 	if s.mode == "local" {
 		s.reloadLocal(t, notes, workspace)
 	} else {

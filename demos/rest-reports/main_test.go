@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -175,9 +176,12 @@ func doReq(t *testing.T, c *http.Client, method, url, token string, body []byte,
 }
 
 type publishedOp struct {
-	ID         string
-	Permission string
-	Retry      gwauth.RetryPolicy
+	ResourceParam string
+	Expose        bool
+	Modes         []string
+	ID            string
+	Permission    string
+	Retry         gwauth.RetryPolicy
 }
 
 func checkNoDuplicateJSONKeys(dec *json.Decoder) error {
@@ -265,9 +269,12 @@ func parseOpenAPI(raw []byte) (map[string]publishedOp, error) {
 	}
 	var doc struct {
 		Paths map[string]map[string]struct {
-			OperationID string          `json:"operationId"`
-			Permission  string          `json:"x-permission"`
-			Retry       json.RawMessage `json:"x-retry"`
+			OperationID   string          `json:"operationId"`
+			Permission    string          `json:"x-permission"`
+			ResourceParam string          `json:"x-resource-param"`
+			Expose        *bool           `json:"x-gateway-expose"`
+			Modes         []string        `json:"x-auth-modes"`
+			Retry         json.RawMessage `json:"x-retry"`
 		} `json:"paths"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
@@ -289,7 +296,10 @@ func parseOpenAPI(raw []byte) (map[string]publishedOp, error) {
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", key, err)
 			}
-			out[key] = publishedOp{ID: op.OperationID, Permission: op.Permission, Retry: rp}
+			if key != "GET /openapi.json" && (op.Expose == nil || len(op.Modes) == 0) {
+				return nil, fmt.Errorf("missing publication metadata for %s", key)
+			}
+			out[key] = publishedOp{ID: op.OperationID, Permission: op.Permission, Retry: rp, ResourceParam: op.ResourceParam, Modes: op.Modes, Expose: op.Expose != nil && *op.Expose}
 		}
 	}
 	return out, nil
@@ -304,14 +314,14 @@ func checkPublishedRoutes(published map[string]publishedOp, specs []gwauth.RESTR
 		if _, dup := want[key]; dup {
 			return fmt.Errorf("duplicate registered route %s", key)
 		}
-		want[key] = publishedOp{ID: s.ID, Permission: s.Permission, Retry: s.Retry}
+		want[key] = publishedOp{ID: s.ID, Permission: s.Permission, Retry: s.Retry, ResourceParam: s.ResourceParam, Modes: s.AuthModes, Expose: s.Expose}
 	}
 	for key, exp := range want {
 		got, ok := published[key]
 		if !ok {
 			return fmt.Errorf("missing operation %s", key)
 		}
-		if got.Permission == "" || got != exp {
+		if got.Permission == "" || !reflect.DeepEqual(got, exp) {
 			return fmt.Errorf("operation %s got=%+v want=%+v", key, got, exp)
 		}
 	}

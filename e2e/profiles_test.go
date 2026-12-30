@@ -94,4 +94,61 @@ func (s *stack) profiles(t *testing.T) {
 	if strings.Contains(gw.logs(t), "bad-secret") || strings.Contains(gw.logs(t), internal) || strings.Contains(gw.logs(t), "unknown-name") {
 		t.Fatal("leaked login or token")
 	}
+
+	if cfg.Internal.Audience != "business-internal-api" || cfg.Targets["rest-profile"].Audience != audience || audience != cfg.Internal.Audience {
+		t.Fatal("demo must explicitly share the internal audience")
+	}
+	// The same unmodified user token works at both approved receivers.
+	person := auth.User{Tenant: "local", ID: "u-17", Name: "alex", Expires: time.Now().Add(time.Minute)}
+	shared, err := signer.Internal(person, audience, []string{"profile.read", "report.read"})
+	testkit.Check(t, err)
+	testkit.Request(t, c, "GET", "https://"+s.ports.RESTReports+"/reports", shared, nil, 200)
+	profileClient := testkit.Client(t, s.dir, "gateway", demokit.DNS("rest-profile"))
+	testkit.Request(t, profileClient, "GET", "https://"+s.ports.RESTProfile+"/profile", shared, nil, 200)
+	isolated, err := signer.Internal(person, "isolated-api", []string{"report.read"})
+	testkit.Check(t, err)
+	testkit.Request(t, c, "GET", "https://"+s.ports.RESTReports+"/reports", isolated, nil, 403)
+	testkit.Request(t, c, "GET", "https://"+s.ports.RESTReports+"/reports", "", nil, 403)
+	s.reportJob(t, shared)
+}
+
+func (s *stack) reportJob(t *testing.T, delegated string) {
+	t.Helper()
+	client := testkit.Client(t, s.dir, "report-job", demokit.DNS("rest-reports"))
+	root := "https://" + s.ports.RESTReports
+	reports := s.apps["rest-reports"]
+	h, body := testkit.Request(t, client, "GET", root+"/reports?workspaceID=ws-ops", "", nil, 200)
+	var result struct {
+		Data map[string]any
+		Meta struct{ TraceID string }
+	}
+	testkit.Check(t, json.Unmarshal(body, &result))
+	if len(result.Data) != 2 || result.Data["reportCount"] != float64(1) || result.Data["workspaceId"] != "ws-eng" || result.Meta.TraceID != h.Get("X-Trace-Id") || len(result.Meta.TraceID) != 32 {
+		t.Fatal("job must see only its fixed workspace summary")
+	}
+	waitFor(t, "verified workload audit", func() bool {
+		for _, line := range strings.Split(reports.logs(t), "\n") {
+			if !strings.Contains(line, result.Meta.TraceID) || !strings.Contains(line, `"log_type":"access"`) {
+				continue
+			}
+			var event map[string]any
+			testkit.Check(t, json.Unmarshal([]byte(line), &event))
+			if event["caller"] != demokit.DNS("report-job") || event["auth_mode"] != "workload" || event["user_id"] != "" || event["tenant_id"] != "" || event["username"] != "" || event["decision"] != "allow" || event["permission"] != "report.read" {
+				t.Fatal("incorrect workload audit")
+			}
+			return true
+		}
+		return false
+	})
+	testkit.Request(t, client, "GET", root+"/reports", delegated, nil, 403)
+	testkit.Request(t, client, "GET", root+"/workspaces/ws-eng/reports/RPT-101", "", nil, 403)
+	testkit.Request(t, client, "GET", root+"/openapi.json", "", nil, 403)
+	rules := testkit.Read(t, filepath.Join(reports.dir, "permissions.yaml"))
+	reports.update(t, "permissions", "withdraw-report", replace(t, rules, "- report.read", "- report.revoked"))
+	testkit.Request(t, client, "GET", root+"/reports", "", nil, 403)
+	reports.update(t, "permissions", "restore-report", rules)
+	testkit.Request(t, client, "GET", root+"/reports", "", nil, 200)
+	if strings.Contains(reports.logs(t), delegated) {
+		t.Fatal("sensitive data in job logs")
+	}
 }

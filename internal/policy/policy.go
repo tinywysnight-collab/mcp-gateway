@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"maps"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -20,26 +21,12 @@ import (
 	"unicode"
 
 	"example.com/mcp-gateway/internal/refresh"
-	"go.yaml.in/yaml/v3"
+	"example.com/mcp-gateway/pkg/gwauth"
 )
 
-type rule struct {
-	Caller string
-	Action string
-}
-
-type document struct {
-	Version         string
-	Roles           map[string][]string
-	Services        map[string][]rule
-	EntraGroupRoles map[string]map[string][]string `yaml:"entraGroupRoles"`
-}
 type snapshot struct {
-	Version string
-	Rules   []rule
-	Groups  map[string][]string
-	Roles   map[string][]string
-	raw     []byte
+	*gwauth.ResolvedPermissions
+	raw []byte
 }
 
 type Store struct {
@@ -81,59 +68,11 @@ func (p *Store) Reload() (changed bool, err error) {
 	if old := p.current.Load(); old != nil && bytes.Equal(old.raw, data) {
 		return false, nil
 	}
-	var doc document
-	d := yaml.NewDecoder(bytes.NewReader(data))
-	d.KnownFields(true)
-	if d.Decode(&doc) != nil || d.Decode(new(any)) != io.EOF {
-		return false, errors.New("expected one valid YAML policy")
+	doc, err := gwauth.ResolvePermissions(data, p.service, p.tenant)
+	if err != nil {
+		return false, err
 	}
-	if p.service == "" || strings.TrimSpace(doc.Version) == "" || doc.Services == nil {
-		return false, errors.New("expected a local service name, version and services map")
-	}
-	for name, rules := range doc.Services {
-		if !validName(name) || rules == nil {
-			return false, errors.New("each service needs a list of rules")
-		}
-		for _, r := range rules {
-			if !validName(r.Caller) || !validName(r.Action) {
-				return false, errors.New("each rule needs an exact caller and action")
-			}
-		}
-	}
-	for role, actions := range doc.Roles {
-		if !validName(role) || actions == nil {
-			return false, errors.New("each role needs a list of permissions")
-		}
-		for _, a := range actions {
-			if !validName(a) || isReservedRoleAction(a) {
-				return false, errors.New("expected a named permission")
-			}
-		}
-	}
-	for tenant, groups := range doc.EntraGroupRoles {
-		if !ValidGroup(tenant) || groups == nil {
-			return false, errors.New("invalid tenant group map")
-		}
-		for group, roles := range groups {
-			if !ValidGroup(group) || len(roles) == 0 {
-				return false, errors.New("invalid group or missing roles")
-			}
-			for _, role := range roles {
-				if _, ok := doc.Roles[role]; !ok {
-					return false, errors.New("unknown role in group map")
-				}
-			}
-		}
-	}
-	if p.tenant != "" && doc.EntraGroupRoles[p.tenant] == nil {
-		return false, errors.New("missing group map for configured tenant")
-	}
-	// Only the Gateway evaluates external roles.
-	if p.service != "gateway" {
-		doc.Roles = nil
-	}
-	// No rules for this receiver means no access.
-	next := &snapshot{Version: doc.Version, Rules: doc.Services[p.service], Roles: doc.Roles, Groups: doc.EntraGroupRoles[p.tenant], raw: data}
+	next := &snapshot{ResolvedPermissions: doc, raw: data}
 	p.State.PublishVersion(doc.Version, func() { p.current.Store(next) })
 	return true, nil
 }
@@ -142,7 +81,7 @@ func (p *Store) Watch(ctx context.Context, log *slog.Logger) {
 	p.State.Watch(ctx, []string{p.file}, 30*time.Second, log, "policy", p.Reload)
 }
 
-func (r rule) matches(peer *x509.Certificate) bool {
+func matches(r gwauth.CallerRule, peer *x509.Certificate) bool {
 	for _, dns := range peer.DNSNames {
 		if strings.EqualFold(dns, r.Caller) {
 			return true
@@ -154,7 +93,7 @@ func (r rule) matches(peer *x509.Certificate) bool {
 // Admit checks the verified certificate at handshake. It grants no API action.
 func (p *Store) Admit(peer *x509.Certificate) bool {
 	for _, r := range p.current.Load().Rules {
-		if r.matches(peer) {
+		if matches(r, peer) {
 			return true
 		}
 	}
@@ -165,28 +104,32 @@ func (p *Store) Admit(peer *x509.Certificate) bool {
 // The handler supplies the action and separately checks user and resource access.
 func (p *Store) Check(state *tls.ConnectionState, action string) (version string, allowed bool) {
 	s := p.current.Load()
-	if state != nil && len(state.VerifiedChains) > 0 {
-		for _, r := range s.Rules {
-			if action == r.Action && r.matches(state.VerifiedChains[0][0]) {
-				return s.Version, true
-			}
-		}
+	if state == nil || len(state.VerifiedChains) == 0 || len(state.VerifiedChains[0]) == 0 {
+		return s.Version, false
 	}
-	return s.Version, false
-}
-
-func validName(s string) bool {
-	return s != "" && !strings.Contains(s, "*") && strings.IndexFunc(s, unicode.IsSpace) < 0
-}
-
-func isReservedRoleAction(s string) bool {
-	return s == "catalog.read" || s == "metrics.read" || s == "auth.login"
+	var caller string
+	for _, r := range s.Rules {
+		if !matches(r, state.VerifiedChains[0][0]) {
+			continue
+		}
+		if r.Mode == gwauth.ModeWorkload || caller != "" && !strings.EqualFold(caller, r.Caller) {
+			return s.Version, false
+		}
+		caller = r.Caller
+		allowed = allowed || action == r.Action
+	}
+	return s.Version, allowed
 }
 
 // ValidGroup does not normalize group names. Spaces and domain prefixes matter.
 func ValidGroup(s string) bool {
 	return strings.TrimSpace(s) != "" && !strings.Contains(s, "*") && strings.IndexFunc(s, unicode.IsControl) < 0
 }
+
+var entraID = regexp.MustCompile(`(?i)^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`)
+
+// ValidEntraID checks the GUID format. Policy lookups still use exact keys.
+func ValidEntraID(id string) bool { return entraID.MatchString(id) }
 
 // Grants binds group mapping and all decisions for one request to one policy.
 type Grants struct {
@@ -195,20 +138,35 @@ type Grants struct {
 }
 
 func (p *Store) Grants(localRoles, groups []string) Grants {
+	return p.current.Load().grants(localRoles, groups, nil)
+}
+
+// DirectGrants limits a delegated user to a registered application's actions.
+// The bool distinguishes an unknown application from an empty intersection.
+func (p *Store) DirectGrants(clientID string, groups []string) (Grants, bool) {
 	s := p.current.Load()
+	limit, ok := s.ClientActions[clientID]
+	if !ok {
+		return Grants{Version: s.Version}, false
+	}
+	return s.grants(nil, groups, limit), true
+}
+
+func (s *snapshot) grants(localRoles, groups []string, limit map[string]bool) Grants {
 	g := Grants{Version: s.Version, actions: make(map[string]bool)}
-	add := func(roles []string) {
-		for _, role := range roles {
-			for _, a := range s.Roles[role] {
-				g.actions[a] = true
+	if s.GroupActions == nil { // Local accounts supply verified role names.
+		for _, role := range localRoles {
+			for _, action := range s.Roles[role] {
+				g.actions[action] = true
 			}
 		}
-	}
-	if p.tenant == "" {
-		add(localRoles)
 	} else {
 		for _, group := range groups {
-			add(s.Groups[group])
+			for action := range s.GroupActions[group] {
+				if limit == nil || limit[action] {
+					g.actions[action] = true
+				}
+			}
 		}
 	}
 	return g

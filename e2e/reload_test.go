@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"example.com/mcp-gateway/internal/config"
 	"example.com/mcp-gateway/internal/demokit"
 	"example.com/mcp-gateway/internal/testkit"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -17,14 +18,14 @@ func (s *stack) outage(t *testing.T, notes, workspace *mcp.ClientSession) {
 	s.apps["mcp-notes"].stop(t)
 	gw := s.apps["gateway"]
 	gw.waitFor(t, `"event":"catalog_unavailable"`)
-	waitFor(t, "loss of mcp-notes metadata", func() bool { return len(testkit.Tools(t, notes)) == 0 })
+	waitFor(t, "loss of mcp-notes metadata", func() bool { return len(testkit.Tools(t, workspace)) == 3 })
 	expectTools(t, workspace, "get_project", "get_project_metrics", "list_projects")
 	call(t, notes, "get_note", "noteID", "N-101", "hidden")
 	call(t, workspace, "get_project", "projectID", "PRJ-01", "success")
 	s.get(t, s.alex, "/profile", 200)
 
 	s.start(t, "mcp-notes")
-	waitFor(t, "mcp-notes recovery", func() bool { return len(testkit.Tools(t, notes)) == 2 })
+	waitFor(t, "mcp-notes recovery", func() bool { return len(testkit.Tools(t, workspace)) == 5 })
 	expectTools(t, workspace, "get_note", "get_project", "get_project_metrics", "list_notes", "list_projects")
 }
 
@@ -47,22 +48,44 @@ func (p *process) rejectPolicy(t *testing.T, body []byte) {
 	waitFor(t, "rejected permission reload", func() bool { return strings.Count(p.logs(t), marker) > n })
 }
 
-func (s *stack) reloadLocal(t *testing.T, notes, workspace *mcp.ClientSession) {
+func (s *stack) reloadApprovals(t *testing.T, notes, workspace *mcp.ClientSession) {
 	gw, notesApp := s.apps["gateway"], s.apps["mcp-notes"]
-	routes := testkit.Read(t, filepath.Join(gw.dir, "routes.yaml"))
-	changed := replace(t, routes, "workspace:\n        - get_note\n", "workspace:\n")
-	gw.update(t, "routes", "group-removed", changed)
-	expectTools(t, workspace, "get_project", "get_project_metrics", "list_notes", "list_projects")
+	file := filepath.Join(gw.dir, "gateway.yaml")
+	var settings config.Gateway
+	testkit.Check(t, config.Read(file, &settings))
+	body := testkit.Read(t, file)
+	approved := settings.Targets["mcp-notes"].ApprovedDigest
+	if approved == "" {
+		t.Fatal("expected a reviewed contract")
+	}
+	const rejected = `"event":"reload_rejected"`
+	before := strings.Count(gw.logs(t), rejected)
+	testkit.Write(t, file, replace(t, body, approved, "malformed"))
+	waitFor(t, "invalid digest rejected", func() bool { return strings.Count(gw.logs(t), rejected) > before })
+	call(t, notes, "get_note", "noteID", "N-101", "success")
+	testkit.Write(t, file, replace(t, body, approved, `""`))
+	waitFor(t, "approval withdrawal", func() bool { return len(testkit.Tools(t, workspace)) == 3 })
+	expectTools(t, workspace, "get_project", "get_project_metrics", "list_projects")
 	n := notesApp.businessCount(t)
 	call(t, workspace, "get_note", "noteID", "N-101", "hidden")
+	call(t, notes, "get_note", "noteID", "N-101", "hidden")
 	if notesApp.businessCount(t) != n {
-		t.Fatal("removed tool reached service")
+		t.Fatal("withdrawn tool reached service")
 	}
+	s.get(t, s.alex, "/profile", 200)
+	testkit.Write(t, file, body)
+	waitFor(t, "approval recovery", func() bool { return len(testkit.Tools(t, workspace)) == 5 })
 	call(t, notes, "get_note", "noteID", "N-101", "success")
-	gw.update(t, "routes", "group-restored", routes)
+}
 
+func (s *stack) reloadLocal(t *testing.T, notes, workspace *mcp.ClientSession) {
+	gw, notesApp := s.apps["gateway"], s.apps["mcp-notes"]
 	rules := testkit.Read(t, filepath.Join(notesApp.dir, "permissions.yaml"))
-	notesApp.update(t, "permissions", "caller-removed", replace(t, rules, "action: note.read", "action: note.revoked"))
+	// Change only the receiver's role definition. The open session still has
+	// a valid user token and catalog.read remains an explicit caller action.
+	notesApp.update(t, "permissions", "caller-removed", replace(t, rules, "- note.read", "- note.revoked"))
+	call(t, notes, "get_note", "noteID", "N-101", "failure")
+	notesApp.rejectPolicy(t, replace(t, rules, "- NotesReader", "- Missing"))
 	call(t, notes, "get_note", "noteID", "N-101", "failure")
 	notesApp.rejectPolicy(t, []byte("services: [secret-marker"))
 	call(t, notes, "get_note", "noteID", "N-101", "failure")
@@ -77,7 +100,7 @@ func (s *stack) reloadLocal(t *testing.T, notes, workspace *mcp.ClientSession) {
 	expectTools(t, workspace, "get_project", "get_project_metrics", "list_projects")
 	// Restoring a valid caller policy must not re-grant a revoked user role.
 	notesApp.update(t, "permissions", "caller-restored", rules)
-	n = notesApp.businessCount(t)
+	n := notesApp.businessCount(t)
 	call(t, notes, "get_note", "noteID", "N-101", "hidden")
 	if notesApp.businessCount(t) != n {
 		t.Fatal("revoked user still reached service")
@@ -137,6 +160,7 @@ func (s *stack) reloadEntra(t *testing.T, notes, workspace *mcp.ClientSession) {
 	}
 	gw.update(t, "permissions", "mapping-restored", rules)
 	call(t, workspace, "get_note", "noteID", "N-101", "success")
+	s.reloadEntraClient(t, workspace, rules)
 	p.Rotate(t, "rotated")
 	s.get(t, p.Token(t, map[string]any{"oid": "entra-alex", "preferred_username": "alex", "groups": []string{"reports"}}), "/reports", 200)
 	s.get(t, s.alex, "/reports", 401)
@@ -148,6 +172,54 @@ func (s *stack) reloadEntra(t *testing.T, notes, workspace *mcp.ClientSession) {
 	if strings.Contains(gw.logs(t), "groups-secret") {
 		t.Fatal("raw claims leaked")
 	}
+}
+
+func (s *stack) reloadEntraClient(t *testing.T, full *mcp.ClientSession, rules []byte) {
+	t.Helper()
+	gw := s.apps["gateway"]
+	const secondID = "44444444-4444-4444-8444-444444444444"
+	const second = "        '" + secondID + "': {action: profile.read, roles: [NotesReader]}\n"
+	added := replace(t, rules, clientMapping, clientMapping+second)
+	added = replace(t, added, "notes: [NotesReader]", "notes: {action: note.read}")
+	gw.update(t, "permissions", "second-agent", added)
+	token := s.issuer.Token(t, map[string]any{
+		"azp": secondID, "azpacr": "2", "groups": []string{"notes", "projects", "profile", "reports"},
+	})
+	limited := s.group(t, token, "workspace", "")
+	expectTools(t, limited, "get_note", "list_notes")
+	expectTools(t, full, "get_note", "get_project", "get_project_metrics", "list_notes", "list_projects")
+	call(t, limited, "get_note", "noteID", "N-101", "success")
+	s.get(t, token, "/profile", 200)
+	projects, reports := s.apps["mcp-projects"], s.apps["rest-reports"]
+	beforeProjects, beforeReports := projects.businessCount(t), reports.businessCount(t)
+	call(t, limited, "get_project", "projectID", "PRJ-01", "hidden")
+	s.get(t, token, "/reports", 403)
+	if beforeProjects != projects.businessCount(t) || beforeReports != reports.businessCount(t) {
+		t.Fatal("restricted application reached business service")
+	}
+
+	// Keep both live sessions and the same user tokens throughout the reload.
+	gw.rejectPolicy(t, replace(t, added, second, "        '"+secondID+"': {action: profile.read, roles: [Missing]}\n"))
+	expectTools(t, limited, "get_note", "list_notes")
+	gw.update(t, "permissions", "narrow-agent", replace(t, added, second, "        '"+secondID+"': {action: profile.read}\n"))
+	expectTools(t, limited)
+	call(t, limited, "get_note", "noteID", "N-101", "hidden")
+	s.get(t, token, "/profile", 200)
+	call(t, full, "get_note", "noteID", "N-101", "success")
+
+	// Restore the client's role but remove the user's direct action instead.
+	gw.update(t, "permissions", "narrow-group", replace(t, added, "notes: {action: note.read}", "notes: {roles: [ProjectsReader]}"))
+	expectTools(t, limited)
+	expectTools(t, full, "get_project", "get_project_metrics", "list_projects")
+	call(t, limited, "get_note", "noteID", "N-101", "hidden")
+	s.get(t, token, "/profile", 200)
+	gw.update(t, "permissions", "remove-agent", rules)
+	s.get(t, token, "/profile", 403)
+	if _, err := limited.ListTools(t.Context(), nil); err == nil {
+		t.Fatal("removed client listed tools")
+	}
+	call(t, full, "get_note", "noteID", "N-101", "success")
+	s.get(t, s.alex, "/reports", 200)
 }
 
 func TestPrivateReloadEvidence(t *testing.T) {

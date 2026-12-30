@@ -242,6 +242,7 @@ type Access struct {
 	// TargetService is the configured service ID, never a URL or host:port.
 	TargetService                                   string
 	TenantID, UserID, Username, ClientID, ToolGroup string
+	AuthSource                                      string
 	Caller, Target, Protocol, Operation, Permission string
 	ResourceType, ResourceID, PolicyVersion         string
 	Decision, Outcome, Reason, ClientIP             string
@@ -306,6 +307,9 @@ func (m *Monitor) Begin(ctx context.Context, trustedParent http.Header) (context
 			version = refresh.SafeVersion(version)
 		}
 		log := m.log
+		if a.AuthSource != "" {
+			log = log.With("auth_source", a.AuthSource)
+		}
 		if len(a.RetryReasons) > 0 {
 			log = log.With("retry_reasons", a.RetryReasons)
 		}

@@ -84,7 +84,7 @@ func TestAnonymousMCPAppsAndDemoInstructionsIntegration(t *testing.T) {
 
 	dir := t.TempDir()
 	ports := temporaryPorts(t)
-	testkit.Check(t, demokit.Generate(dir, "../review", ports))
+	testkit.Check(t, demokit.GenerateLegacy(dir, "../review", ports))
 	issueSharedDemoCerts(t, dir, "gateway", "mcp-notes", "mcp-projects", "a2ui")
 
 	a2uiID, err := mtls.New(mtls.Files{
@@ -188,7 +188,7 @@ services:
 	issuer := testkit.NewProvider(t)
 	testkit.Write(t, filepath.Join(dir, "gateway", "issuer.der"), issuer.Certificate)
 	permPath := filepath.Join(dir, "gateway", "permissions.yaml")
-	testkit.Write(t, permPath, append(testkit.Read(t, permPath), groupMapping...))
+	testkit.Write(t, permPath, append(testkit.Read(t, permPath), (clientMapping+groupMapping)...))
 
 	secFile := filepath.Join(dir, "gateway", "entra-client-secret")
 	keyFile := filepath.Join(dir, "gateway", "entra-state-key")

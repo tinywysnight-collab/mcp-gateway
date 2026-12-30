@@ -101,13 +101,13 @@ func buildServer(guard *gwauth.Guard, cfg settings) (http.Handler, *gwauth.MCPRe
 	})
 	reg := guard.NewMCPRegistry()
 
-	reg.AddTool(srv, &mcp.Tool{
+	reg.AddToolWithOptions(srv, &mcp.Tool{
 		Name:        "list_notes",
 		Title:       "List Notes",
 		Description: "List notes owned by the authenticated user.",
 		Annotations: readOnly("List Notes"),
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
-	}, "note.read", "", func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	}, "note.read", "", gwauth.ToolOptions{Groups: []string{"notes", "workspace"}}, func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		user, _ := gwauth.UserFromContext(ctx)
 		out := []note{}
 		if rec, ok := noteForUser(user); ok {
@@ -120,7 +120,7 @@ func buildServer(guard *gwauth.Guard, cfg settings) (http.Handler, *gwauth.MCPRe
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(raw)}}}, nil
 	})
 
-	reg.AddTool(srv, &mcp.Tool{
+	reg.AddToolWithOptions(srv, &mcp.Tool{
 		Name:        "get_note",
 		Title:       "Get Note",
 		Description: "Read one note owned by the authenticated user by noteID.",
@@ -133,7 +133,7 @@ func buildServer(guard *gwauth.Guard, cfg settings) (http.Handler, *gwauth.MCPRe
 			"required":             []string{"noteID"},
 			"additionalProperties": false,
 		},
-	}, "note.read", "noteID", func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	}, "note.read", "noteID", gwauth.ToolOptions{Groups: []string{"notes", "workspace"}}, func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		user, _ := gwauth.UserFromContext(ctx)
 		noteID := gwauth.ResourceIDFromContext(ctx)
 		if rec, ok := noteForUser(user); ok && rec.NoteID == noteID {

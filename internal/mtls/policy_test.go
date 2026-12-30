@@ -105,4 +105,15 @@ services:
 		t.Fatal(err)
 	}
 	call(200, "v3")
+	// Switch the same caller to a shared role. Revoke the role without
+	// touching the caller binding or reconnecting the client.
+	const binding = "services:\n  inventory:\n    - {caller: order.business.svc.cluster.local, roles: [Reader]}\n"
+	publish("..v4", "version: v4\nroles: {Reader: [inventory.read]}\n"+binding)
+	_, err = p.Reload()
+	check(t, err)
+	call(200, "v4")
+	publish("..v5", "version: v5\nroles: {Reader: []}\n"+binding)
+	_, err = p.Reload()
+	check(t, err)
+	call(403, "v5")
 }

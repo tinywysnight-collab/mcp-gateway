@@ -39,7 +39,7 @@ class Overlap(Lab):
     def start(self, name, *args):
         if name == "gateway":
             self.relay.port = self.ports["rest-profile"]
-            path = self.home / name / "routes.yaml"
+            path = self.home / name / "gateway.yaml"
             old = f"127.0.0.1:{self.relay.port}"
             new = f"127.0.0.1:{self.relay.server_address[1]}"
             assert old in path.read_text()

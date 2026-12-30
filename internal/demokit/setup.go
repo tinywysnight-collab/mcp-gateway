@@ -113,7 +113,7 @@ func (s *setup) certificates() error {
 	}
 	root := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	certs := append([]string{"gateway"}, backendServices...)
-	certs = append(certs, "client")
+	certs = append(certs, "client", "report-job")
 	for i, name := range certs {
 		leaf, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
@@ -124,6 +124,10 @@ func (s *setup) certificates() error {
 			NotBefore: ca.NotBefore, NotAfter: ca.NotAfter}
 		if name == "gateway" {
 			c.IPAddresses = []net.IP{net.ParseIP("127.0.0.1")}
+		}
+		if name == "report-job" {
+			c.DNSNames = []string{DNS(name)}
+			c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
 		}
 		if name == "client" {
 			c.DNSNames = []string{MonitoringDNS}
@@ -174,7 +178,7 @@ func (s *setup) signingKey(name string, readers ...string) error {
 	return s.err
 }
 
-func (s *setup) fixtures(review string, ports Ports) error {
+func (s *setup) fixtures(review string, ports Ports, legacy bool) error {
 	read := func(file string, dst any) error {
 		b, err := os.ReadFile(filepath.Join(review, file))
 		if err != nil {
@@ -202,35 +206,38 @@ func (s *setup) fixtures(review string, ports Ports) error {
 		s.write("client/"+name+".json", b)
 	}
 	s.yaml("gateway/users.yaml", users)
-	var routes struct {
-		Version  string
-		Services map[string]map[string]string
-		Routes   []map[string]any
-		Groups   map[string][]string `yaml:"toolGroups"`
-	}
-	if err := read("routes.yaml", &routes); err != nil {
-		return err
-	}
-	addrs := map[string]string{
-		"mcp-notes":    ports.MCPNotes,
-		"mcp-projects": ports.MCPProjects,
-		"rest-profile": ports.RESTProfile,
-		"rest-reports": ports.RESTReports,
-	}
-	if routes.Services["mcp-notes"] == nil || routes.Services["mcp-projects"] == nil || routes.Services["rest-profile"] == nil || routes.Services["rest-reports"] == nil {
-		return errors.New("expected protocol guide demo routes")
-	}
-	for name, addr := range addrs {
-		if routes.Services[name] != nil {
-			routes.Services[name]["address"] = addr
+	if legacy {
+		var routes struct {
+			Version  string
+			Services map[string]map[string]string
+			Routes   []map[string]any
+			Groups   map[string][]string `yaml:"toolGroups"`
 		}
+		if err := read("routes.yaml", &routes); err != nil {
+			return err
+		}
+		addrs := map[string]string{
+			"mcp-notes":    ports.MCPNotes,
+			"mcp-projects": ports.MCPProjects,
+			"rest-profile": ports.RESTProfile,
+			"rest-reports": ports.RESTReports,
+		}
+		if routes.Services["mcp-notes"] == nil || routes.Services["mcp-projects"] == nil || routes.Services["rest-profile"] == nil || routes.Services["rest-reports"] == nil {
+			return errors.New("expected protocol guide demo routes")
+		}
+		for name, addr := range addrs {
+			if routes.Services[name] != nil {
+				routes.Services[name]["address"] = addr
+			}
+		}
+		s.yaml("gateway/routes.yaml", routes)
 	}
-	s.yaml("gateway/routes.yaml", routes)
 
 	var rules struct {
 		Version  string
 		Roles    map[string][]string
-		Services map[string][]map[string]string
+		Services map[string][]map[string]any
+		Other    map[string]yaml.Node `yaml:",inline"`
 	}
 	if err := read("permissions.yaml", &rules); err != nil {
 		return err
@@ -241,7 +248,7 @@ func (s *setup) fixtures(review string, ports Ports) error {
 	allProcesses := append([]string{"gateway"}, backendServices...)
 	for _, name := range allProcesses {
 		if name == "gateway" || ports.ReceiverMetrics[name] != "" {
-			rules.Services[name] = append(rules.Services[name], map[string]string{"caller": MonitoringDNS, "action": "metrics.read"})
+			rules.Services[name] = append(rules.Services[name], map[string]any{"caller": MonitoringDNS, "action": "metrics.read"})
 		}
 	}
 	for _, name := range allProcesses {
@@ -252,6 +259,14 @@ func (s *setup) fixtures(review string, ports Ports) error {
 
 // Generate writes only to an empty directory. The caller selects loopback ports.
 func Generate(dir, review string, p Ports) error {
+	return generate(dir, review, p, false)
+}
+
+// GenerateLegacy preserves the explicit route-file fixtures for regression
+// tests that modify hand-written bindings and isolated target audiences.
+func GenerateLegacy(dir, review string, p Ports) error { return generate(dir, review, p, true) }
+
+func generate(dir, review string, p Ports, legacy bool) error {
 	p = p.withDefaults()
 	addresses := []string{p.Gateway, p.MCPNotes, p.MCPProjects, p.RESTProfile, p.RESTReports, p.GatewayMetrics}
 	for _, addr := range p.ReceiverMetrics {
@@ -271,7 +286,7 @@ func Generate(dir, review string, p Ports) error {
 		return errors.New("choose an empty private output directory")
 	}
 	dirs := append([]string{"gateway"}, backendServices...)
-	dirs = append(dirs, "client")
+	dirs = append(dirs, "client", "report-job")
 	for _, name := range dirs {
 		if err := os.Mkdir(filepath.Join(dir, name), 0700); err != nil {
 			return err
@@ -287,22 +302,48 @@ func Generate(dir, review string, p Ports) error {
 	if err := s.signingKey("internal", backendServices...); err != nil {
 		return err
 	}
-	if err := s.fixtures(review, p); err != nil {
+	if err := s.fixtures(review, p, legacy); err != nil {
 		return err
 	}
 	server := func(name, addr, metrics string) config.Server {
 		return config.Server{Listen: addr, Metrics: metrics, Permissions: "permissions.yaml", TLS: config.TLS{Cert: "tls.crt", Key: "tls.key", CA: "ca.crt", DNS: DNS(name), CompanyDNS: name + ".internal.company.com"}}
 	}
-	targets := map[string]config.Target{
-		"mcp-notes":    {Audience: "mcp-notes-api", ServerName: DNS("mcp-notes")},
-		"mcp-projects": {Audience: "mcp-projects-api", ServerName: DNS("mcp-projects")},
-		"rest-profile": {Audience: "rest-profile-api", ServerName: DNS("rest-profile")},
-		"rest-reports": {Audience: "rest-reports-api", ServerName: DNS("rest-reports")},
+	var approved struct {
+		Internal struct{ Audience string }
+		Targets  map[string]config.Target
+	}
+	var routeFile string
+	if legacy {
+		routeFile = "routes.yaml"
+		approved.Targets = map[string]config.Target{}
+		for _, name := range backendServices {
+			approved.Targets[name] = config.Target{Audience: name + "-api"}
+		}
+	} else {
+		if err := config.Read(filepath.Join(review, "gateway-targets.yaml"), &approved); err != nil {
+			return err
+		}
+		if approved.Internal.Audience == "" || len(approved.Targets) != len(backendServices) {
+			return errors.New("expected shared audience and reviewed demo targets")
+		}
+	}
+	targets := approved.Targets
+	addrs := map[string]string{"mcp-notes": p.MCPNotes, "mcp-projects": p.MCPProjects, "rest-profile": p.RESTProfile, "rest-reports": p.RESTReports}
+	for name, addr := range addrs {
+		t := targets[name]
+		if !legacy {
+			if t.ApprovedDigest == "" || len(t.Protocols) != 1 {
+				return errors.New("missing demo contract")
+			}
+			t.Address = addr
+		}
+		t.ServerName = DNS(name)
+		targets[name] = t
 	}
 	s.yaml("gateway/gateway.yaml", config.Gateway{
-		Server: server("gateway", p.Gateway, p.GatewayMetrics), Routes: "routes.yaml", Targets: targets,
-		Internal:    config.Signing{Issuer: InternalIssuer, Kid: "internal-1", SigningKey: "internal.key"},
-		Local:       &config.Local{Users: "users.yaml", Audience: "mcp-gateway", Signing: config.Signing{Issuer: LocalIssuer, Kid: "local-1", SigningKey: "local.key"}, Verify: config.Verification{PublicKey: "local.pem", Kid: "local-1"}},
+		Server: server("gateway", p.Gateway, p.GatewayMetrics), Routes: routeFile, Targets: targets,
+		Internal:    config.Signing{Issuer: InternalIssuer, Audience: approved.Internal.Audience, Kid: "internal-1", SigningKey: "internal.key"},
+		Local:       &config.Local{Users: "users.yaml", Signing: config.Signing{Audience: "mcp-gateway", Issuer: LocalIssuer, Kid: "local-1", SigningKey: "local.key"}, Verify: config.Verification{PublicKey: "local.pem", Kid: "local-1"}},
 		MCPPageSize: 1,
 	})
 	svcConfigs := []struct {
@@ -315,11 +356,15 @@ func Generate(dir, review string, p Ports) error {
 		{"rest-reports", p.RESTReports},
 	}
 	for _, sc := range svcConfigs {
+		aud := targets[sc.name].Audience
+		if aud == "" {
+			aud = approved.Internal.Audience
+		}
 		s.yaml(fmt.Sprintf("%s/%s.yaml", sc.name, sc.name), config.Service{
 			Server:        server(sc.name, sc.addr, ""),
 			MetricsListen: p.ReceiverMetrics[sc.name],
 			Issuer:        InternalIssuer,
-			Audience:      targets[sc.name].Audience,
+			Audience:      aud,
 			Verify:        config.Verification{PublicKey: "internal.pem", Kid: "internal-1"},
 		})
 	}

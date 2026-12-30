@@ -30,7 +30,12 @@
     L --&gt; A["Read local roles from users.yaml"]
     E --&gt; B["Map verified AD groups to local roles"]
     A --&gt; P["Check permissions, route and MCP tool group"]
-    B --&gt; P
+    B --&gt; K{"Verified broker ticket?"}
+    K --&gt;|Yes| P
+    K --&gt;|No| H{"Approved confidential client?"}
+    H --&gt;|No| X
+    H --&gt;|Yes| I["Keep permissions held by both user and client"]
+    I --&gt; P
     P --&gt; D{"Allowed?"}
     D --&gt;|No| X["Stop before any business call"]
     D --&gt;|Yes| G["Sign a scoped internal user token"]
@@ -39,21 +44,24 @@
   <p data-lang="zh"><strong>本地模式：</strong>客户端调用 <code>POST /auth/login</code> 获取短期令牌，每次请求按账号当前状态与角色授权，不依赖 Entra。</p>
   <p data-lang="en"><strong>Local mode.</strong> The client first calls <code>POST /auth/login</code>. The Gateway verifies the password and returns a short-lived token. Each request uses the current account and roles. This mode works without Entra.</p>
 
-  <p data-lang="zh"><strong>Entra 模式：</strong>用户通过 Entra 登录，Gateway 校验面向本 API 的访问令牌，按 <code>permissions.yaml</code> 的 <code>entraGroupRoles</code> 将已验证 Active Directory（AD）组映射为本地角色。空组列表、缺失或超限组信息均不授予权限，也不发起目录补查。</p>
-  <p data-lang="en"><strong>Entra mode.</strong> The client signs in with Entra. The Gateway checks an access token for its own API. It maps Active Directory (AD) group values from <code>groups</code> using the tenant's <code>entraGroupRoles</code> in <code>permissions.yaml</code>. An empty, missing or incomplete group list grants no roles in Phase 1.</p>
+  <p data-lang="zh"><strong>Entra 模式：</strong>用户通过 Entra 登录，Gateway 校验面向本 API 的访问令牌，按 <code>permissions.yaml</code> 的 <code>entraGroupRoles</code> 将已验证 Active Directory（AD）组映射为业务权限、角色或两者的并集。空组列表、缺失或超限组信息均不授予权限，也不发起目录补查。</p>
+  <p data-lang="en"><strong>Entra mode.</strong> The client signs in with Entra. The Gateway checks an access token for its own API. It maps Active Directory (AD) group values from <code>groups</code> using the tenant's <code>entraGroupRoles</code> in <code>permissions.yaml</code>. Each binding can grant an action, roles or both. An empty, missing or incomplete group list grants no permissions in Phase 1.</p>
 
-  <p data-lang="zh"><strong>服务间调用：</strong>双向 TLS（mTLS）校验双方证书，短期内部 JSON Web Token（JWT，最长 60 秒，且不晚于上游或 OAuth Broker 外部凭证到期）携带目标受众 <code>aud</code>、已授权权限数组 <code>permissions</code>、可选展示名 <code>preferred_username</code> 与原始用户主键（本地模式 <code>local + account ID</code>，Entra 模式 <code>tid + oid</code>），业务服务绝不收到客户端入口令牌。</p>
+  <p data-lang="zh">企业 Agent 用独立应用直连时，Gateway 要求已登记的 <code>azp</code> 和有效的应用认证方式。员工权限与应用权限取交集后再执行路由、工具和资源检查。通过 Broker 验证的个人 Agent 票据保留原有工具组限制。详见<a href="Routes-and-Permissions.html">路由与权限配置</a>。</p>
+  <p data-lang="en">Direct agents need a registered application ID (<code>azp</code>) and an accepted client authentication method. The Gateway uses the permissions shared by the employee and application for routes, tools and resources. Verified broker tickets keep their existing group binding. See <a href="Routes-and-Permissions.html">Routes and permissions</a>.</p>
+
+  <p data-lang="zh"><strong>服务间调用</strong>  双向 TLS（mTLS）校验双方证书。短期内部 JSON Web Token（JWT，最长 60 秒，且不晚于上游或 OAuth Broker 外部凭证到期）携带目标受众 <code>aud</code>、已授权权限数组 <code>permissions</code>、可选展示名 <code>preferred_username</code> 与原始用户主键（本地模式 <code>local + account ID</code>，Entra 模式 <code>tid + oid</code>）。业务服务不会收到客户端入口令牌。</p>
   <p data-lang="en"><strong>Service calls.</strong> Mutual TLS (mTLS) checks both peers' certificates. A short-lived internal JSON Web Token (JWT, at most 60 seconds and capped by outer user or OAuth Broker token expiry) carries target <code>aud</code>, the granted <code>permissions</code> array, optional <code>preferred_username</code>, and the verified user key (<code>local</code> plus account ID in local mode, or <code>tid</code> plus <code>oid</code> in Entra mode). The service never receives the client token.</p>
 
-  <p data-lang="zh"><strong>匿名 MCP 工具组：</strong>默认所有 REST 路由和 MCP 工具组均需登录。运维可在 <code>routes.yaml</code> 为无状态 MCP 组显式配置 <code>auth: none</code>（如 <code>a2ui</code>）；配置校验会拒绝把任何非匿名业务服务混入匿名组。匿名组到上游仍走 mTLS、正常输出 <code>caller: "anonymous"</code> 访问日志，并在 OAuth 受保护资源发现路径返回 HTTP 404（详见第 10 节）。</p>
-  <p data-lang="en"><strong>Anonymous MCP groups.</strong> Every REST route and MCP group requires a signed-in user by default. An operator may mark a stateless MCP group with <code>auth: none</code> in <code>routes.yaml</code> (for example, <code>a2ui</code>). Validation rejects any <code>auth: none</code> group that includes a user-authenticated service. Anonymous groups still use mTLS to the upstream service, emit access logs with <code>caller: "anonymous"</code>, and return HTTP 404 on OAuth protected-resource discovery so clients do not prompt for login. See Section 10.</p>
+  <p data-lang="zh"><strong>匿名 MCP 工具组：</strong>默认所有 REST 路由和 MCP 工具组均需登录。运维可在 Gateway 的 <code>toolGroupSettings</code> 中为无状态 MCP 组显式配置 <code>auth: none</code>（如 <code>a2ui</code>）；配置校验会拒绝把任何非匿名业务服务混入匿名组。匿名组到上游仍走 mTLS、正常输出 <code>caller: "anonymous"</code> 访问日志，并在 OAuth 受保护资源发现路径返回 HTTP 404（详见第 10 节）。</p>
+  <p data-lang="en"><strong>Anonymous MCP groups.</strong> Every REST route and MCP group requires a signed-in user by default. An operator may mark a stateless MCP group with <code>auth: none</code> in Gateway <code>toolGroupSettings</code> (for example, <code>a2ui</code>). Validation rejects any <code>auth: none</code> group that includes a user-authenticated service. Anonymous groups still use mTLS to the upstream service, emit access logs with <code>caller: "anonymous"</code>, and return HTTP 404 on OAuth protected-resource discovery so clients do not prompt for login. See Section 10.</p>
 
   <div class="mermaid-wrap"><pre class="mermaid">flowchart TD
     A["AWS Secrets Manager"] --&gt; E["External Secrets Operator"]
     E --&gt; K["Kubernetes Secrets"]
     K --&gt; T["Three TLS files per service"]
     K --&gt; F["JWT public key file at launch"]
-    K --&gt; D["routes.yaml for the Gateway only"]
+    K --&gt; D["Gateway settings and approved digests"]
     K --&gt; U["users.yaml and local signing key for local mode only"]
     K --&gt; P["One shared permissions.yaml file"]
     P --&gt; R["Each service checks its own rules"]
@@ -64,6 +72,11 @@
   <p data-lang="zh">每个服务持有独立私钥，仅 Gateway 持有内部 JWT 签名私钥。证书服务名保存在 Subject Alternative Name（SAN）DNS 字段，由共用证书颁发机构（CA）签发，服务在本地完成全部校验，不调用 Kubernetes API。</p>
   <p data-lang="en">Each service has its own private key. Only the Gateway holds the internal JWT signing key. Entra keeps its own signing keys. The service name in a certificate is a DNS name in the Subject Alternative Name (SAN) field. A CA is a certificate authority. Services check requests locally, without calling the Kubernetes API.</p>
 
+  <p data-lang="en">Each target declares its protocols. The Gateway derives routes and tool groups only after the operator approves that service’s digest. Changing a contract withdraws the old bindings. See <a href="Routes-and-Permissions.html#approval">review and rollout</a>.</p>
+  <p data-lang="zh">每个目标声明协议。运维人员批准服务摘要后，Gateway 才生成路由和工具组。契约改变时撤回原来的绑定。详见<a href="Routes-and-Permissions.html#approval">审核与发布</a>。</p>
+  <p data-lang="en">A shared <code>internal.audience</code> allows an unchanged user token across trusted hops. Override it per target for isolation. An unattended job connects directly with its own certificate. Both the caller rule and the operation must allow <code>workload</code>. A job carrying any Authorization header is denied.</p>
+  <p data-lang="zh">共享 <code>internal.audience</code> 允许在同域逐级透传用户令牌，可对单个目标覆盖以实现隔离。无人值守的任务使用独立证书直连，调用方规则和接口都要允许 <code>workload</code>。任务携带任何 Authorization 头都会被拒绝。</p>
+
   <h2 id="section-2">
     <span data-lang="zh">2. Gateway 如何自动发现权限与 MCP 元数据</span>
     <span data-lang="en">2. How the Gateway finds required permissions</span>
@@ -73,20 +86,20 @@
 
   <div class="mermaid-wrap"><pre class="mermaid">sequenceDiagram
     autonumber
-    participant P0 as Route file
+    participant P0 as Gateway settings
     participant P1 as Gateway
     participant P2 as Order REST API
     participant P3 as Order MCP server
     participant P4 as Local catalog
     P1-&gt;&gt;P0: Read service addresses and paths
-    P0--&gt;&gt;P1: Return the Order endpoints
+    P0--&gt;&gt;P1: Return the Order endpoints and trusted digest
     P1-&gt;&gt;P2: Get /openapi.json over mTLS
     P2--&gt;&gt;P1: GET /orders/{orderID} requires order.read
     P1-&gt;&gt;P3: Request all pages of tools/list over mTLS
     P3--&gt;&gt;P1: The get_order tool requires order.read
-    Note over P1: Check that every listed operation names a permission
+    Note over P1: Validate metadata and match the service digest
     P1-&gt;&gt;P4: Record both operations under order.read
-    Note over P1: Keep the configured routes and grants unchanged</pre></div>
+    Note over P1: Build approved routes and groups. Keep grants unchanged</pre></div>
 
   <div class="table-wrap">
     <table>
@@ -319,7 +332,7 @@
     P1--&gt;&gt;P0: Deliver UI shell to render interactive card</pre></div>
 
   <ul>
-    <li><span data-lang="zh"><strong>禁止混装</strong>：<code>auth: none</code> 分组只能包含在 Gateway <code>targets</code> 和 <code>routes.yaml</code> 中同时标记 <code>anonymous: true</code> 的服务，且匿名服务不能暴露 REST 路由。</span><span data-lang="en"><strong>No mixed groups:</strong> An <code>auth: none</code> group may only reference services marked <code>anonymous: true</code> in both Gateway <code>targets</code> and <code>routes.yaml</code>. Anonymous services cannot expose REST routes.</span></li>
+    <li><span data-lang="zh"><strong>禁止混装</strong>：<code>auth: none</code> 分组只能包含在 Gateway <code>targets</code> 中获批并标记 <code>anonymous: true</code> 的服务，且匿名服务不能暴露 REST 路由。</span><span data-lang="en"><strong>No mixed groups:</strong> An <code>auth: none</code> group may only reference services marked <code>anonymous: true</code> in approved Gateway <code>targets</code>. Anonymous services cannot expose REST routes.</span></li>
     <li><span data-lang="zh"><strong>免 OAuth 弹窗</strong>：<code>/.well-known/oauth-protected-resource/mcp/a2ui</code> 返回 HTTP 404，其余业务组继续返回 OAuth 元数据与 401 质询。</span><span data-lang="en"><strong>No OAuth prompt:</strong> <code>/.well-known/oauth-protected-resource/mcp/a2ui</code> returns HTTP 404 while protected groups continue to return OAuth metadata and HTTP 401 challenges.</span></li>
     <li><span data-lang="zh"><strong>按组隔离资源与指令合成</strong>：<code>resources/list</code> 和 <code>resources/read</code> 仅暴露当前分组有可见工具的服务资源（<code>/mcp/orders</code> 看不到 <code>a2ui</code> 资源）；Gateway 自动合并上游与 <code>toolGroupSettings.&lt;group&gt;.instructions</code>，并可按路由或分组浅拷贝追加 <code>descriptionSuffix</code>。</span><span data-lang="en"><strong>Group-scoped resources and instructions:</strong> <code>resources/list</code> and <code>resources/read</code> expose only resources from services with at least one visible tool in the active group. Gateway merges upstream and <code>toolGroupSettings.&lt;group&gt;.instructions</code> and optionally appends <code>descriptionSuffix</code> without mutating the cached catalog.</span></li>
     <li><span data-lang="zh"><strong>安全日志</strong>：匿名请求记录 <code>caller: "anonymous"</code>、空用户字段和共享 <code>trace_id</code>；未知资源 URI 与 HTML 正文严禁写入日志、Span 或指标。</span><span data-lang="en"><strong>Safe logging:</strong> Anonymous requests log <code>caller: "anonymous"</code> with empty user fields and a shared <code>trace_id</code>. Unknown resource URIs and HTML payloads never appear in logs, spans or metrics.</span></li>

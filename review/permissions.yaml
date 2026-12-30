@@ -8,20 +8,19 @@ services:
   mcp-notes:
     - caller: gateway.business.svc.cluster.local
       action: catalog.read
-    - caller: gateway.business.svc.cluster.local
-      action: note.read
+      roles: [NotesReader]
   mcp-projects:
     - caller: gateway.business.svc.cluster.local
       action: catalog.read
-    - caller: gateway.business.svc.cluster.local
-      action: project.read
+      roles: [ProjectsReader]
   rest-profile:
     - caller: gateway.business.svc.cluster.local
       action: catalog.read
-    - caller: gateway.business.svc.cluster.local
-      action: profile.read
+      roles: [ProfileReader]
   rest-reports:
     - caller: gateway.business.svc.cluster.local
       action: catalog.read
-    - caller: gateway.business.svc.cluster.local
-      action: report.read
+      roles: [ReportsReader]
+    - caller: report-job.business.svc.cluster.local
+      mode: workload
+      roles: [ReportsReader]

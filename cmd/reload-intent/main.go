@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"example.com/mcp-gateway/internal/config"
 	"example.com/mcp-gateway/internal/jwtkeys"
 	"example.com/mcp-gateway/internal/mtls"
 	"example.com/mcp-gateway/internal/refresh"
@@ -66,7 +67,19 @@ func (o options) revision(raw []byte) (string, error) {
 		var doc map[string]any
 		d := yaml.NewDecoder(bytes.NewReader(raw))
 		required := map[string]string{"policy": "services", "routes": "routes", "users": "users"}[o.scope]
-		if d.Decode(&doc) != nil || d.Decode(new(any)) != io.EOF || doc[required] == nil {
+		if d.Decode(&doc) != nil || d.Decode(new(any)) != io.EOF {
+			return "", errors.New("expected a single approved YAML artifact")
+		}
+		if o.scope == "routes" && doc["targets"] != nil {
+			var settings config.Gateway
+			dec := yaml.NewDecoder(bytes.NewReader(raw))
+			dec.KnownFields(true)
+			if dec.Decode(&settings) != nil {
+				return "", errors.New("invalid approval settings")
+			}
+			return settings.ApprovalRevision()
+		}
+		if doc[required] == nil {
 			return "", errors.New("expected a single approved YAML artifact")
 		}
 		v, _ := doc["version"].(string)
@@ -98,6 +111,14 @@ type releases struct {
 func (o options) reserve(ctx context.Context, revision string, raw []byte) error {
 	if o.scope != "policy" && o.scope != "users" && o.scope != "routes" {
 		return nil
+	}
+	if o.scope == "routes" {
+		var doc struct{ Targets map[string]any }
+		if yaml.Unmarshal(raw, &doc) == nil && doc.Targets != nil {
+			// Public approval identities are content-addressed, like public
+			// key revisions. Rollback reuses the same reviewed digest set.
+			return nil
+		}
 	}
 	if o.history == "" && o.action == "render" {
 		return nil

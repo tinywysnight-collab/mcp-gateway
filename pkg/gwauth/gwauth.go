@@ -78,6 +78,64 @@ type User struct {
 type CallerRule struct {
 	Caller string `yaml:"caller"`
 	Action string `yaml:"action"`
+	Mode   string `yaml:"mode,omitempty"`
+}
+
+const (
+	ModeUser     = "user"
+	ModeWorkload = "workload"
+)
+
+// Identity is the certificate-bound principal for a business operation. User
+// is populated only for delegated calls. Jobs never acquire a synthetic user.
+type Identity struct {
+	Mode, Caller string
+	User
+}
+
+type identityKey struct{}
+
+// IdentityFromContext returns the authenticated principal for this request.
+func IdentityFromContext(ctx context.Context) (Identity, bool) {
+	id, ok := ctx.Value(identityKey{}).(Identity)
+	return id, ok
+}
+
+func checkedModes(modes []string) []string {
+	if modes == nil {
+		return []string{ModeUser}
+	}
+	out := slices.Clone(modes)
+	slices.Sort(out)
+	if len(out) == 0 || len(out) > 2 || len(out) == 2 && out[0] == out[1] {
+		panic("gwauth: expected unique, nonempty auth modes")
+	}
+	for _, m := range out {
+		if m != ModeUser && m != ModeWorkload {
+			panic("gwauth: invalid auth mode")
+		}
+	}
+	return out
+}
+
+func callerMode(mode string) string {
+	if mode == "" {
+		return ModeUser
+	}
+	return mode
+}
+
+func checkRuleMode(rule CallerRule, modes map[string]string) error {
+	mode := callerMode(rule.Mode)
+	if mode != ModeUser && mode != ModeWorkload {
+		return errors.New("invalid caller mode")
+	}
+	key := strings.ToLower(rule.Caller)
+	if previous := modes[key]; previous != "" && previous != mode {
+		return errors.New("conflicting modes for one caller")
+	}
+	modes[key] = mode
+	return nil
 }
 
 // MTLSFiles specifies the mounted server certificate, private key, trusted
@@ -238,6 +296,8 @@ func validPolicyName(s string) bool {
 	return s != "" && !strings.Contains(s, "*") && strings.IndexFunc(s, unicode.IsSpace) < 0
 }
 
+var entraID = regexp.MustCompile(`(?i)^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`)
+
 func validPolicyGroup(s string) bool {
 	return strings.TrimSpace(s) != "" && !strings.Contains(s, "*") && strings.IndexFunc(s, unicode.IsControl) < 0
 }
@@ -331,8 +391,9 @@ func New(ctx context.Context, opts Options) (*Guard, error) {
 			return nil, err
 		}
 	} else {
+		modes := make(map[string]string)
 		for _, r := range opts.StaticRules {
-			if !validPolicyName(r.Caller) || !validPolicyName(r.Action) {
+			if !validPolicyName(r.Caller) || !validPolicyName(r.Action) || checkRuleMode(r, modes) != nil {
 				return nil, errors.New("gwauth: invalid StaticRules entry")
 			}
 		}
@@ -652,6 +713,217 @@ func (g *Guard) Watch(ctx context.Context) {
 	}
 }
 
+// ResolvedPermissions contains only the named receiver's caller rules.
+// Only the Gateway uses local Roles or the selected tenant's action sets.
+type ResolvedPermissions struct {
+	Version       string
+	Rules         []CallerRule
+	Roles         map[string][]string
+	GroupActions  map[string]map[string]bool
+	ClientActions map[string]map[string]bool
+}
+
+// Keep presence information so a valid field cannot mask a null or empty sibling.
+type permissionBinding struct {
+	Action yaml.Node `yaml:"action"`
+	Roles  yaml.Node `yaml:"roles"`
+}
+
+func bindingName(n yaml.Node) (string, bool) {
+	var name string
+	if n.ShortTag() != "!!str" || n.Decode(&name) != nil || !validPolicyName(name) {
+		return "", false
+	}
+	return name, true
+}
+
+func (b permissionBinding) actions(roles map[string][]string, allowSystem bool) ([]string, error) {
+	if b.Action.Kind == 0 && b.Roles.Kind == 0 {
+		return nil, errors.New("expected an action or roles")
+	}
+	var actions []string
+	if b.Action.Kind != 0 {
+		action, ok := bindingName(b.Action)
+		if !ok || (!allowSystem && isReservedRolePermission(action)) {
+			return nil, errors.New("invalid or reserved action")
+		}
+		actions = append(actions, action)
+	}
+	if b.Roles.Kind != 0 {
+		var names []yaml.Node
+		if b.Roles.Decode(&names) != nil || len(names) == 0 {
+			return nil, errors.New("expected a nonempty role list")
+		}
+		for _, name := range names {
+			role, ok := bindingName(name)
+			if !ok {
+				return nil, errors.New("invalid role reference")
+			}
+			grants, ok := roles[role]
+			if !ok {
+				return nil, errors.New("unknown role")
+			}
+			actions = append(actions, grants...)
+		}
+	}
+	return actions, nil
+}
+
+type tenantBindings map[string]map[string]yaml.Node
+
+// A bare list is the original role-only syntax for AD groups and applications.
+func identityBinding(n yaml.Node) (permissionBinding, error) {
+	if n.ShortTag() == "!!seq" {
+		return permissionBinding{Roles: n}, nil
+	}
+	// Node.Decode does not inherit the document decoder's KnownFields setting.
+	var fields map[string]yaml.Node
+	if n.Decode(&fields) != nil {
+		return permissionBinding{}, errors.New("expected a binding or role list")
+	}
+	for key := range fields {
+		if key != "action" && key != "roles" {
+			return permissionBinding{}, errors.New("unknown binding field")
+		}
+	}
+	return permissionBinding{Action: fields["action"], Roles: fields["roles"]}, nil
+}
+
+func (bindings tenantBindings) resolve(tenant string, roles map[string][]string, validKey func(string) bool) (map[string]map[string]bool, error) {
+	var result map[string]map[string]bool
+	for tid, entries := range bindings {
+		if !validKey(tid) || entries == nil {
+			return nil, errors.New("invalid tenant or mapping")
+		}
+		if tid == tenant {
+			// A configured empty map revokes all grants, distinct from an absent tenant.
+			result = make(map[string]map[string]bool, len(entries))
+		}
+		for id, node := range entries {
+			if !validKey(id) {
+				return nil, errors.New("invalid identity key")
+			}
+			binding, err := identityBinding(node)
+			if err != nil {
+				return nil, err
+			}
+			actions, err := binding.actions(roles, false)
+			if err != nil {
+				return nil, err
+			}
+			if tid == tenant {
+				set := make(map[string]bool, len(actions))
+				for _, action := range actions {
+					set[action] = true
+				}
+				result[id] = set
+			}
+		}
+	}
+	return result, nil
+}
+
+// ResolvePermissions validates the entire shared policy before returning a
+// receiver-specific view. Pass a tenant only for a Gateway using Entra.
+func ResolvePermissions(raw []byte, receiver, tenant string) (*ResolvedPermissions, error) {
+	// The YAML decoder silently drops null items from slices of strings and
+	// structs. Preserve those items so [null] cannot look like a revocation.
+	var doc struct {
+		Version  string
+		Roles    map[string][]yaml.Node
+		Services map[string][]*struct {
+			Caller  string
+			Mode    yaml.Node
+			Binding permissionBinding `yaml:",inline"`
+		}
+		EntraGroupRoles  tenantBindings `yaml:"entraGroupRoles"`
+		EntraClientRoles tenantBindings `yaml:"entraClientRoles"`
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if dec.Decode(&doc) != nil || dec.Decode(new(any)) != io.EOF {
+		return nil, errors.New("expected one valid YAML permissions document")
+	}
+	if !validPolicyName(receiver) || strings.TrimSpace(doc.Version) == "" || doc.Services == nil {
+		return nil, errors.New("expected a receiver, version and services map")
+	}
+	if tenant != "" && receiver != "gateway" {
+		return nil, errors.New("only the Gateway can select an Entra tenant")
+	}
+	roles := make(map[string][]string, len(doc.Roles))
+	for role, names := range doc.Roles {
+		if !validPolicyName(role) || names == nil {
+			return nil, errors.New("each role needs a valid name and permission list")
+		}
+		actions := make([]string, len(names))
+		for i, name := range names {
+			action, ok := bindingName(name)
+			if !ok || isReservedRolePermission(action) {
+				return nil, errors.New("invalid or reserved permission in role")
+			}
+			actions[i] = action
+		}
+		roles[role] = actions
+	}
+
+	out := &ResolvedPermissions{Version: doc.Version}
+	seen := make(map[CallerRule]bool)
+	for name, rules := range doc.Services {
+		if !validPolicyName(name) || rules == nil {
+			return nil, errors.New("each service needs a valid name and rule list")
+		}
+		modes := make(map[string]string)
+		for _, rule := range rules {
+			if rule == nil || !validPolicyName(rule.Caller) {
+				return nil, errors.New("expected an exact caller")
+			}
+			caller := CallerRule{Caller: rule.Caller}
+			if rule.Mode.Kind != 0 {
+				mode, ok := bindingName(rule.Mode)
+				if !ok {
+					return nil, errors.New("invalid caller mode")
+				}
+				if mode != ModeUser {
+					caller.Mode = mode
+				}
+			}
+			if err := checkRuleMode(caller, modes); err != nil {
+				return nil, err
+			}
+			actions, err := rule.Binding.actions(roles, true)
+			if err != nil {
+				return nil, fmt.Errorf("caller binding: %w", err)
+			}
+			if name == receiver {
+				for _, action := range actions {
+					r := caller
+					r.Action = action
+					if !seen[r] {
+						out.Rules = append(out.Rules, r)
+						seen[r] = true
+					}
+				}
+			}
+		}
+	}
+	var err error
+	out.GroupActions, err = doc.EntraGroupRoles.resolve(tenant, roles, validPolicyGroup)
+	if err != nil {
+		return nil, fmt.Errorf("entraGroupRoles: %w", err)
+	}
+	if tenant != "" && out.GroupActions == nil {
+		return nil, errors.New("missing group map for configured tenant")
+	}
+	out.ClientActions, err = doc.EntraClientRoles.resolve(tenant, roles, entraID.MatchString)
+	if err != nil {
+		return nil, fmt.Errorf("entraClientRoles: %w", err)
+	}
+	if receiver == "gateway" && tenant == "" {
+		out.Roles = roles
+	}
+	return out, nil
+}
+
 // ReloadPermissions reads and strictly validates PermissionsFile (matching
 // Gateway policy.Reload rules), atomically publishing the new snapshot on
 // success or preserving the prior snapshot on error.
@@ -674,61 +946,11 @@ func (g *Guard) ReloadPermissions() (version string, changed bool, err error) {
 	if prev := g.policy.Load(); prev != nil && bytes.Equal(prev.raw, raw) {
 		return prev.version, false, nil
 	}
-	fail := func(msg string) (string, bool, error) {
-		return "", false, &reloadFailure{err: errors.New(msg), digest: hashInputs(raw)}
+	doc, err := ResolvePermissions(raw, g.serviceName, "")
+	if err != nil {
+		return "", false, &reloadFailure{err: fmt.Errorf("gwauth: %w", err), digest: hashInputs(raw)}
 	}
-
-	var doc struct {
-		Version         string                         `yaml:"version"`
-		Roles           map[string][]string            `yaml:"roles"`
-		Services        map[string][]CallerRule        `yaml:"services"`
-		EntraGroupRoles map[string]map[string][]string `yaml:"entraGroupRoles"`
-	}
-	dec := yaml.NewDecoder(bytes.NewReader(raw))
-	dec.KnownFields(true)
-	if dec.Decode(&doc) != nil || dec.Decode(new(any)) != io.EOF {
-		return fail("gwauth: expected one valid YAML permissions document")
-	}
-	if strings.TrimSpace(doc.Version) == "" || doc.Services == nil {
-		return fail("gwauth: expected version and services map")
-	}
-	for name, rules := range doc.Services {
-		if !validPolicyName(name) || rules == nil {
-			return fail("gwauth: each service needs a valid name and rule list")
-		}
-		for _, r := range rules {
-			if !validPolicyName(r.Caller) || !validPolicyName(r.Action) {
-				return fail("gwauth: each rule needs an exact non-empty caller and action")
-			}
-		}
-	}
-	for role, actions := range doc.Roles {
-		if !validPolicyName(role) || actions == nil {
-			return fail("gwauth: each role needs a valid name and permission list")
-		}
-		for _, a := range actions {
-			if !validPolicyName(a) || isReservedRolePermission(a) {
-				return fail("gwauth: invalid or reserved permission in role")
-			}
-		}
-	}
-	for tenant, groups := range doc.EntraGroupRoles {
-		if !validPolicyGroup(tenant) || groups == nil {
-			return fail("gwauth: invalid tenant group map")
-		}
-		for grp, roles := range groups {
-			if !validPolicyGroup(grp) || len(roles) == 0 {
-				return fail("gwauth: invalid group or missing mapped roles")
-			}
-			for _, role := range roles {
-				if _, ok := doc.Roles[role]; !ok {
-					return fail("gwauth: unknown role in entraGroupRoles")
-				}
-			}
-		}
-	}
-
-	next := &policySnapshot{version: doc.Version, rules: slices.Clone(doc.Services[g.serviceName]), raw: slices.Clone(raw)}
+	next := &policySnapshot{version: doc.Version, rules: doc.Rules, raw: raw}
 	revision := safeVersion(doc.Version)
 	if prev := g.policy.Load(); prev != nil && prev.version == doc.Version {
 		revision = "unavailable"
@@ -983,25 +1205,58 @@ func (g *Guard) policyVersion() string {
 // CheckCaller checks whether the verified mTLS client certificate DNS SAN has an
 // active rule granting action for this service.
 func (g *Guard) CheckCaller(state *tls.ConnectionState, action string) (caller, version string, ok bool) {
+	caller, version, mode, ok := g.resolveCaller(state, action)
+	return caller, version, ok && (mode == ModeUser || action == CatalogReadAction)
+}
+
+// Resolve mode and permission from a single snapshot, including on reused
+// connections. A certificate naming two configured principals is ambiguous.
+func (g *Guard) resolveCaller(state *tls.ConnectionState, action string) (caller, version, mode string, ok bool) {
 	snap := g.policy.Load()
 	if snap == nil {
-		return "", "", false
+		return
 	}
-	if state == nil || len(state.VerifiedChains) == 0 {
-		return "", snap.version, false
+	version = snap.version
+	if state == nil || len(state.VerifiedChains) == 0 || len(state.VerifiedChains[0]) == 0 {
+		return
 	}
-	cert := state.VerifiedChains[0][0]
-	for _, r := range snap.rules {
-		if r.Action != action {
-			continue
+	for _, rule := range snap.rules {
+		for _, dns := range state.VerifiedChains[0][0].DNSNames {
+			if !strings.EqualFold(dns, rule.Caller) {
+				continue
+			}
+			if caller != "" && !strings.EqualFold(caller, dns) {
+				return "", version, "", false
+			}
+			caller, mode = dns, callerMode(rule.Mode)
+			ok = ok || rule.Action == action
 		}
-		for _, dns := range cert.DNSNames {
-			if strings.EqualFold(dns, r.Caller) {
-				return dns, snap.version, true
+	}
+	return
+}
+
+func (g *Guard) verifyPrincipal(h http.Header, permission, mode string, modes []string) (User, error) {
+	if !slices.Contains(modes, mode) {
+		return User{}, errors.New("caller mode not allowed")
+	}
+	if mode == ModeWorkload {
+		for key := range h {
+			if strings.EqualFold(key, "Authorization") {
+				return User{}, errors.New("workload cannot present a bearer token")
 			}
 		}
+		return User{}, nil
 	}
-	return "", snap.version, false
+	return g.VerifyToken(h, permission)
+}
+
+func withPrincipal(ctx context.Context, caller, mode string, user User, hdr http.Header) context.Context {
+	ctx = context.WithValue(ctx, identityKey{}, Identity{Caller: caller, Mode: mode, User: user})
+	if mode == ModeUser {
+		ctx = context.WithValue(ctx, userCtxKey{}, user)
+		ctx = context.WithValue(ctx, tokenCtxKey{}, bearerToken(hdr))
+	}
+	return ctx
 }
 
 func verifiedHeaders(state *tls.ConnectionState, hdr http.Header) http.Header {
@@ -1022,6 +1277,7 @@ type accessRecord struct {
 	traceID       string
 	spanID        string
 	caller        string
+	mode          string
 	protocol      string
 	operation     string
 	permission    string
@@ -1060,6 +1316,9 @@ func (g *Guard) logAccess(ctx context.Context, msg string, rec accessRecord) {
 		"permission", rec.permission, "policy_version", rec.policyVersion,
 		"tenant_id", rec.tenantID, "user_id", rec.userID, "username", rec.username,
 		"decision", rec.decision, "outcome", rec.outcome,
+	}
+	if rec.mode != "" {
+		attrs = append(attrs, "auth_mode", rec.mode)
 	}
 	if rec.reason != "" {
 		attrs = append(attrs, "reason", rec.reason)
@@ -1174,35 +1433,35 @@ func (g *Guard) Require(op, permission, resourceParam string, next http.Handler)
 	if resourceParam != "" && !slices.Contains(placeholders, resourceParam) {
 		placeholders = append(placeholders, resourceParam)
 	}
-	return g.requireWithPlaceholders(op, permission, resourceParam, placeholders, next)
+	return g.requireWithPlaceholders(op, permission, resourceParam, placeholders, []string{ModeUser}, next)
 }
 
-func (g *Guard) requireWithPlaceholders(op, permission, resourceParam string, placeholders []string, next http.Handler) http.Handler {
+func (g *Guard) requireWithPlaceholders(op, permission, resourceParam string, placeholders, modes []string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		spanCtx, span, traceID, spanID := g.StartServerSpan(r.Context(), verifiedHeaders(r.TLS, r.Header), op)
 		defer span.End()
 
-		caller, polVer, ok := g.CheckCaller(r.TLS, permission)
+		caller, polVer, mode, ok := g.resolveCaller(r.TLS, permission)
 		if !ok {
 			WriteProblem(w, traceID, http.StatusForbidden, "ACCESS_DENIED", "Access denied.")
 			dur := finishSpan(span, start, "REST", op, "deny", "denied")
 			g.logAccess(spanCtx, "request denied", accessRecord{
 				traceID: traceID, spanID: spanID, caller: peerCallerSAN(r.TLS),
-				protocol: "REST", operation: op, permission: permission, policyVersion: polVer,
+				protocol: "REST", operation: op, permission: permission, policyVersion: polVer, mode: mode,
 				decision: "deny", outcome: "denied", reason: "caller_denied",
 				httpStatus: http.StatusForbidden, durationMS: dur,
 			})
 			return
 		}
 
-		user, err := g.VerifyToken(r.Header, permission)
+		user, err := g.verifyPrincipal(r.Header, permission, mode, modes)
 		if err != nil {
 			WriteProblem(w, traceID, http.StatusForbidden, "ACCESS_DENIED", "Access denied.")
 			dur := finishSpan(span, start, "REST", op, "deny", "denied")
 			g.logAccess(spanCtx, "request denied", accessRecord{
 				traceID: traceID, spanID: spanID, caller: caller,
-				protocol: "REST", operation: op, permission: permission, policyVersion: polVer,
+				protocol: "REST", operation: op, permission: permission, policyVersion: polVer, mode: mode,
 				decision: "deny", outcome: "denied", reason: "invalid_scope",
 				httpStatus: http.StatusForbidden, durationMS: dur,
 			})
@@ -1223,7 +1482,7 @@ func (g *Guard) requireWithPlaceholders(op, permission, resourceParam string, pl
 				dur := finishSpan(span, start, "REST", op, "deny", "denied")
 				g.logAccess(spanCtx, "request denied", accessRecord{
 					traceID: traceID, spanID: spanID, caller: caller,
-					protocol: "REST", operation: op, permission: permission, policyVersion: polVer,
+					protocol: "REST", operation: op, permission: permission, policyVersion: polVer, mode: mode,
 					tenantID: user.Tenant, userID: user.ID, username: user.Username,
 					decision: "deny", outcome: "denied", reason: "invalid_resource",
 					httpStatus: http.StatusBadRequest, durationMS: dur,
@@ -1240,7 +1499,7 @@ func (g *Guard) requireWithPlaceholders(op, permission, resourceParam string, pl
 				dur := finishSpan(span, start, "REST", op, "deny", "denied")
 				g.logAccess(spanCtx, "request denied", accessRecord{
 					traceID: traceID, spanID: spanID, caller: caller,
-					protocol: "REST", operation: op, permission: permission, policyVersion: polVer,
+					protocol: "REST", operation: op, permission: permission, policyVersion: polVer, mode: mode,
 					tenantID: user.Tenant, userID: user.ID, username: user.Username,
 					decision: "deny", outcome: "denied", reason: "invalid_resource",
 					httpStatus: http.StatusBadRequest, durationMS: dur,
@@ -1252,12 +1511,9 @@ func (g *Guard) requireWithPlaceholders(op, permission, resourceParam string, pl
 		}
 
 		w.Header().Set("X-Trace-Id", traceID)
-		reqCtx := context.WithValue(spanCtx, userCtxKey{}, user)
+		reqCtx := withPrincipal(spanCtx, caller, mode, user, r.Header)
 		reqCtx = context.WithValue(reqCtx, traceIDCtxKey{}, traceID)
 		reqCtx = context.WithValue(reqCtx, spanIDCtxKey{}, spanID)
-		if rawTok := bearerToken(r.Header); rawTok != "" {
-			reqCtx = context.WithValue(reqCtx, tokenCtxKey{}, rawTok)
-		}
 		if resourceID != "" {
 			reqCtx = context.WithValue(reqCtx, resourceIDCtxKey{}, resourceID)
 		}
@@ -1269,7 +1525,7 @@ func (g *Guard) requireWithPlaceholders(op, permission, resourceParam string, pl
 					dur := finishSpan(span, start, "REST", op, "allow", "error")
 					g.logAccess(reqCtx, "request completed", accessRecord{
 						traceID: traceID, spanID: spanID, caller: caller,
-						protocol: "REST", operation: op, permission: permission, policyVersion: polVer,
+						protocol: "REST", operation: op, permission: permission, policyVersion: polVer, mode: mode,
 						resourceType: logResType, resourceID: logResID,
 						tenantID: user.Tenant, userID: user.ID, username: user.Username,
 						decision: "allow", outcome: "error", reason: "aborted",
@@ -1284,7 +1540,7 @@ func (g *Guard) requireWithPlaceholders(op, permission, resourceParam string, pl
 				dur := finishSpan(span, start, "REST", op, "allow", "error")
 				g.logAccess(reqCtx, "request completed", accessRecord{
 					traceID: traceID, spanID: spanID, caller: caller,
-					protocol: "REST", operation: op, permission: permission, policyVersion: polVer,
+					protocol: "REST", operation: op, permission: permission, policyVersion: polVer, mode: mode,
 					resourceType: logResType, resourceID: logResID,
 					tenantID: user.Tenant, userID: user.ID, username: user.Username,
 					decision: "allow", outcome: "error", reason: "handler_panic",
@@ -1303,7 +1559,7 @@ func (g *Guard) requireWithPlaceholders(op, permission, resourceParam string, pl
 			dur := finishSpan(span, start, "REST", op, decision, outcome)
 			g.logAccess(reqCtx, "request completed", accessRecord{
 				traceID: traceID, spanID: spanID, caller: caller,
-				protocol: "REST", operation: op, permission: permission, policyVersion: polVer,
+				protocol: "REST", operation: op, permission: permission, policyVersion: polVer, mode: mode,
 				resourceType: logResType, resourceID: logResID,
 				tenantID: user.Tenant, userID: user.ID, username: user.Username,
 				decision: decision, outcome: outcome, reason: reason, httpStatus: rec.status, durationMS: dur,
@@ -1376,6 +1632,8 @@ type RESTRoute struct {
 	ID            string
 	Permission    string
 	ResourceParam string
+	Expose        bool
+	AuthModes     []string
 	Retry         RetryPolicy
 }
 
@@ -1453,6 +1711,10 @@ func parseRESTPlaceholders(p string) ([]string, bool) {
 // permission, operationId, retry, or resourceParam invariants.
 func (r *RESTRegistry) Handle(route RESTRoute, handler http.HandlerFunc) {
 	op := route.Method + " " + route.Path
+	route.AuthModes = checkedModes(route.AuthModes)
+	if route.Expose && !slices.Contains(route.AuthModes, ModeUser) {
+		panic("gwauth: workload-only operations cannot be exposed")
+	}
 	if handler == nil {
 		panic(fmt.Sprintf("gwauth: nil handler for %s", op))
 	}
@@ -1494,7 +1756,7 @@ func (r *RESTRegistry) Handle(route RESTRoute, handler http.HandlerFunc) {
 	}
 	r.mux.Handle(muxPattern, registeredRESTHandler{
 		method:  route.Method,
-		Handler: r.guard.requireWithPlaceholders(op, route.Permission, route.ResourceParam, placeholders, handler),
+		Handler: r.guard.requireWithPlaceholders(op, route.Permission, route.ResourceParam, placeholders, route.AuthModes, handler),
 	})
 	r.seenOps[op] = true
 	r.seenIDs[route.ID] = op
@@ -1505,7 +1767,11 @@ func (r *RESTRegistry) Handle(route RESTRoute, handler http.HandlerFunc) {
 func (r *RESTRegistry) Routes() []RESTRoute {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return slices.Clone(r.routes)
+	routes := slices.Clone(r.routes)
+	for i := range routes {
+		routes[i].AuthModes = slices.Clone(routes[i].AuthModes)
+	}
+	return routes
 }
 
 // OpenAPI renders the resolved OpenAPI 3.1 JSON document for registered routes.
@@ -1526,13 +1792,18 @@ func (r *RESTRegistry) OpenAPI() []byte {
 			paths[s.Path] = map[string]any{}
 		}
 		op := map[string]any{
-			"operationId":  s.ID,
-			"x-permission": s.Permission,
-			"x-retry":      s.Retry,
+			"operationId":      s.ID,
+			"x-permission":     s.Permission,
+			"x-retry":          s.Retry,
+			"x-gateway-expose": s.Expose,
+			"x-auth-modes":     s.AuthModes,
 			"responses": map[string]any{
 				"200": map[string]string{"description": "Successful response"},
 				"403": map[string]string{"description": "Access denied"},
 			},
+		}
+		if s.ResourceParam != "" {
+			op["x-resource-param"] = s.ResourceParam
 		}
 		var params []map[string]any
 		for _, part := range strings.Split(s.Path, "/") {

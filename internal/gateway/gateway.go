@@ -19,6 +19,7 @@ import (
 	"example.com/mcp-gateway/internal/config"
 	"example.com/mcp-gateway/internal/host"
 	"example.com/mcp-gateway/internal/mtls"
+	"example.com/mcp-gateway/internal/policy"
 	"example.com/mcp-gateway/internal/resilience"
 	"example.com/mcp-gateway/internal/restresponse"
 	"example.com/mcp-gateway/internal/retry"
@@ -242,7 +243,12 @@ func (g *Gateway) load(ctx context.Context, identityTransport http.RoundTripper)
 		targets[id] = routes.Target{Audience: t.Audience, Anonymous: t.Anonymous}
 	}
 	var err error
-	g.routes, err = routes.NewWithTargets(g.cfg.Routes, g.Rules, targets)
+	if g.cfg.Routes != "" {
+		g.routes, err = routes.NewWithTargets(g.cfg.Routes, g.Rules, targets)
+	} else {
+		g.routes, err = routes.NewDerived(g.Rules, targets, g.cfg.DiscoveryServices(), g.cfg.ToolGroupSettings)
+		g.directory.BindPublisher(g.routes)
+	}
 	if err != nil {
 		return host.Fail("routes", err)
 	}
@@ -400,7 +406,11 @@ func (g *Gateway) Close() {
 
 func (g *Gateway) Watch(ctx context.Context) {
 	log := g.Monitor.Events()
-	go g.routes.WatchWithHook(ctx, log, g.pruneEndpoints)
+	if g.cfg.Routes != "" {
+		go g.routes.WatchWithHook(ctx, log, g.pruneEndpoints)
+	} else {
+		go g.watchApprovals(ctx)
+	}
 	if g.local != nil {
 		go g.local.Accounts.Watch(ctx, log)
 		go g.local.Keys.Watch(ctx, log)
@@ -553,8 +563,25 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request, a *telemetry.Ac
 		return
 	}
 	a.TenantID, a.UserID, a.Username, a.ClientID = u.Tenant, u.ID, u.Name, u.ClientID
-	a.Caller = u.ClientID
-	grants := g.Rules.Grants(u.Roles, u.Groups)
+	a.Caller, a.AuthSource = u.ClientID, u.AuthSource
+	var grants policy.Grants
+	if g.local != nil || (g.oauth != nil && u.AuthSource == auth.SourceBroker) {
+		grants = g.Rules.Grants(u.Roles, u.Groups)
+	} else {
+		// Raw Entra tokens always require a registered confidential client,
+		// including when the optional MCP broker is enabled.
+		var registered bool
+		grants, registered = g.Rules.DirectGrants(u.ClientID, u.Groups)
+		if !u.ConfidentialClient || !registered {
+			a.PolicyVersion = grants.Version
+			g.reject(w, r, a, http.StatusForbidden, "ACCESS_DENIED", "Access denied.")
+			a.Reason = "client_not_allowed"
+			if !u.ConfidentialClient {
+				a.Reason = "client_auth_required"
+			}
+			return
+		}
+	}
 	a.PolicyVersion = grants.Version
 	view := g.routes.For(grants)
 	if u.GroupIssue != "" {

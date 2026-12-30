@@ -33,11 +33,20 @@ var (
 	Bearer                = tokens.Bearer
 )
 
+const (
+	SourceEntraDirect = "entra_direct"
+	SourceBroker      = "broker"
+)
+
 type User struct {
 	Tenant, ID, Name, ClientID string
-	Roles, Groups              []string
-	GroupIssue                 string
-	Expires                    time.Time
+	// Set by the verifier only. A public broker client does not inherit
+	// the confidential credential used by the broker to contact Entra.
+	AuthSource         string
+	ConfidentialClient bool
+	Roles, Groups      []string
+	GroupIssue         string
+	Expires            time.Time
 }
 
 func VerifyInternal(v *jwtkeys.Verifier, raw string, requiredPermission string) (User, error) {

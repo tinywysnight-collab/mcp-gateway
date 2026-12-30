@@ -62,7 +62,6 @@ spec:
           volumeMounts:
             - {name: settings, mountPath: /etc/settings, readOnly: true}
             - {name: mtls, mountPath: /etc/mtls, readOnly: true}
-            - {name: routes, mountPath: /etc/routes, readOnly: true}
             - {name: internal, mountPath: /etc/internal, readOnly: true}
             - {name: permissions, mountPath: /etc/permissions, readOnly: true}
       volumes:
@@ -75,8 +74,6 @@ spec:
               - secret: {name: gateway-tls-cert, items: [{key: tls.crt, path: tls.crt}]}
               - secret: {name: gateway-tls-key, items: [{key: tls.key, path: tls.key}]}
               - secret: {name: enterprise-ca, items: [{key: ca.crt, path: ca.crt}]}
-        - name: routes
-          secret: {secretName: gateway-routes, defaultMode: 0440}
         - name: internal
           secret: {secretName: gateway-internal-signing, defaultMode: 0440}
         - name: permissions

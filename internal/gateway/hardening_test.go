@@ -822,7 +822,7 @@ func TestGatewayRunServesProbesDuringSlowInitialDiscovery(t *testing.T) {
 	ports := demokit.DefaultPorts()
 	ports.Gateway = freeLoopbackAddr(t)
 	ports.GatewayMetrics = freeLoopbackAddr(t)
-	testkit.Check(t, demokit.Generate(dir, "../../review", ports))
+	testkit.Check(t, demokit.GenerateLegacy(dir, "../../review", ports))
 
 	// Configure routes.yaml with a single slow TLS service holding initial discovery open.
 	enteredDiscovery := make(chan struct{}, 1)

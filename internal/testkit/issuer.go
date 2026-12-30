@@ -24,6 +24,7 @@ import (
 const Tenant = "11111111-1111-4111-8111-111111111111"
 const Issuer = "https://login.microsoftonline.com/" + Tenant + "/v2.0"
 const Application = "22222222-2222-4222-8222-222222222222"
+const ClientID = "33333333-3333-4333-8333-333333333333"
 
 // NewJWTSigner returns a temporary RS256 signer and the path to its public key.
 func NewJWTSigner(t *testing.T) (jose.Signer, string) {
@@ -97,7 +98,11 @@ func (p *Provider) Rotate(t *testing.T, kid string) {
 func (p *Provider) Token(t *testing.T, overrides map[string]any) string {
 	t.Helper()
 	now := time.Now().Unix()
-	values := map[string]any{"iss": Issuer, "aud": Application, "iat": now, "exp": now + 600, "tid": Tenant, "oid": "entra-alex", "ver": "2.0", "scp": "profile gateway.access", "azp": "portal", "preferred_username": "alex", "groups": []string{`CORP\Order Readers`, "tickets"}}
+	values := map[string]any{
+		"iss": Issuer, "aud": Application, "iat": now, "exp": now + 600, "tid": Tenant, "oid": "entra-alex",
+		"ver": "2.0", "scp": "profile gateway.access", "azp": ClientID, "azpacr": "1",
+		"preferred_username": "alex", "groups": []string{`CORP\Order Readers`, "tickets"},
+	}
 	maps.Copy(values, overrides)
 	for k, v := range overrides {
 		if v == nil {

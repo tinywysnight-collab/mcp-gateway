@@ -21,7 +21,34 @@ def helm(profile, *options):
     return documents("helm", "template", "test", CHART, "-f", CHART / f"values-{profile}.yaml", *options)
 
 
+def settings(docs, app="gateway"):
+    cm = next(d for d in docs if d["kind"] == "ConfigMap" and
+              d["metadata"]["name"].startswith(app + "-settings"))
+    return yaml.safe_load(cm["data"]["settings.yaml"])
+
+
+def check_publication(docs, starters):
+    reviewed = yaml.safe_load((HERE.parent.parent / "review/gateway-targets.yaml").read_text())
+    gateway = settings(docs)
+    assert "routes" not in gateway and "gateway-routes" not in json.dumps(docs)
+    assert all("/etc/routes" not in json.dumps(d) for d in docs if d["kind"] == "Deployment")
+    assert set(gateway["targets"]) == starters
+    assert gateway["internal"]["audience"] == reviewed["internal"]["audience"]
+    for name in starters:
+        target = gateway["targets"][name]
+        assert target == reviewed["targets"][name]
+        assert target["protocols"] == [name.split("-")[0]]
+        assert settings(docs, name)["audience"] == gateway["internal"]["audience"]
+    if "rest-reports" in starters:
+        rule = next(d for d in docs if d["kind"] == "NetworkPolicy" and
+                    d["metadata"]["name"] == "report-job-to-reports")["spec"]
+        assert rule["podSelector"]["matchLabels"]["app.kubernetes.io/name"] == "rest-reports"
+        source = rule["ingress"][0]["from"][0]["podSelector"]
+        assert source["matchLabels"] == {"app.kubernetes.io/name": "report-job"}
+
+
 def check(docs, starters, combined, enabled=True, helm_chart=True):
+    check_publication(docs, starters)
     resources = {(d["kind"], d["metadata"]["name"]): d for d in docs}
     monitored = {"gateway"} | (starters if enabled else set())
     assert {name for kind, name in resources if kind == "ServiceMonitor"} == monitored
@@ -90,7 +117,25 @@ def main():
         check(mixed, {"mcp-notes", "rest-reports"}, combined)
         folder = ("minikube" if combined else "entra") + "-monitored"
         check(documents("kubectl", "kustomize", KUBE / folder), STARTERS, combined, helm_chart=False)
-    for doc in helm("eks", "--set", "monitoring.reload.enabled=true,workloads.a2ui.enabled=true"):
+    def checksums(docs):
+        return {d["metadata"]["name"]: d["spec"]["template"]["metadata"]["annotations"]["checksum/settings"]
+                for d in docs if d["kind"] == "Deployment"}
+
+    initial = helm("eks")
+    withdrawn = helm("eks", "--set-string", "workloads.gateway.targets.mcp-notes.approvedDigest=")
+    assert not settings(withdrawn)["targets"]["mcp-notes"]["approvedDigest"]
+    assert checksums(initial) == checksums(withdrawn)
+    isolated = helm("eks", "--set-string", "workloads.gateway.targets.rest-reports.audience=reports-only")
+    assert settings(isolated)["targets"]["rest-reports"]["audience"] == "reports-only"
+    assert settings(isolated, "rest-reports")["audience"] == "reports-only"
+    assert checksums(initial) != checksums(isolated)
+    legacy = helm("eks", "--set", "workloads.gateway.legacyRoutes=true")
+    assert settings(legacy)["routes"] == "/etc/routes/routes.yaml"
+    assert all("protocols" not in item for item in settings(legacy)["targets"].values())
+    assert any(d["kind"] == "ExternalSecret" and d["metadata"]["name"] == "gateway-routes" for d in legacy)
+    optional = helm("eks", "--set", "monitoring.reload.enabled=true,workloads.a2ui.enabled=true")
+    assert not settings(optional)["targets"]["a2ui"].get("approvedDigest")
+    for doc in optional:
         if doc["kind"] == "Deployment":
             pod = doc["spec"]["template"]["spec"]
             assert not pod["automountServiceAccountToken"]
@@ -102,7 +147,7 @@ def main():
     for name in STARTERS | {"gateway"}:
         assert [r["action"] for r in grants[name] if r["caller"] ==
                 "prometheus.observability.svc.cluster.local"] == ["metrics.read"]
-    print("Reload listener, discovery and policy checks passed")
+    print("Reload, approval, audience, discovery and policy checks passed")
 
 
 if __name__ == "__main__":

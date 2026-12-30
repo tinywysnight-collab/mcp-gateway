@@ -38,6 +38,7 @@ type Metrics interface {
 
 // Catalog is local to a Gateway replica. No grants, routes or Secrets are written.
 type Catalog struct {
+	publisher    *routes.Gateway
 	mu           sync.RWMutex
 	gen          uint64
 	maxStale     time.Duration
@@ -99,18 +100,16 @@ func (c *Catalog) evictExpired(now time.Time) {
 	if !c.nextExpiry.IsZero() && !now.Before(c.nextExpiry) {
 		for name, deadline := range c.staleUntil {
 			if !now.Before(deadline) {
-				delete(c.staleUntil, name)
-				delete(c.services, name)
-				delete(c.sources, name)
-				delete(c.updated, name)
-				delete(c.fingerprints, name)
-				delete(c.quarantined, name)
-				delete(c.stateful, name)
+				c.removeLocked(name)
 				evicted = append(evicted, name)
 			}
 		}
 		c.nextExpiry = computeNextExpiry(c.staleUntil)
 		if len(evicted) > 0 {
+			if c.publisher != nil {
+				// Removal cannot introduce a collision in the validated subset.
+				_, _ = c.publisher.PublishApproved(c.publisher.Services(), bindings(c.services))
+			}
 			c.gen++
 			metrics = c.metrics
 		}
@@ -273,6 +272,9 @@ func (c *Catalog) discoverPass(ctx context.Context, services map[string]routes.S
 	failed := make(map[string]fetchOutcome, len(names))
 
 	fetchOne := func(batchCtx context.Context, name string, s routes.Service) fetchOutcome {
+		if c.publisher != nil && s.ApprovedDigest == "" {
+			return fetchOutcome{attempted: true, step: "approval", failReason: "approval_missing"}
+		}
 		client := clientFor(name, s)
 		if closeClient {
 			defer client.CloseIdleConnections()
@@ -294,6 +296,15 @@ func (c *Catalog) discoverPass(ctx context.Context, services map[string]routes.S
 				failure.transportError = detail
 			}
 			return failure
+		}
+		if c.publisher != nil {
+			if len(quarantined) != 0 || len(invalid) != 0 {
+				return fetchOutcome{attempted: true, step: "approval", failReason: "incomplete_metadata", invalidRetries: invalid, quarantined: quarantined}
+			}
+			review, err := ReviewService(name, sc)
+			if err != nil || review.ApprovedDigest != s.ApprovedDigest {
+				return fetchOutcome{attempted: true, step: "approval", failReason: "approval_mismatch"}
+			}
 		}
 		return fetchOutcome{catalog: sc, quarantined: quarantined, stateful: stateful, invalidRetries: invalid, attempted: true, ok: true}
 	}
@@ -393,6 +404,12 @@ func (c *Catalog) discoverPass(ctx context.Context, services map[string]routes.S
 	)
 
 	c.mu.Lock()
+	if c.publisher != nil && !maps.Equal(services, c.publisher.Services()) {
+		// Approvals changed while discovery was in flight. The settings
+		// publisher already queued a pass over the current snapshot.
+		c.mu.Unlock()
+		return
+	}
 	now := c.clock()
 	ttl := c.staleTTL()
 	metrics := c.metrics
@@ -449,12 +466,34 @@ func (c *Catalog) discoverPass(ctx context.Context, services map[string]routes.S
 			}
 		}
 		if !retained {
-			quarantineCount[name] = 0
+			quarantineCount[name] = len(out.quarantined)
 			statefulReport[name] = false
 		}
 		failures = append(failures, failureLog{target: name, reason: out.failReason, retained: retained, step: out.step, transportError: out.transportError})
 	}
 
+	if c.publisher != nil && !maps.Equal(nextFingerprints, c.fingerprints) {
+		rejected, err := c.publisher.PublishApproved(services, bindings(next))
+		if err != nil {
+			// A broken publication cannot leave the previous catalog usable.
+			rejected = make(map[string]bool, len(next))
+			for name := range next {
+				rejected[name] = true
+			}
+		}
+		for name := range rejected {
+			delete(next, name)
+			delete(nextUpdated, name)
+			delete(nextFingerprints, name)
+			delete(nextStaleUntil, name)
+			delete(nextQState, name)
+			delete(nextStatefulState, name)
+			quarantineCount[name] = 1
+			statefulReport[name] = false
+			failures = append(failures, failureLog{target: name, reason: "invalid_or_conflicting_routes", step: "approval"})
+		}
+		available = slices.DeleteFunc(available, func(name string) bool { return rejected[name] })
+	}
 	changed := len(nextFingerprints) != len(c.fingerprints)
 	if !changed {
 		for name, fp := range nextFingerprints {

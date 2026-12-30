@@ -16,7 +16,8 @@ Unified Helm chart supporting both self-managed Kubernetes / Minikube (`platform
 | --- | --- | --- | --- | --- |
 | Gateway mTLS (3 Secrets) | `enterprise-ca`, `gateway-tls-cert`, `gateway-tls-key` | `business` | `ca.crt`, `tls.crt`, `tls.key` | Always (`platform=eks`) |
 | Starter demo mTLS (2 per enabled demo) | `<demo>-tls-cert`, `<demo>-tls-key` (`mcp-notes`, `mcp-projects`, `rest-profile`, `rest-reports`) | `business` | `tls.crt`, `tls.key` | Respective `workloads.<demo>.enabled=true` |
-| Routing & policy | `gateway-routes`, `gateway-permissions` | `business` | `routes.yaml`, `permissions.yaml` | Always (`platform=eks`) |
+| Policy | `gateway-permissions` | `business` | `permissions.yaml` | Always (`platform=eks`) |
+| Legacy routes | `gateway-routes` | `business` | `routes.yaml` | Only with `workloads.gateway.legacyRoutes=true` on EKS |
 | Internal JWT (shared by `entra` & `local`) | `gateway-internal-signing`, `internal-jwt-public` | `business` | `internal.key`, `internal.pem` | Always (`platform=eks`) |
 | Entra OAuth 2.1 Broker (optional) | `gateway-entra-oauth-client-secret`, `gateway-entra-oauth-state-key` | `business` | `client-secret`, `state-key` | `authMode=entra` & `entra.oauth.enabled=true` |
 | Prometheus mTLS | `enterprise-ca`, `prometheus-scrape-cert`, `prometheus-scrape-key` | `observability` | `ca.crt`, `tls.crt`, `tls.key` | `monitoring.serviceMonitors.enabled=true` |
@@ -29,6 +30,8 @@ Unified Helm chart supporting both self-managed Kubernetes / Minikube (`platform
 - **AWS ALB Ingress (`trustedProxyHops: 1`)**: When an external AWS Application Load Balancer (ALB) terminates public TLS and forwards HTTPS traffic directly to Gateway pods (`ip` target type), keep `workloads.gateway.trustedProxyHops: 1` (set in `values-eks.yaml`) so `client_ip` in Gateway access logs records the client IP appended by ALB rather than the ALB ENI IP, and set `networkPolicies.gatewayIngressCIDRs` to your ALB subnet IPv4 CIDRs (for example `["10.0.10.0/24", "10.0.11.0/24"]`) so `NetworkPolicy/gateway-clients` permits ALB ingress on `:8443`. If clients connect directly without a trusted reverse proxy, set `trustedProxyHops: 0`.
 - **Graceful drain bounds**: Template validation enforces `terminationGracePeriodSeconds > drainDelay + shutdownTimeout` on `workloads.gateway` (and `> drainDelay + 10s` on enabled starter demos) so Kubernetes never sends `SIGKILL` before `SIGTERM` readiness draining and in-flight request shutdown finish.
 - **Clusters without Prometheus**: The Gateway exposes `GET /metrics` passively on `:9090` and never pushes metrics or errors when unscraped. If Prometheus Operator CRDs (`ServiceMonitor` / `PrometheusRule`) are not installed, pass `--set monitoring.serviceMonitors.enabled=false --set monitoring.grafanaDashboard.enabled=false` (leaving `monitoring.toolAlerts.enabled=false`).
+
+For protected direct Entra traffic, register the confidential application's client ID in the tenant's `entraClientRoles` in the shared policy. Missing entries deny direct requests. Read the [policy example and rollout order](../../../docs/Routes-and-Permissions.html#rollout) before upgrading strict readers. Existing broker clients need no direct client entry.
 
 ## Two HTTPS entry points (Minikube / self-managed Ingress)
 
@@ -51,9 +54,10 @@ helm template mcp-gateway deploy/helm/mcp-gateway \
   -f deploy/helm/mcp-gateway/values-eks.yaml
 
 # Render for AWS EKS deploying Gateway only behind AWS ALB (replace workloads.gateway.targets
-# in your values file and publish your real routes.yaml / permissions.yaml Secrets)
+# with actual protocols and reviewed digests, then publish the permissions Secret)
 helm template mcp-gateway deploy/helm/mcp-gateway \
   -f deploy/helm/mcp-gateway/values-eks.yaml \
+  --set 'workloads.gateway.targets.orders.protocols[0]=rest' \
   --set workloads.mcpNotes.enabled=false \
   --set workloads.mcpProjects.enabled=false \
   --set workloads.restProfile.enabled=false \
@@ -72,9 +76,15 @@ helm template mcp-gateway deploy/helm/mcp-gateway \
   --set workloads.a2ui.enabled=true
 ```
 
+### Review service contracts
+
+Each enabled starter gets a protocol and an approved digest in `workloads.gateway.targets`. Disabled starters are omitted unless explicitly configured with an address or server name. Additional services start private if they have no digest. The Gateway-only example above leaves the example orders service unpublished. Run [the read-only review](../../../docs/Routes-and-Permissions.html#approval) before adding a digest. A digest-only upgrade reloads the mounted ConfigMap. Endpoint or audience changes roll the affected pods. Use `workloads.gateway.legacyRoutes=true` only while operating the explicit route file.
+
+The four receivers inherit `jwt.internalAudience`. Set `workloads.gateway.targets.rest-reports.audience` to override the reports audience at both ends. The optional reports job needs its own client certificate and `app.kubernetes.io/name: report-job` label. The chart creates neither the job nor its private key.
+
 ### Optional internal MCP Apps workload (`workloads.a2ui`)
 
-When `workloads.a2ui.enabled=true`, the chart adds an internal-only `a2ui` ClusterIP Service (`:8443`), cert-manager `Certificate` (`a2ui-tls`), `Deployment` mounting `/etc/mtls` and `/etc/permissions` (without `subPath`), `NetworkPolicy` permitting only `gateway` -> `a2ui:8443`, and an anonymous Gateway target (`anonymous: true`, `serverName: a2ui.business.svc.cluster.local`). No separate Ingress is created; `/mcp/a2ui` is served through the existing `/mcp` prefix on `mcp-api`. If `a2ui` is deployed from its own chart/namespace, leave `workloads.a2ui.enabled=false` and register its Service DNS under `workloads.gateway.targets.a2ui` with `anonymous: true`.
+When `workloads.a2ui.enabled=true`, the chart adds an internal-only `a2ui` ClusterIP Service (`:8443`), cert-manager `Certificate` (`a2ui-tls`), `Deployment` mounting `/etc/mtls` and `/etc/permissions` (without `subPath`), `NetworkPolicy` permitting only `gateway` -> `a2ui:8443`, and an anonymous Gateway target (`anonymous: true`, `serverName: a2ui.business.svc.cluster.local`). The target stays private until its tools declare group membership, its digest is reviewed and `workloads.gateway.toolGroupSettings.a2ui.auth` is set to `none`. The group uses the existing `/mcp` prefix on `mcp-api`. If `a2ui` is deployed from its own chart/namespace, leave `workloads.a2ui.enabled=false` and register its Service DNS under `workloads.gateway.targets.a2ui` with `anonymous: true` and `protocols: [mcp]`.
 
 ## Observe a rollout
 
@@ -82,5 +92,5 @@ The [operator guide](../../../docs/Observability.html#reload-enrollment) covers 
 
 - Use `monitoring.receiverMetrics.enabled=true` to enable the four deployed starter listeners. The chart creates receiver monitors only when ServiceMonitors are enabled.
 - Merge [the label allowlist](../../kubernetes/v1/kube-state-metrics-reload-values.yaml) with the site's kube-prometheus-stack values. Verify the inventory service, job and rule selection labels. Turn on `monitoring.reload.enabled` to reconcile expected pods, including enrolled deployments without a scrape. Set `monitoring.reload.tlsModes.<workload>` to `managed` or `health` for explicit ownership. Configure external readers in `monitoring.reload.externalWorkloads`.
-- Assign each YAML release and rollback a new safe ID. Run `go run ./cmd/reload-intent` from the repository root against approved artifacts. Use a durable private history for the release owner, including after a pipeline restart. Keep target ConfigMaps outside Helm. For External Secrets, publish the target before writing the approved bytes to the external store. Verify the target, provider sync and each reader independently. Direct Secret releases use the same target workflow. Emergency revocation can proceed without monitoring.
+- Assign each versioned policy, legacy routes or users file a fresh release ID. For metadata approvals, derive the `routes` marker directly from the rendered Gateway settings file. Run `go run ./cmd/reload-intent` from the repository root against approved artifacts. Use a durable private history for the release owner, including after a pipeline restart. Keep target ConfigMaps outside Helm. For External Secrets, publish the target before writing the approved bytes to the external store. Verify the target, provider sync and each reader independently. Direct Secret releases use the same target workflow. Emergency revocation can proceed without monitoring.
 - For a rollback retain the revocation. Disable reload alerts before recording rules. Disable receiver monitoring before rolling back to an incompatible image.

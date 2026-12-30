@@ -35,6 +35,7 @@ type Endpoint struct {
 }
 
 type Operation struct {
+	Publication
 	ID, Permission string
 	Retry          RetryPolicy
 	Tool           *mcp.Tool // Immutable, complete definition for a discovered tool.
@@ -153,7 +154,8 @@ func readDocument(reader io.Reader, ops Operations, warn func(string), quarantin
 		OpenAPI string
 		Paths   map[string]map[string]yaml.Node
 	}
-	if err := yaml.NewDecoder(reader).Decode(&doc); err != nil || !strings.HasPrefix(doc.OpenAPI, "3.") || doc.Paths == nil {
+	decoder := yaml.NewDecoder(reader)
+	if err := decoder.Decode(&doc); err != nil || decoder.Decode(new(any)) != io.EOF || !strings.HasPrefix(doc.OpenAPI, "3.") || doc.Paths == nil {
 		return nil, errors.New("expected an OpenAPI 3 document with paths")
 	}
 	var quarantined []Quarantine
@@ -189,6 +191,9 @@ func readDocument(reader io.Reader, ops Operations, warn func(string), quarantin
 					Security   *[]map[string]any `yaml:"security"`
 					Permission any               `yaml:"x-permission"`
 					Retry      any               `yaml:"x-retry"`
+					Expose     yaml.Node         `yaml:"x-gateway-expose"`
+					Param      yaml.Node         `yaml:"x-resource-param"`
+					Modes      yaml.Node         `yaml:"x-auth-modes"`
 				}
 				name := strings.ToUpper(method) + " " + path
 				if err := node.Decode(&op); err != nil {
@@ -215,6 +220,14 @@ func readDocument(reader io.Reader, ops Operations, warn func(string), quarantin
 						continue
 					}
 				}
+				pub, err := restPublication(op.Expose, op.Param, op.Modes)
+				if err != nil || (permission == "catalog.read" && pub.Expose) {
+					if !quarantineInvalid {
+						return nil, fmt.Errorf("%s: invalid publication metadata", name)
+					}
+					addQ(name, "invalid_publication")
+					continue
+				}
 				p, err := parseRetry(op.Retry)
 				if m, ok := op.Retry.(map[string]any); ok {
 					if _, isFloat := m["maxRetries"].(float64); isFloat {
@@ -232,6 +245,9 @@ func readDocument(reader io.Reader, ops Operations, warn func(string), quarantin
 					if err := ops.add(name, id, permission, p, nil); err != nil {
 						return nil, err
 					}
+					bound := ops[name]
+					bound.Publication = pub
+					ops[name] = bound
 					continue
 				}
 				if reason := validatePermission(name, id, permission, nil); reason != "" {
@@ -250,7 +266,7 @@ func readDocument(reader io.Reader, ops Operations, warn func(string), quarantin
 					continue
 				}
 				seenID[id] = name
-				ops[name] = Operation{ID: id, Permission: permission, Retry: p}
+				ops[name] = Operation{ID: id, Permission: permission, Retry: p, Publication: pub}
 			case "additionalOperations":
 				if !quarantineInvalid {
 					return nil, errors.New("custom HTTP methods are unsupported in this example")
@@ -417,10 +433,17 @@ func readService(ctx context.Context, c *http.Client, s Endpoint, anonymous bool
 			if err != nil {
 				return ServiceCatalog{}, nil, stateful, wrapMCPDiscoveryErr(statusTransport, "tools/list", err)
 			}
+			if tool == nil {
+				return ServiceCatalog{}, nil, stateful, errors.New("missing MCP tool")
+			}
 			opName := "MCP " + tool.Name
+			pub, pubErr := toolPublication(tool)
 			permission, _ := tool.Meta[MetaKey].(string)
 			p, e := parseRetry(tool.Meta[RetryKey])
 			if !quarantineInvalid {
+				if pubErr != nil {
+					return ServiceCatalog{}, nil, stateful, fmt.Errorf("MCP %s: %w", tool.Name, pubErr)
+				}
 				if e != nil {
 					return ServiceCatalog{}, nil, stateful, fmt.Errorf("MCP %s: %w", tool.Name, e)
 				}
@@ -430,6 +453,9 @@ func readService(ctx context.Context, c *http.Client, s Endpoint, anonymous bool
 				if err := ops.add(opName, tool.Name, permission, p, tool); err != nil {
 					return ServiceCatalog{}, nil, stateful, err
 				}
+				bound := ops[opName]
+				bound.Publication = pub
+				ops[opName] = bound
 				continue
 			}
 			if dupTools[opName] {
@@ -443,6 +469,10 @@ func readService(ctx context.Context, c *http.Client, s Endpoint, anonymous bool
 				continue
 			}
 			seenTools[opName] = true
+			if pubErr != nil {
+				addQ(opName, "invalid_publication")
+				continue
+			}
 			if e != nil || !p.Valid("MCP") {
 				addQ(opName, "invalid_retry")
 				continue
@@ -455,7 +485,7 @@ func readService(ctx context.Context, c *http.Client, s Endpoint, anonymous bool
 				addQ(opName, reason)
 				continue
 			}
-			ops[opName] = Operation{ID: tool.Name, Permission: permission, Retry: p, Tool: tool}
+			ops[opName] = Operation{ID: tool.Name, Permission: permission, Retry: p, Tool: tool, Publication: pub}
 		}
 		if hasResources {
 			seenRes := map[string]int{}

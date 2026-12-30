@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -170,8 +171,10 @@ func connectMCP(t *testing.T, base *http.Client, endpoint, token string) *mcp.Cl
 }
 
 type publishedTool struct {
-	Permission string
-	Retry      gwauth.RetryPolicy
+	ResourceParam string
+	Groups, Modes []string
+	Permission    string
+	Retry         gwauth.RetryPolicy
 }
 
 func parsePublishedRetry(raw any) (gwauth.RetryPolicy, error) {
@@ -193,14 +196,14 @@ func checkPublishedTools(published map[string]publishedTool, expected []gwauth.R
 		if _, dup := want[spec.Name]; dup {
 			return fmt.Errorf("duplicate registered tool %s", spec.Name)
 		}
-		want[spec.Name] = publishedTool{Permission: spec.Permission, Retry: spec.Retry}
+		want[spec.Name] = publishedTool{Permission: spec.Permission, Retry: spec.Retry, ResourceParam: spec.ResourceParam, Groups: spec.ToolGroups, Modes: spec.AuthModes}
 	}
 	for name, exp := range want {
 		got, ok := published[name]
 		if !ok {
 			return fmt.Errorf("missing tool %s", name)
 		}
-		if got.Permission == "" || got != exp {
+		if got.Permission == "" || !reflect.DeepEqual(got, exp) {
 			return fmt.Errorf("tool %s got=%+v want %+v", name, got, exp)
 		}
 	}
@@ -254,7 +257,16 @@ func TestPermissionMetadata(t *testing.T) {
 		if err != nil {
 			t.Fatalf("tool %s: %v", tool.Name, err)
 		}
-		published[tool.Name] = publishedTool{Permission: perm, Retry: rp}
+		var meta struct {
+			ResourceParam string   `json:"com.example/resourceParam"`
+			Groups        []string `json:"com.example/toolGroups"`
+			Modes         []string `json:"com.example/authModes"`
+		}
+		raw, err := json.Marshal(tool.Meta)
+		if err != nil || json.Unmarshal(raw, &meta) != nil || meta.Groups == nil || len(meta.Modes) == 0 {
+			t.Fatalf("invalid publication metadata for %s", tool.Name)
+		}
+		published[tool.Name] = publishedTool{Permission: perm, Retry: rp, ResourceParam: meta.ResourceParam, Groups: meta.Groups, Modes: meta.Modes}
 	}
 	if err := checkPublishedTools(published, expected); err != nil {
 		t.Fatal(err)

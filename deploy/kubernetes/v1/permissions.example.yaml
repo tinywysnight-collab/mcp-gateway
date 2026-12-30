@@ -1,34 +1,40 @@
-# Copy to the managed permissions.yaml. Replace the synthetic names and tenant.
-version: v2
+# Replace the synthetic group, tenant and client IDs. Never store credentials here.
+version: v4
 roles:
   NotesReader: [note.read]
   ProjectsReader: [project.read]
   ProfileReader: [profile.read]
   ReportsReader: [report.read]
+# Each binding accepts one action, a list of roles, or both.
+# Only explicit caller actions can grant catalog.read or metrics.read.
 # Remove the receiver metrics.read grants below when those listeners are disabled.
 services:
   gateway:
     - {caller: prometheus.observability.svc.cluster.local, action: metrics.read}
   mcp-notes:
     - {caller: prometheus.observability.svc.cluster.local, action: metrics.read}
-    - {caller: gateway.business.svc.cluster.local, action: catalog.read}
-    - {caller: gateway.business.svc.cluster.local, action: note.read}
+    - {caller: gateway.business.svc.cluster.local, action: catalog.read, roles: [NotesReader]}
   mcp-projects:
     - {caller: prometheus.observability.svc.cluster.local, action: metrics.read}
-    - {caller: gateway.business.svc.cluster.local, action: catalog.read}
-    - {caller: gateway.business.svc.cluster.local, action: project.read}
+    - {caller: gateway.business.svc.cluster.local, action: catalog.read, roles: [ProjectsReader]}
   rest-profile:
     - {caller: prometheus.observability.svc.cluster.local, action: metrics.read}
-    - {caller: gateway.business.svc.cluster.local, action: catalog.read}
-    - {caller: gateway.business.svc.cluster.local, action: profile.read}
+    - {caller: gateway.business.svc.cluster.local, action: catalog.read, roles: [ProfileReader]}
   rest-reports:
     - {caller: prometheus.observability.svc.cluster.local, action: metrics.read}
-    - {caller: gateway.business.svc.cluster.local, action: catalog.read}
-    - {caller: gateway.business.svc.cluster.local, action: report.read}
+    - {caller: gateway.business.svc.cluster.local, action: catalog.read, roles: [ReportsReader]}
+    # Provision a separate client certificate for the report job only.
+    - {caller: report-job.business.svc.cluster.local, mode: workload, roles: [ReportsReader]}
 # Optional for local. The Entra Gateway requires the configured tenant here.
 entraGroupRoles:
   "11111111-1111-4111-8111-111111111111":
-    'CORP\NotesReaders': [NotesReader]
+    'CORP\NotesReaders': {roles: [NotesReader]}
     'CORP\ProjectsReaders': [ProjectsReader]
-    'CORP\ProfileReaders': [ProfileReader]
+    'CORP\ProfileReaders': {action: profile.read}
     'CORP\ReportsReaders': [ReportsReader]
+# Direct delegated callers only. No entry means no direct access.
+# A client can use only permissions it shares with the employee.
+entraClientRoles:
+  "11111111-1111-4111-8111-111111111111":
+    "33333333-3333-4333-8333-333333333333": {roles: [NotesReader, ProfileReader]}
+    "44444444-4444-4444-8444-444444444444": {action: report.read, roles: [ProjectsReader]}

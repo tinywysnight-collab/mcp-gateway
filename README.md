@@ -17,18 +17,19 @@ go test -race -count=1 ./...
 
 | 目录 | 职责说明 |
 | --- | --- |
-| `cmd/` | 生产与工具入口：`cmd/gateway`（Gateway 主程序）、`cmd/demo-init`（本地证书/密钥/示例配置初始化）、`cmd/loadtest`（REST/MCP 压测工具）。 |
+| `cmd/` | 生产与工具入口：`cmd/gateway`（Gateway 主程序）、`cmd/demo-init`（本地证书/密钥/示例配置初始化）、`cmd/review-metadata`（只读审批预览）、`cmd/loadtest`（REST/MCP 压测工具）。 |
 | `internal/` | Gateway 自身私有实现（路由、目录发现、认证/OAuth、转发、策略、热更新、遥测与 mTLS），不对外暴露给业务仓库。 |
 | `pkg/gwauth/` | 面向 Go 业务服务的零内部依赖轻量中间件/装饰器：`gwauth.go`（纯 REST 仅需拷这 1 个文件）与 `mcp.go`（挂在官方 `go-sdk/mcp` 上）。 |
 | `demos/` | 4 个纯业务代码开发模板（不含任何 JWT 解析、OTel Trace 或 `permissions.yaml` 样板代码）：纯 MCP（`mcp-notes`、`mcp-projects`）与纯 REST（`rest-profile`、`rest-reports`）。 |
 | `e2e/` | 多进程端到端集成测试：真正编译并拉起 Gateway + 4 个服务进程，校验 local/Entra 双模式、mTLS、热更新、子 Span 关联、E11 故障摘除与 MCP Apps。 |
-| `review/` | 默认示例配置模板（`routes.yaml`、`permissions.yaml`、`users.example.yaml` 与登录/OAuth OpenAPI 契约）。 |
+| `review/` | 默认示例配置模板（`gateway-targets.yaml`、`permissions.yaml`、`users.example.yaml` 与登录/OAuth OpenAPI 契约）。 |
 | `deploy/` | 容器镜像构建（`Dockerfile`）、统一 Helm Chart（`deploy/helm/mcp-gateway/`）与 Kustomize/Minikube/EKS 清单。 |
 | `docs/` | 中英文双语 HTML 项目文档（入口见 [docs/index.html](docs/index.html)）。 |
 | `openspec/` | OpenSpec 正式规格与变更记录（纯英文 Markdown）。 |
 
 - [文档总索引（中英双语 HTML）](docs/index.html)
 - [手动启动与登录](docs/Local-Demo.html)包含三个 MCP 分组地址、分页调用、两个 REST API、子 Span 日志关联和 Gateway 指标抓取示例。
+- [路由与权限配置](docs/Routes-and-Permissions.html)包含员工和应用权限试算、摘要审批、共享受众和后台任务的配置步骤。
 - [Minikube 双入口与 Entra 登录](docs/Minikube-OAuth.html)包含两张入口证书、独立控制器、真实租户配置、A2UI 接入和本地回滚。
 - [Kubernetes 中文部署手册](deploy/kubernetes/v1/README.zh-CN.md)包含两种认证模式、ServiceMonitor、Collector、Tempo 写入 S3 和恢复验证；另有[英文部署手册](deploy/kubernetes/v1/README.md)。
 - [验收记录](docs/Verification.html)区分本地测试、隔离集群测试和真实 Entra 租户验收。
@@ -41,9 +42,11 @@ go test -race -count=1 ./...
 | 启动参数 | 用户如何登录 | Gateway 如何确定角色 |
 | --- | --- | --- |
 | `--auth-mode=local` | 仅限开发/演示（需同时设置环境变量 `MCP_GATEWAY_LOCAL_AUTH=development`，Helm 生产 `eks` 平台拒绝渲染）。通过 HTTPS 调用 `POST /auth/login` 获取本地令牌。 | 每次请求按稳定账号 ID 查询 `users.yaml` 中的当前状态与角色。 |
-| `--auth-mode=entra` | 通过 Microsoft Entra ID 登录，向 Gateway 提交签发给本 API 的用户访问令牌。 | 验签后，用租户和令牌中的 Active Directory（AD）组值匹配 `permissions.yaml` 的 `entraGroupRoles`。不读取本地账号。 |
+| `--auth-mode=entra` | 使用 Entra 委托用户令牌直连，或经内置 Broker 访问指定 MCP 工具组。 | `entraGroupRoles` 映射员工 AD 组。直连还要求 `azpacr` 为 `"1"` 或 `"2"`，按 `entraClientRoles` 限制应用权限，未登记默认拒绝。 |
 
-两种模式都按本地角色检查权限，再校验路由和工具分组。认证失败不会切换方式。业务服务只接收 Gateway 单独签发、最长 60 秒有效的内部 JWT（携带已验证的 `tid`、`sub`、可选 `preferred_username` 与用户权限数组 `permissions`），不含入口令牌、角色名或 AD 组名。
+[共享权限文件](deploy/kubernetes/v1/permissions.example.yaml)中的服务调用方、AD 组、企业 Agent 都能使用单个 `action`、一组 `roles` 或两者的并集。直连时，员工权限与应用权限取交集。接收服务另查调用方证书和本服务的授权。见[配置示例](docs/Routes-and-Permissions.html#bindings)。
+
+两种模式都会校验路由和工具分组。认证失败不会切换方式。业务服务只接收 Gateway 单独签发、最长 60 秒有效的内部 JWT（携带已验证的 `tid`、`sub`、可选 `preferred_username` 与用户权限数组 `permissions`），不含入口令牌、角色名或 AD 组名。
 
 例如，已验证的 `CORP\OrderReaders` 组可映射到 `OrderReader` 角色，再取得 `order.read` 权限。组值必须与令牌一致。首版假设令牌包含组信息。缺失或超限时先拒绝依赖这些组的访问，后续再接 AD 补查。明确的空列表不触发查询。详见 [认证与映射示例](SPEC.md#1-select-one-authentication-mode)。
 
@@ -66,7 +69,12 @@ Gateway 在进程内使用 `prometheus/client_golang` 和 `promhttp`，通过独
 
 ## 自动发现
 
-Gateway 启动时及默认每分钟，使用自己的客户端证书读取已配置的 OpenAPI 3 文档和 MCP 工具清单。示例支持已展开的 JSON 或 YAML 文档及 Streamable HTTP MCP。只看由 routes.yaml 指定的服务和地址。每个 Gateway 副本维护一份内存目录。元数据缺失或拉取失败时，该服务本轮不进入目录，记录告警。请求按独立的路由、授权和资源校验逻辑执行。
+Gateway 根据 settings 中的 `targets`，启动时及默认每分钟通过双向 TLS 获取 OpenAPI 和 MCP 工具清单。各服务在注册方法时声明希望发布的入口。Gateway 核对服务名和已批准的契约摘要，在内存中生成路由与工具组。无需维护 `routes.yaml`。原来显式指定 `routes` 的部署仍可运行，两种写法不能混用。
+
+- [四服务示例](review/gateway-targets.yaml)用 `protocols` 选择协议，默认地址为 `<服务名>.business.svc.cluster.local:8443`。只在需要时填写地址、服务端证书名和路径。
+- 从仓库根目录运行 `go run ./cmd/review-metadata --config=gateway.yaml --auth-mode=entra --service=rest-reports`。核对方法、权限、工具组、调用模式和参数后，将获批的 `approvedDigest` 写入对应目标。删掉摘要即撤回该服务。有效的审批变化可热加载。配置格式错误保留上次审批，已发现的元数据不匹配会停用对应服务。
+- 示例的 `internal.audience` 为 `business-internal-api`。同域多跳转发原始用户 JWT，各跳验证直接调用方、受众、用户权限和数据归属。单服务用 `targets.<name>.audience` 覆盖，接收方同步配置相同值。V1 不做跨域换票。
+- 服务端调用方默认使用用户模式。后台任务另配独立证书和 `mode: workload`，只能直连显式支持此模式的接口。示例中的 `GET /reports` 对用户返回本人数据，对任务仅返回工程工作区统计量。[本地演示](docs/Local-Demo.html#job)包含可执行命令。
 
 以下是两个接口的元数据片段，字段名是团队约定。REST 在每个方法下写 `x-permission`，MCP 在工具对象里写 `_meta`。
 
@@ -76,15 +84,21 @@ paths:
     get:
       operationId: get_order
       x-permission: order.read
+      x-gateway-expose: true
+      x-resource-param: orderID
+      x-auth-modes: [user]
       x-retry: {allowed: true, maxRetries: 3}
 ```
 
 ```json
 {
   "name": "get_order",
-  "inputSchema": {"type": "object"},
+  "inputSchema": {"type": "object", "properties": {"orderID": {"type": "string"}}, "required": ["orderID"]},
   "_meta": {
     "com.example/permission": "order.read",
+    "com.example/toolGroups": ["orders"],
+    "com.example/authModes": ["user"],
+    "com.example/resourceParam": "orderID",
     "com.example/retry": {"allowed": false, "maxRetries": 0}
   }
 }
@@ -94,7 +108,7 @@ paths:
 
 ## MCP 工具分组
 
-在 `routes.yaml` 的 `toolGroups` 中配置组和工具名。示例配置 `notes`（`get_note`、`list_notes`）、`projects`（`get_project`、`list_projects`）与聚合分组 `workspace`（合并两个 MCP 服务的四个工具）。客户端分别连接 `/mcp/notes`、`/mcp/projects` 或 `/mcp/workspace`。Gateway 根据请求路径取组名并按当前用户权限筛选工具，每次 `tools/call` 均重新校验分组和角色，分组本身不授予权限。
+在工具 `_meta["com.example/toolGroups"]` 中声明所属组。示例配置 `notes`（`get_note`、`list_notes`）、`projects`（`get_project`、`get_project_metrics`、`list_projects`）与聚合分组 `workspace`（合并两个 MCP 服务的五个工具）。客户端分别连接 `/mcp/notes`、`/mcp/projects` 或 `/mcp/workspace`。Gateway 根据请求路径取组名并按当前用户权限筛选工具，每次 `tools/call` 均重新校验分组和角色，分组本身不授予权限。
 
 ## 重试与上游韧性
 
@@ -116,11 +130,11 @@ Gateway 自身全部内部包位于 `internal/`，不强绑任何重型框架 SD
 | 文件 | 来源 | 挂载范围 |
 | --- | --- | --- |
 | /etc/mtls/tls.crt、tls.key、ca.crt | 各服务自己的证书、私钥和共用 CA，三个 Secret | 各自的 Pod |
-| /etc/routes/routes.yaml | mcp/gateway/routes | 仅 Gateway |
+| /etc/settings/settings.yaml | gateway-settings ConfigMap，包含审批摘要 | 仅 Gateway |
 | /etc/permissions/permissions.yaml | mcp/gateway/permissions | Gateway 和各接收服务 |
 | /etc/jwt/public.pem | mcp/gateway/jwt-public | 需要验签的业务服务 |
 
-配置只读挂载整个目录，监听目录变化并每 30 秒复查。示例中路由和权限的 ExternalSecret 每分钟同步一次。不同 Pod 可能先后启用新版本。撤权时查看每个副本加载的版本。删除一条规则或设置 `inventory: []` 会撤权，删除挂载文件会触发加载错误并保留旧规则。业务请求不调用 Kubernetes API。External Secrets Operator 和 kubelet 负责后台同步。
+配置只读挂载整个目录，监听目录变化并每 30 秒复查。示例中权限的 ExternalSecret 每分钟同步一次。不同 Pod 可能先后启用新版本。撤权时查看每个副本加载的版本。删除一条规则或设置 `inventory: []` 会撤权，删除挂载文件会触发加载错误并保留旧规则。业务请求不调用 Kubernetes API。External Secrets Operator 和 kubelet 负责后台同步。
 
 ## 相关规范
 

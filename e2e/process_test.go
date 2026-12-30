@@ -135,6 +135,18 @@ func (s *stack) start(t *testing.T, name string) *process {
 	s.apps[name] = p
 	t.Cleanup(func() { p.stop(t) })
 	p.waitFor(t, `"event":"started"`)
+	if name == "gateway" {
+		// The listening socket opens before discovery. Newly derived MCP
+		// groups do not exist until the initial pass has finished.
+		waitFor(t, "initial Gateway discovery", func() bool {
+			res, err := s.user.Get(s.root + "/readyz")
+			if err != nil {
+				return false
+			}
+			defer res.Body.Close()
+			return res.StatusCode == http.StatusOK
+		})
+	}
 	return p
 }
 
@@ -171,12 +183,18 @@ func replace(t *testing.T, b []byte, from, to string) []byte {
 	return bytes.Replace(b, []byte(from), []byte(to), 1)
 }
 
+const clientMapping = `
+entraClientRoles:
+    '` + testkit.Tenant + `':
+        '` + testkit.ClientID + `': [NotesReader, ProjectsReader, ProfileReader, ReportsReader]
+`
+
 const groupMapping = `
 entraGroupRoles:
     '11111111-1111-4111-8111-111111111111':
         notes: [NotesReader]
-        projects: [ProjectsReader]
-        profile: [ProfileReader]
+        projects: {action: project.read}
+        profile: {roles: [ProfileReader]}
         reports: [ReportsReader]
 `
 
@@ -200,10 +218,13 @@ func startStack(t *testing.T, bin, mode string) *stack {
 			testkit.Check(t, os.Remove(filepath.Join(s.dir, "gateway", f)))
 		}
 		policy := filepath.Join(s.dir, "gateway/permissions.yaml")
-		testkit.Write(t, policy, append(testkit.Read(t, policy), groupMapping...))
+		testkit.Write(t, policy, append(testkit.Read(t, policy), (clientMapping+groupMapping)...))
 	}
 	testkit.Write(t, file, cfg)
-	identities := map[string]bool{}
+	if _, err := os.Stat(filepath.Join(s.dir, "gateway/routes.yaml")); !os.IsNotExist(err) {
+		t.Fatal("generated demo must run without a routes file")
+	}
+	identities := map[string]bool{string(testkit.Read(t, filepath.Join(s.dir, "report-job/tls.crt"))): true}
 	for _, name := range []string{"mcp-notes", "mcp-projects", "rest-profile", "rest-reports", "gateway"} {
 		p := s.start(t, name)
 		cert := string(testkit.Read(t, filepath.Join(p.dir, "tls.crt")))

@@ -65,7 +65,8 @@ for mode in local entra split; do
 done
 helm template mcp-gateway "$chart" --set authMode=entra,ingress.enabled=true,entra.oauth.enabled=true,entra.oauth.issuerURL=https://auth.example.org > "$work/dynamic"
 grep -q 'path: "/oauth/register"' "$work/dynamic"
-test "$(grep -c '^kind: ExternalSecret$' "$work/eks")" -eq 20
+test "$(grep -c '^kind: ExternalSecret$' "$work/eks")" -eq 19
+if grep -Eq 'gateway-routes|/etc/routes' "$work/eks"; then exit 1; fi
 test "$(grep -c '^kind: Certificate$' "$work/entra")" -eq 9
 render --set workloads.a2ui.enabled=true > "$work/a2ui"
 test "$(grep -c '^kind: Certificate$' "$work/a2ui")" -eq 10
@@ -162,13 +163,15 @@ if render --set workloads.mcpNotes.terminationGracePeriodSeconds=15 > /dev/null 
 fi
 # Verify Gateway-only EKS render, ALB gatewayIngressCIDRs, and Prometheus-free render.
 helm template mcp-gateway "$chart" -f "$chart/values-eks.yaml" \
+  --set 'workloads.gateway.targets.orders.protocols[0]=rest' \
   --set workloads.mcpNotes.enabled=false \
   --set workloads.mcpProjects.enabled=false \
   --set workloads.restProfile.enabled=false \
   --set workloads.restReports.enabled=false \
   --set 'networkPolicies.gatewayIngressCIDRs={10.0.10.0/24,10.0.11.0/24}' > "$work/eks-gw-only"
 test "$(grep -c '^kind: Deployment$' "$work/eks-gw-only")" -eq 1
-test "$(grep -c '^kind: ExternalSecret$' "$work/eks-gw-only")" -eq 12
+test "$(grep -c '^kind: ExternalSecret$' "$work/eks-gw-only")" -eq 11
+grep -q 'orders:' "$work/eks-gw-only"
 grep -q 'cidr: "10.0.10.0/24"' "$work/eks-gw-only"
 grep -q 'cidr: "10.0.11.0/24"' "$work/eks-gw-only"
 if render --set 'networkPolicies.gatewayIngressCIDRs={not-a-cidr}' > /dev/null 2>&1; then

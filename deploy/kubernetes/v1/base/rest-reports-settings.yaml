@@ -8,7 +8,7 @@ tls:
   dns: rest-reports.business.svc.cluster.local
   companyDNS: rest-reports.internal.company.com
 issuer: https://gateway.example.com/internal
-audience: rest-reports-api
+audience: business-internal-api
 verify:
   publicKey: /etc/jwt/internal.pem
   kid: internal-1

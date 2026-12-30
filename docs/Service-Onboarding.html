@@ -47,7 +47,7 @@
       <span data-lang="zh"><strong>调用方鉴权（每次请求、含复用连接）</strong>：仅以已验证客户端证书的 DNS Subject Alternative Name（SAN，精确匹配，禁止模糊包含或信任 HTTP 头）作为调用方身份，读取只读挂载的 <code>/etc/permissions/permissions.yaml</code>（<code>services.&lt;本服务名&gt;</code>），未匹配规则一律拒绝：</span>
       <span data-lang="en"><strong>Per-request caller checks (including reused connections):</strong> Identify the caller only from the verified client certificate's DNS Subject Alternative Name (SAN) using exact matching (never substring match or HTTP headers). Enforce rules from read-only <code>/etc/permissions/permissions.yaml</code> (under <code>services.&lt;service&gt;</code>), denying by default:</span>
       <ul>
-        <li><span data-lang="zh"><code>initialize</code>、<code>ping</code>、<code>tools/list</code>、<code>resources/list</code>、<code>GET /openapi.json</code> → 校验 <strong><code>catalog.read</code></strong>（默认放行 <code>gateway.business.svc.cluster.local</code>）。</span><span data-lang="en"><code>initialize</code>, <code>ping</code>, <code>tools/list</code>, <code>resources/list</code>, <code>GET /openapi.json</code> → require <strong><code>catalog.read</code></strong> (granted to <code>gateway.business.svc.cluster.local</code>).</span></li>
+        <li><span data-lang="zh"><code>initialize</code>、<code>ping</code>、<code>tools/list</code>、<code>resources/list</code>、<code>GET /openapi.json</code> → 校验 <strong><code>catalog.read</code></strong>（示例显式授权给 <code>gateway.business.svc.cluster.local</code>）。</span><span data-lang="en"><code>initialize</code>, <code>ping</code>, <code>tools/list</code>, <code>resources/list</code>, <code>GET /openapi.json</code> → require <strong><code>catalog.read</code></strong> (granted to <code>gateway.business.svc.cluster.local</code>).</span></li>
         <li><span data-lang="zh"><code>tools/call</code>、<code>resources/read</code>、业务 REST → 校验对应具体权限（如 <code>a2ui.render</code>、<code>report.read</code>）。<strong><code>catalog.read</code> 绝不能放行业务调用。</strong></span><span data-lang="en"><code>tools/call</code>, <code>resources/read</code>, business REST → require the exact action permission (for example, <code>a2ui.render</code> or <code>report.read</code>). <strong><code>catalog.read</code> must never authorize business calls or resource reads.</strong></span></li>
       </ul>
     </li>
@@ -56,6 +56,9 @@
       <span data-lang="en"><strong>Pod-only plain-HTTP health port (such as <code>:8081</code>):</strong> Because <code>:8443</code> enforces client certificates, kubelet cannot call <code>/readyz</code> over mTLS. Expose an optional Pod-only plain-HTTP health listener (for example <code>healthListen: ":8081"</code>) serving <strong>only <code>GET /healthz</code> (200) and <code>GET /readyz</code> (200 when ready, 503 immediately on SIGTERM during <code>drainDelay</code>)</strong>, returning 404 on every other path, while discarding raw TLS handshake stderr noise. Never expose this health port in Kubernetes <code>Service</code> or <code>NetworkPolicy</code> specs.</span>
     </li>
   </ol>
+
+  <p data-lang="zh">升级共享策略前，先让所有服务识别<a href="Routes-and-Permissions.html#bindings">调用方、组和应用的授权写法</a>。每一项支持单个 <code>action</code>、<code>roles</code> 列表或两者的并集。只有 Gateway 计算 <code>entraGroupRoles</code> 和 <code>entraClientRoles</code> 的权限交集。接收服务只展开本服务的调用方授权，并检查内部令牌和数据归属。见<a href="Routes-and-Permissions.html#rollout">迁移步骤</a>。</p>
+  <p data-lang="en">Update all readers before using the new <a href="Routes-and-Permissions.html#bindings">caller, group and client bindings</a>. Each accepts one <code>action</code>, a list of <code>roles</code>, or their union. Only the Gateway intersects <code>entraGroupRoles</code> and <code>entraClientRoles</code> for direct requests. Receivers resolve only their own caller grants and still check the internal token and record ownership. See <a href="Routes-and-Permissions.html#rollout">rollout steps</a>.</p>
 
   <h2 id="jwt-contract">
     <span data-lang="zh">3. 内部 JWT 契约与多跳透传（模式 A 必读）</span>
@@ -66,7 +69,7 @@
 
 <pre><code>{
   "iss": "https://gateway.example.com/internal",
-  "aud": ["rest-reports-api"],
+  "aud": ["business-internal-api"],
   "iat": 1766980000,
   "exp": 1766980060,
   "tid": "local",
@@ -205,6 +208,12 @@ public ResponseEntity&lt;?&gt; getReport(@PathVariable String workspaceID,
       <span data-lang="en"><strong>Every REST operation</strong> (if any) must publish a resolved OpenAPI 3 document at <code>GET /openapi.json</code> with operation-level <code>operationId</code>, <code>x-permission</code>, and <code>x-retry</code> (all methods default to <code>{allowed: false, maxRetries: 0}</code>; only strictly idempotent bodyless GETs explicitly opt in with <code>{allowed: true, maxRetries: 1..3}</code>) and follow the <a href="API-Responses.html">API response guide</a>.</span>
     </li>
   </ul>
+
+  <h3 id="publication"><span data-lang="en">Publish a method and limit job access</span><span data-lang="zh">发布方法并限定任务权限</span></h3>
+  <p data-lang="en">Bind exposure to each handler. REST uses <code>x-gateway-expose: true</code>, optional <code>x-resource-param</code> and <code>x-auth-modes</code>. MCP tools use <code>com.example/toolGroups</code>, <code>com.example/resourceParam</code> and <code>com.example/authModes</code> in <code>_meta</code>. Set them with <code>RESTRoute</code> or <code>AddToolWithOptions</code>. Without exposure or groups a method stays private in settings-based discovery. Review and pin each service digest in Gateway settings. Keep permission grants in the shared policy.</p>
+  <p data-lang="zh">在注册处理器时声明发布范围。REST 使用 <code>x-gateway-expose: true</code>、可选的 <code>x-resource-param</code> 和 <code>x-auth-modes</code>。MCP 工具在 <code>_meta</code> 中使用 <code>com.example/toolGroups</code>、<code>com.example/resourceParam</code> 和 <code>com.example/authModes</code>。Go 服务通过 <code>RESTRoute</code> 或 <code>AddToolWithOptions</code> 设置。使用 settings 发现时，未声明发布或所属组的方法仅供内部调用。审核后在 Gateway 配置里固定服务摘要，在共享策略中单独授权。</p>
+  <p data-lang="en">Caller rules and methods default to <code>user</code>. For a shared API, declare <code>[user, workload]</code> and give the job a separate mutual TLS certificate. Grant the exact job DNS name <code>mode: workload</code> and the required action or role on the receiving service. Never send an Authorization header for this job. Read <code>IdentityFromContext</code> after verification. Check ownership for users and restrict job data separately. The reports demo returns only the engineering report count to the job. Business grants never imply <code>catalog.read</code>.</p>
+  <p data-lang="zh">调用方规则和方法默认使用 <code>user</code>。共用接口声明 <code>[user, workload]</code>，任务使用独立的双向 TLS 证书。在接收方为任务的精确 DNS 名配置 <code>mode: workload</code> 和所需的 action 或角色。任务请求不能携带 Authorization 头。验证后通过 <code>IdentityFromContext</code> 获取身份，用户校验数据归属，任务单独限制范围。报告示例仅向任务返回工程工作区的统计数量。业务权限不包含 <code>catalog.read</code>。</p>
 
   <h3><span data-lang="en">Tool result metadata</span><span data-lang="zh">工具结果元数据</span></h3>
   <p data-lang="en">The Gateway reserves only <code>result._meta["com.example.gateway/errorCode"]</code> on tool calls. It removes this field from upstream results, including errors. Nested data, permissions, retry declarations and resource metadata stay intact. We found no collision in the service contracts, demos or client fixtures here. Before rollout, check external services and move conflicting fields to a service-owned key. Replace the example prefix with your own reverse domain across the Gateway and its clients.</p>

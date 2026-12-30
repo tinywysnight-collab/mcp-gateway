@@ -26,13 +26,14 @@ import (
 	"example.com/mcp-gateway/internal/catalog"
 	"example.com/mcp-gateway/internal/config"
 	"example.com/mcp-gateway/internal/demokit"
-	"example.com/mcp-gateway/internal/retry"
-	"example.com/mcp-gateway/internal/routes"
 	"example.com/mcp-gateway/internal/jwtkeys"
 	"example.com/mcp-gateway/internal/mtls"
 	"example.com/mcp-gateway/internal/policy"
+	"example.com/mcp-gateway/internal/retry"
+	"example.com/mcp-gateway/internal/routes"
 	"example.com/mcp-gateway/internal/telemetry"
 	"example.com/mcp-gateway/internal/testkit"
+	"example.com/mcp-gateway/internal/tokens"
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"go.yaml.in/yaml/v3"
@@ -63,6 +64,7 @@ type fakeOrder struct {
 	status      atomic.Int32
 	document    atomic.Value
 	token       atomic.Value
+	lastUser    atomic.Pointer[tokens.User]
 }
 
 const openapi = `{"openapi":"3.1.0","paths":{
@@ -89,13 +91,14 @@ func (f *fakeOrder) handler(t *testing.T) http.Handler {
 		if prev := f.token.Load(); prev != nil && raw == prev.(string) {
 			t.Error("client token leaked")
 		}
-		u, err := auth.VerifyInternal(f.keys, raw, "order.read")
+		u, err := tokens.VerifyInternal(f.keys, raw, "order.read")
 		if err != nil || u.ID == "" || headers.Get("Traceparent") == "" || headers.Get("X-User") != "" || headers.Get("X-Roles") != "" || headers.Get("X-Permission") != "" {
 			t.Error("missing internal permission, trace or unsafe forwarded headers")
 		}
 		if u.ID == "u-17" && u.Tenant != "local" || u.ID == "entra-alex" && u.Tenant != testkit.Tenant {
 			t.Error("wrong upstream user")
 		}
+		f.lastUser.Store(&u)
 	}
 	mux.HandleFunc("GET /orders/{orderID}", func(w http.ResponseWriter, r *http.Request) {
 		f.rest.Add(1)
@@ -137,6 +140,9 @@ entraGroupRoles:
     'CORP\Order Readers': [OrderReader]
     'tickets': [SupportReader]
     'notes': [NotesReader]
+entraClientRoles:
+  "` + testkit.Tenant + `":
+    "` + testkit.ClientID + `": [OrderReader, SupportReader, NotesReader]
 `
 
 const testOrderPermissions = `version: v1
@@ -216,7 +222,7 @@ func setup(t *testing.T, mode string) *fixture {
 	t.Cleanup(upstream.Close)
 	ports := demokit.DefaultPorts()
 	ports.MCPNotes = upstream.Listener.Addr().String()
-	testkit.Check(t, demokit.Generate(dir, "../../review", ports))
+	testkit.Check(t, demokit.GenerateLegacy(dir, "../../review", ports))
 	order, err := config.ServiceArgs("mcp-notes", []string{"--config=" + filepath.Join(dir, "mcp-notes/mcp-notes.yaml")})
 	testkit.Check(t, err)
 	order.Audience = "order-fulfillment-api"
@@ -637,7 +643,7 @@ func TestAnonymousMCPAppsResourcesAndInstructions(t *testing.T) {
 	ports := demokit.DefaultPorts()
 	ports.MCPNotes = orderUpstream.Listener.Addr().String()
 	ports.MCPProjects = a2uiUpstream.Listener.Addr().String()
-	testkit.Check(t, demokit.Generate(dir, "../../review", ports))
+	testkit.Check(t, demokit.GenerateLegacy(dir, "../../review", ports))
 
 	// Reuse generated mTLS certificates for the two upstreams (mcp-notes & mcp-projects cert SANs).
 	orderCfg, err := config.ServiceArgs("mcp-notes", []string{"--config=" + filepath.Join(dir, "mcp-notes/mcp-notes.yaml")})
@@ -1050,7 +1056,7 @@ func TestRESTMultiParamAndDecoupledTimeout(t *testing.T) {
 	t.Cleanup(upstream.Close)
 	ports := demokit.DefaultPorts()
 	ports.RESTReports = upstream.Listener.Addr().String()
-	testkit.Check(t, demokit.Generate(dir, "../../review", ports))
+	testkit.Check(t, demokit.GenerateLegacy(dir, "../../review", ports))
 
 	repCfg, err := config.ServiceArgs("rest-reports", []string{"--config=" + filepath.Join(dir, "rest-reports/rest-reports.yaml")})
 	testkit.Check(t, err)
@@ -1322,6 +1328,7 @@ func TestMCPResourcePerResourcePermissionAndCacheIsolation(t *testing.T) {
 		name, perm := tc.name, tc.perm
 		srv.AddTool(&mcp.Tool{
 			Name:        name,
+			Description: "Test " + name,
 			InputSchema: map[string]any{"type": "object"},
 			Meta:        mcp.Meta{catalog.MetaKey: perm, catalog.RetryKey: retry.Policy{}},
 		}, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -1355,7 +1362,7 @@ func TestMCPResourcePerResourcePermissionAndCacheIsolation(t *testing.T) {
 
 	ports := demokit.DefaultPorts()
 	ports.MCPNotes = upstream.Listener.Addr().String()
-	testkit.Check(t, demokit.Generate(dir, "../../review", ports))
+	testkit.Check(t, demokit.GenerateLegacy(dir, "../../review", ports))
 
 	notesCfg, err := config.ServiceArgs("mcp-notes", []string{"--config=" + filepath.Join(dir, "mcp-notes/mcp-notes.yaml")})
 	testkit.Check(t, err)
@@ -1376,6 +1383,10 @@ entraGroupRoles:
   "11111111-1111-4111-8111-111111111111":
     readers: [OrderReader]
     admins: [OrderAdmin]
+entraClientRoles:
+  "` + testkit.Tenant + `":
+    "` + testkit.ClientID + `": [OrderAdmin]
+    "` + otherClient + `": [OrderReader]
 services:
   gateway:
     - {caller: ` + demokit.MonitoringDNS + `, action: metrics.read}
@@ -1429,6 +1440,23 @@ services:
 	testkit.Check(t, err)
 	if len(readRes.Contents) != 1 || readRes.Contents[0].Text != "audit:u-admin:admin@test" {
 		t.Fatalf("unexpected admin resource content: %+v", readRes.Contents)
+	}
+
+	// The same admin through a read-only application must not reuse the
+	// privileged handler or its resource permission, even with a known URI.
+	limitedToken := provider.Token(t, map[string]any{
+		"oid": "u-admin", "preferred_username": "admin@test", "groups": []string{"admins"}, "azp": otherClient,
+	})
+	limited := testkit.Session(t, client, entry.URL+"/mcp/orders", limitedToken, "")
+	if limited.InitializeResult().Capabilities.Resources != nil ||
+		!slices.Equal(testkit.Tools(t, limited), []string{"get_order"}) {
+		t.Fatal("read-only client inherited admin visibility")
+	}
+	if _, err := limited.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "ui://orders/audit.html"}); err == nil || resReads.Load() != 1 {
+		t.Fatal("read-only client reached restricted resource")
+	}
+	if _, err := limited.CallTool(t.Context(), &mcp.CallToolParams{Name: "refund_order", Arguments: map[string]any{}}); err == nil {
+		t.Fatal("read-only client reached restricted tool")
 	}
 
 	// A private cache hint belongs to the requesting client, even when two

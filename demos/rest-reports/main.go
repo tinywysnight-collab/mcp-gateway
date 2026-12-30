@@ -93,14 +93,30 @@ func buildServer(guard *gwauth.Guard, cfg settings) (http.Handler, *gwauth.RESTR
 	reg := guard.NewRESTRegistry("1.0.0")
 
 	reg.Handle(gwauth.RESTRoute{
+		Expose:     true,
 		Method:     http.MethodGet,
 		Path:       "/reports",
 		ID:         "list_reports",
+		AuthModes:  []string{gwauth.ModeUser, gwauth.ModeWorkload},
 		Permission: "report.read",
 		Retry:      gwauth.IdempotentGETRetry(3),
 	}, func(w http.ResponseWriter, r *http.Request) {
-		user, _ := gwauth.UserFromContext(r.Context())
+		id, _ := gwauth.IdentityFromContext(r.Context())
 		traceID := gwauth.TraceIDFromContext(r.Context())
+		if id.Mode == gwauth.ModeWorkload {
+			// A job may count reports only for the fixed engineering workspace.
+			// Request parameters cannot widen its scope or select another user.
+			const workspace = "ws-eng"
+			count := 0
+			for _, ws := range knownReports {
+				if ws == workspace {
+					count++
+				}
+			}
+			gwauth.WriteOK(w, traceID, map[string]any{"workspaceId": workspace, "reportCount": count})
+			return
+		}
+		user := id.User
 		guard.Logger().Info("reports listed",
 			"log_type", "event", "event", "report_list",
 			"trace_id", traceID)
@@ -112,6 +128,7 @@ func buildServer(guard *gwauth.Guard, cfg settings) (http.Handler, *gwauth.RESTR
 	})
 
 	reg.Handle(gwauth.RESTRoute{
+		Expose:        true,
 		Method:        http.MethodGet,
 		Path:          "/workspaces/{workspaceID}/reports/{reportID}",
 		ID:            "get_report",

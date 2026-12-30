@@ -361,10 +361,11 @@ func reasonForPreMiddlewareError(status, rpcCode int) string {
 
 // RegisteredTool records a tool registered through MCPRegistry for metadata tests.
 type RegisteredTool struct {
-	Name          string
-	Permission    string
-	ResourceParam string
-	Retry         RetryPolicy
+	ToolGroups, AuthModes []string
+	Name                  string
+	Permission            string
+	ResourceParam         string
+	Retry                 RetryPolicy
 }
 
 // RegisteredResource records an MCP resource registered through MCPRegistry.
@@ -562,7 +563,12 @@ func (r *MCPRegistry) lookupResource(uri string) (registeredResourceEntry, bool)
 func (r *MCPRegistry) Tools() []RegisteredTool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return slices.Clone(r.tools)
+	out := slices.Clone(r.tools)
+	for i := range out {
+		out[i].ToolGroups = slices.Clone(out[i].ToolGroups)
+		out[i].AuthModes = slices.Clone(out[i].AuthModes)
+	}
+	return out
 }
 
 // Resources returns a snapshot of all MCP resources registered through AddResource.
@@ -769,37 +775,37 @@ func (r *MCPRegistry) dispatchTool(
 	spanCtx, span, traceID, spanID := r.guard.StartServerSpan(ctx, verifiedHeaders(peer, hdr), spec.Name)
 	defer span.End()
 
-	caller, polVer, ok := r.guard.CheckCaller(peer, spec.Permission)
+	caller, polVer, mode, ok := r.guard.resolveCaller(peer, spec.Permission)
 	if !ok {
 		rpcErr := &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "forbidden"}
 		dur := finishSpan(span, start, "MCP", spec.Name, "deny", "denied")
 		r.emitAccess(spanCtx, "request denied", accessRecord{
 			traceID: traceID, spanID: spanID, caller: peerCallerSAN(peer),
-			protocol: "MCP", operation: spec.Name, permission: spec.Permission, policyVersion: polVer,
+			protocol: "MCP", operation: spec.Name, permission: spec.Permission, policyVersion: polVer, mode: mode,
 			decision: "deny", outcome: "denied", reason: "caller_denied",
 			httpStatus: http.StatusOK, mcpError: int(rpcErr.Code), durationMS: dur,
 		}, true, true)
 		return nil, rpcErr
 	}
-	if !hasAuthorizationHeader(hdr) {
+	if mode == ModeUser && !hasAuthorizationHeader(hdr) {
 		rpcErr := &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "forbidden"}
 		dur := finishSpan(span, start, "MCP", spec.Name, "deny", "denied")
 		r.emitAccess(spanCtx, "request denied", accessRecord{
 			traceID: traceID, spanID: spanID, caller: caller,
-			protocol: "MCP", operation: spec.Name, permission: spec.Permission, policyVersion: polVer,
+			protocol: "MCP", operation: spec.Name, permission: spec.Permission, policyVersion: polVer, mode: mode,
 			decision: "deny", outcome: "denied", reason: "missing_token",
 			httpStatus: http.StatusOK, mcpError: int(rpcErr.Code), durationMS: dur,
 		}, true, true)
 		return nil, rpcErr
 	}
 
-	user, err := r.guard.VerifyToken(hdr, spec.Permission)
+	user, err := r.guard.verifyPrincipal(hdr, spec.Permission, mode, spec.AuthModes)
 	if err != nil {
 		rpcErr := &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "forbidden"}
 		dur := finishSpan(span, start, "MCP", spec.Name, "deny", "denied")
 		r.emitAccess(spanCtx, "request denied", accessRecord{
 			traceID: traceID, spanID: spanID, caller: caller,
-			protocol: "MCP", operation: spec.Name, permission: spec.Permission, policyVersion: polVer,
+			protocol: "MCP", operation: spec.Name, permission: spec.Permission, policyVersion: polVer, mode: mode,
 			decision: "deny", outcome: "denied", reason: "invalid_scope",
 			httpStatus: http.StatusOK, mcpError: int(rpcErr.Code), durationMS: dur,
 		}, true, true)
@@ -816,7 +822,7 @@ func (r *MCPRegistry) dispatchTool(
 		dur := finishSpan(span, start, "MCP", spec.Name, "deny", "denied")
 		r.emitAccess(spanCtx, "request denied", accessRecord{
 			traceID: traceID, spanID: spanID, caller: caller,
-			protocol: "MCP", operation: spec.Name, permission: spec.Permission, policyVersion: polVer,
+			protocol: "MCP", operation: spec.Name, permission: spec.Permission, policyVersion: polVer, mode: mode,
 			tenantID: user.Tenant, userID: user.ID, username: user.Username,
 			decision: "deny", outcome: "denied", reason: "invalid_resource",
 			httpStatus: http.StatusOK, mcpError: int(rpcErr.Code), durationMS: dur,
@@ -828,7 +834,7 @@ func (r *MCPRegistry) dispatchTool(
 		dur := finishSpan(span, start, "MCP", spec.Name, "deny", "denied")
 		r.emitAccess(spanCtx, "request denied", accessRecord{
 			traceID: traceID, spanID: spanID, caller: caller,
-			protocol: "MCP", operation: spec.Name, permission: spec.Permission, policyVersion: polVer,
+			protocol: "MCP", operation: spec.Name, permission: spec.Permission, policyVersion: polVer, mode: mode,
 			tenantID: user.Tenant, userID: user.ID, username: user.Username,
 			decision: "deny", outcome: "denied", reason: "unregistered_handler",
 			httpStatus: http.StatusOK, mcpError: int(rpcErr.Code), durationMS: dur,
@@ -837,12 +843,9 @@ func (r *MCPRegistry) dispatchTool(
 	}
 	logResType, logResID := sanitizeLogResource(spec.ResourceParam, resourceID)
 
-	callCtx := context.WithValue(spanCtx, userCtxKey{}, user)
+	callCtx := withPrincipal(spanCtx, caller, mode, user, hdr)
 	callCtx = context.WithValue(callCtx, traceIDCtxKey{}, traceID)
 	callCtx = context.WithValue(callCtx, spanIDCtxKey{}, spanID)
-	if rawTok := bearerToken(hdr); rawTok != "" {
-		callCtx = context.WithValue(callCtx, tokenCtxKey{}, rawTok)
-	}
 	if resourceID != "" {
 		callCtx = context.WithValue(callCtx, resourceIDCtxKey{}, resourceID)
 	}
@@ -876,7 +879,7 @@ func (r *MCPRegistry) dispatchTool(
 	dur := finishSpan(span, start, "MCP", spec.Name, "allow", outcome)
 	r.emitAccess(callCtx, "request completed", accessRecord{
 		traceID: traceID, spanID: spanID, caller: caller,
-		protocol: "MCP", operation: spec.Name, permission: spec.Permission, policyVersion: polVer,
+		protocol: "MCP", operation: spec.Name, permission: spec.Permission, policyVersion: polVer, mode: mode,
 		resourceType: logResType, resourceID: logResID,
 		tenantID: user.Tenant, userID: user.ID, username: user.Username,
 		decision: "allow", outcome: outcome, reason: reason,
@@ -1048,6 +1051,22 @@ func (r *MCPRegistry) AddTool(
 	resourceParam string,
 	handler func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error),
 ) {
+	r.AddToolWithOptions(srv, tool, permission, resourceParam, ToolOptions{}, handler)
+}
+
+// ToolOptions binds publication and supported caller modes at registration.
+// No groups means private. The default mode is user.
+type ToolOptions struct {
+	Groups    []string
+	AuthModes []string
+}
+
+// AddToolWithOptions registers and authorizes a tool using the same metadata
+// published by tools/list. Use IdentityFromContext in dual-mode handlers.
+func (r *MCPRegistry) AddToolWithOptions(
+	srv *mcp.Server, tool *mcp.Tool, permission, resourceParam string, opts ToolOptions,
+	handler func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error),
+) {
 	r.bindServer(srv)
 	if tool == nil || handler == nil {
 		panic("gwauth: AddTool requires non-nil tool and handler")
@@ -1069,9 +1088,28 @@ func (r *MCPRegistry) AddTool(
 	}
 	meta[r.guard.PermissionMetaKey()] = permission
 	meta[r.guard.RetryMetaKey()] = map[string]any{"allowed": false, "maxRetries": 0}
+	modes := checkedModes(opts.AuthModes)
+	groups := append([]string{}, opts.Groups...)
+	slices.Sort(groups)
+	for i, group := range groups {
+		if !validPolicyName(group) || strings.ContainsAny(group, "/?#%\\") || group == "." || group == ".." || (i > 0 && groups[i-1] == group) {
+			panic("gwauth: invalid or duplicate MCP group")
+		}
+	}
+	if len(groups) != 0 && !slices.Contains(modes, ModeUser) {
+		panic("gwauth: workload-only tools must be private")
+	}
+	prefix := r.guard.metaPrefix + "/"
+	meta[prefix+"toolGroups"] = slices.Clone(groups)
+	meta[prefix+"authModes"] = slices.Clone(modes)
+	delete(meta, prefix+"resourceParam")
+	if resourceParam != "" {
+		meta[prefix+"resourceParam"] = resourceParam
+	}
 	t.Meta = meta
 
 	spec := RegisteredTool{
+		ToolGroups: groups, AuthModes: modes,
 		Name:          t.Name,
 		Permission:    permission,
 		ResourceParam: resourceParam,

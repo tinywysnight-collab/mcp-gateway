@@ -654,6 +654,13 @@ func (b *OAuthBroker) Callback(q url.Values, cookie string) (string, error) {
 	return appendQuery(st.RedirectURI, vals)
 }
 
+func (u User) brokerClient(hash string) User {
+	u.AuthSource = SourceBroker
+	u.ClientID = "mcp-" + hash
+	u.ConfidentialClient = false
+	return u
+}
+
 // Authenticate accepts existing direct Entra clients. Broker tokens only work
 // on the MCP resource that was approved, even if the user has other roles.
 func (b *OAuthBroker) Authenticate(ctx context.Context, raw, path string) (User, error) {
@@ -677,8 +684,7 @@ func (b *OAuthBroker) Authenticate(ctx context.Context, raw, path string) (User,
 	if !b.now().Before(user.Expires) {
 		return User{}, ErrToken
 	}
-	user.ClientID = "mcp-" + at.ClientHash
-	return user, nil
+	return user.brokerClient(at.ClientHash), nil
 }
 
 func (b *OAuthBroker) Token(ctx context.Context, form url.Values) (TokenResponse, User, error) {
@@ -754,6 +760,5 @@ func (b *OAuthBroker) Token(ctx context.Context, form url.Values) (TokenResponse
 			return fail("server_error")
 		}
 	}
-	user.ClientID = "mcp-" + hash
-	return tok, user, nil
+	return tok, user.brokerClient(hash), nil
 }

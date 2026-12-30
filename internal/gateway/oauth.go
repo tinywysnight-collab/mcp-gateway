@@ -343,7 +343,7 @@ func (g *Gateway) token(w http.ResponseWriter, r *http.Request, a *telemetry.Acc
 		return
 	}
 	a.TenantID, a.UserID, a.Username, a.ClientID = user.Tenant, user.ID, user.Name, user.ClientID
-	a.Caller = user.ClientID
+	a.Caller, a.AuthSource = user.ClientID, user.AuthSource
 	a.Decision = "allow"
 	writeOAuthJSON(w, 200, tok)
 }

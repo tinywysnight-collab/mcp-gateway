@@ -22,9 +22,9 @@ import (
 	"example.com/mcp-gateway/internal/catalog"
 	"example.com/mcp-gateway/internal/config"
 	"example.com/mcp-gateway/internal/demokit"
-	"example.com/mcp-gateway/internal/retry"
 	"example.com/mcp-gateway/internal/jwtkeys"
 	"example.com/mcp-gateway/internal/policy"
+	"example.com/mcp-gateway/internal/retry"
 	"example.com/mcp-gateway/internal/testkit"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -97,7 +97,7 @@ func setupPerfGateway(tb testing.TB, toolCount, pageSize int, perToolPerm bool) 
 
 	ports := demokit.DefaultPorts()
 	ports.MCPNotes = upstream.Listener.Addr().String()
-	mustTB(tb, demokit.Generate(dir, "../../review", ports))
+	mustTB(tb, demokit.GenerateLegacy(dir, "../../review", ports))
 
 	notesCfg, err := config.ServiceArgs("mcp-notes", []string{"--config=" + filepath.Join(dir, "mcp-notes/mcp-notes.yaml")})
 	mustTB(tb, err)
@@ -509,7 +509,7 @@ func TestMCPStatelessSessionReuseConcurrentIsolationAndRecovery(t *testing.T) {
 
 	ports := demokit.DefaultPorts()
 	ports.MCPNotes = upstream.Listener.Addr().String()
-	mustTB(t, demokit.Generate(dir, "../../review", ports))
+	mustTB(t, demokit.GenerateLegacy(dir, "../../review", ports))
 
 	notesCfg, err := config.ServiceArgs("mcp-notes", []string{"--config=" + filepath.Join(dir, "mcp-notes/mcp-notes.yaml")})
 	mustTB(t, err)
@@ -524,7 +524,14 @@ func TestMCPStatelessSessionReuseConcurrentIsolationAndRecovery(t *testing.T) {
 
 	provider := testkit.NewProvider(t)
 	permFile := filepath.Join(dir, "gateway/permissions.yaml")
-	testkit.Write(t, permFile, append(testkit.Read(t, permFile), "\nentraGroupRoles:\n  \"11111111-1111-4111-8111-111111111111\":\n    'CORP\\Order Readers': [NotesReader]\n"...))
+	testkit.Write(t, permFile, append(testkit.Read(t, permFile), (`
+entraGroupRoles:
+  "`+testkit.Tenant+`":
+    'CORP\Order Readers': [NotesReader]
+entraClientRoles:
+  "`+testkit.Tenant+`":
+    "`+testkit.ClientID+`": [NotesReader]
+`)...))
 	routesYAML := "version: v1\nservices:\n  mcp-notes:\n    address: " + ports.MCPNotes + "\n    mcp: /mcp\nroutes:\n  - tool: get_order\n    resourceParam: orderID\n    target: mcp-notes\n    permission: note.read\ntoolGroups:\n  orders: [get_order]\n"
 	testkit.Write(t, filepath.Join(dir, "gateway/routes.yaml"), []byte(routesYAML))
 

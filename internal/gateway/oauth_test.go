@@ -31,7 +31,7 @@ func TestGatewayEntraOAuthBrokerEndToEnd(t *testing.T) {
 
 func exerciseBroker(t *testing.T, direct bool, path string) {
 	dir := t.TempDir()
-	testkit.Check(t, demokit.Generate(dir, "../../review", demokit.DefaultPorts()))
+	testkit.Check(t, demokit.GenerateLegacy(dir, "../../review", demokit.DefaultPorts()))
 	// Add Entra group mapping to permissions.yaml.
 	permPath := filepath.Join(dir, "gateway", "permissions.yaml")
 	permRaw := testkit.Read(t, permPath)
@@ -68,7 +68,7 @@ func exerciseBroker(t *testing.T, direct bool, path string) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"access_token": p.Token(t, nil),
+			"access_token": p.Token(t, map[string]any{"azp": testkit.Application, "groups": []string{"notes"}}),
 			"token_type":   "Bearer",
 			"expires_in":   3600,
 		})
@@ -276,6 +276,12 @@ func exerciseBroker(t *testing.T, direct bool, path string) {
 	if _, err := sess.ListTools(t.Context(), nil); err != nil {
 		t.Fatalf("MCP session with brokered Entra token failed: %v", err)
 	}
+	// This policy has no direct client map. Even the broker's own Entra
+	// client ID on a raw token cannot select the authenticated ticket path.
+	for _, id := range []string{testkit.Application, testkit.ClientID} {
+		raw := p.Token(t, map[string]any{"azp": id, "groups": []string{"notes"}})
+		testkit.Request(t, client, "POST", srv.URL+path, raw, nil, http.StatusForbidden)
+	}
 	for _, other := range []string{"/mcp/all", "/mcp/orders", "/mcp/support"} {
 		if other != path {
 			testkit.Request(t, client, "POST", srv.URL+other, tok.AccessToken, nil, http.StatusUnauthorized)
@@ -284,6 +290,9 @@ func exerciseBroker(t *testing.T, direct bool, path string) {
 
 	// 5. Verify no sensitive values leaked into structured logs.
 	logged := logs.String()
+	if !strings.Contains(logged, `"auth_source":"broker"`) || !strings.Contains(logged, `"auth_source":"entra_direct"`) {
+		t.Fatal("audit did not distinguish broker and direct entry")
+	}
 	for _, secret := range []string{secretMarker, keyMarker, verifierMarker, tok.AccessToken, "entra-code-ok", "sensitive-provider-reason"} {
 		if strings.Contains(logged, secret) {
 			t.Fatal("sensitive value leaked into Gateway logs")
@@ -329,7 +338,7 @@ func submitDynamicConsent(t *testing.T, client *http.Client, authURL, issuer str
 
 func TestLocalModeDisablesEntraOAuthEndpoints(t *testing.T) {
 	dir := t.TempDir()
-	testkit.Check(t, demokit.Generate(dir, "../../review", demokit.DefaultPorts()))
+	testkit.Check(t, demokit.GenerateLegacy(dir, "../../review", demokit.DefaultPorts()))
 	t.Setenv(config.LocalAuthEnvVar, config.LocalAuthDevValue)
 	cfg, err := config.GatewayArgs([]string{"--auth-mode=local", "--config=" + filepath.Join(dir, "gateway", "gateway.yaml")})
 	testkit.Check(t, err)
@@ -369,7 +378,7 @@ func TestOAuthConcurrentBrowserFlows(t *testing.T) {
 		}
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
-			testkit.Check(t, demokit.Generate(dir, "../../review", demokit.DefaultPorts()))
+			testkit.Check(t, demokit.GenerateLegacy(dir, "../../review", demokit.DefaultPorts()))
 			permPath := filepath.Join(dir, "gateway", "permissions.yaml")
 			permRaw := append(testkit.Read(t, permPath), []byte("\nentraGroupRoles:\n  \""+testkit.Tenant+"\":\n    notes: [NotesReader]\n    projects: [ProjectsReader]\n")...)
 			testkit.Write(t, permPath, permRaw)

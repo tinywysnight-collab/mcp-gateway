@@ -8,7 +8,7 @@ tls:
   dns: mcp-notes.business.svc.cluster.local
   companyDNS: mcp-notes.internal.company.com
 issuer: https://gateway.example.com/internal
-audience: mcp-notes-api
+audience: business-internal-api
 verify:
   publicKey: /etc/jwt/internal.pem
   kid: internal-1

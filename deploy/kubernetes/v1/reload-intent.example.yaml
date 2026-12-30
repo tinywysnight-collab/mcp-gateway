@@ -10,12 +10,12 @@ metadata:
     monitoring.example.com/revision: v12
     monitoring.example.com/urgency: urgent
 ---
-# External Secrets example. Only the Gateway consumes mcp/gateway/routes.
+# Only the Gateway reads the approved metadata set from settings.yaml.
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: mcp-business-routes
   namespace: observability
   labels:
-    monitoring.example.com/revision: routes-17
+    monitoring.example.com/revision: approved-41f57efc155ac179d129e449a0b53229
     monitoring.example.com/urgency: normal

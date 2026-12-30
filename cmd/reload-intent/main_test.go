@@ -136,3 +136,33 @@ func TestApprovedPublicRotations(t *testing.T) {
 		}
 	}
 }
+
+func TestPublicApprovalRevision(t *testing.T) {
+	o := options{scope: "routes"}
+	b := testkit.Read(t, "../../deploy/kubernetes/v1/local/gateway-settings.yaml")
+	rev, err := o.revision(b)
+	testkit.Check(t, err)
+	if !strings.HasPrefix(rev, "approved-") {
+		t.Fatal("missing approval revision")
+	}
+	entra, err := o.revision(testkit.Read(t, "../../deploy/kubernetes/v1/entra/gateway-settings.yaml"))
+	testkit.Check(t, err)
+	if rev != entra {
+		t.Fatal("login configuration affected approval revision")
+	}
+	without := strings.Replace(string(b), "approvedDigest: sha256:", "# approvedDigest: sha256:", 1)
+	changed, err := o.revision([]byte(without))
+	testkit.Check(t, err)
+	if changed == rev {
+		t.Fatal("withdrawal invisible to operator")
+	}
+	for _, target := range []string{
+		"protocols: [rest], approvedDigest: invalid",
+		"protocols: [mcp], anonymous: true, audience: private",
+		"protocols: [rest, null]",
+	} {
+		if _, err := o.revision([]byte("targets: {orders: {" + target + "}}")); err == nil {
+			t.Fatalf("invalid approval produced revision: %s", target)
+		}
+	}
+}

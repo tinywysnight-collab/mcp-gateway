@@ -88,7 +88,7 @@ func TestCircuitBreakerQuarantineAndMultiHopE2E(t *testing.T) {
 	t.Run("quarantine_and_multihop_mcp_to_rest", func(t *testing.T) {
 		dir := t.TempDir()
 		ports := temporaryPorts(t)
-		testkit.Check(t, demokit.Generate(dir, "../review", ports))
+		testkit.Check(t, demokit.GenerateLegacy(dir, "../review", ports))
 
 		// Shared audience domain between custom MCP server (mcp-notes slot) and REST server (rest-reports slot).
 		const sharedAud = "business-internal-api"

@@ -28,10 +28,21 @@ func TestEntraClaimsAndRotation(t *testing.T) {
 	}
 	raw := p.Token(t, nil)
 	u, err := e.Authenticate(ctx, raw)
-	if err != nil || u.ID != "entra-alex" || u.ClientID != "portal" || u.Tenant != cfg.Tenant || len(u.Groups) != 2 {
+	if err != nil || u.ID != "entra-alex" || u.ClientID != testkit.ClientID || u.Tenant != cfg.Tenant || len(u.Groups) != 2 ||
+		u.AuthSource != SourceEntraDirect || !u.ConfidentialClient {
 		t.Fatal("valid credential failed", err)
 	}
+	for _, tc := range []struct {
+		method       any
+		confidential bool
+	}{{"1", true}, {"2", true}, {nil, false}, {"0", false}, {"3", false}, {" 1", false}} {
+		u, err := e.Authenticate(ctx, p.Token(t, map[string]any{"azpacr": tc.method}))
+		if err != nil || u.ConfidentialClient != tc.confidential || u.AuthSource != SourceEntraDirect {
+			t.Fatalf("client auth method %v: %v", tc.method, err)
+		}
+	}
 	for _, bad := range []map[string]any{
+		{"azp": []string{testkit.ClientID}}, {"azpacr": 1},
 		{"iss": "other"}, {"tid": "other"}, {"aud": "other"}, {"aud": []string{"other", testkit.Application}},
 		{"ver": "1.0"}, {"iat": nil}, {"exp": nil}, {"oid": nil}, {"oid": " "}, {"idtyp": "app"}, {"scp": nil, "roles": []string{"Admin"}}, {"scp": ""},
 		{"exp": time.Now().Unix()}, {"iat": time.Now().Unix() + 60}, {"nbf": time.Now().Unix() + 60},

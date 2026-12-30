@@ -88,11 +88,19 @@ printf 'Release directory: %s\n' "$REL"
 | tracing/ 下的示例 | 核对追踪域名、证书、保留期、资源和 Grafana 标签 |
 
 > 目录与地址
-> 路由以仓库中的 review/routes.yaml 为模板。服务地址、证书和监控服务名要一致。替换团队约定的 com.example 元数据前缀时，Gateway 与服务要一起更新并重新构建。
+> Gateway settings 以 [四服务审批配置](../../../review/gateway-targets.yaml) 为模板。服务地址、证书和监控服务名要一致。替换团队约定的 com.example 元数据前缀时，Gateway 与服务要一起更新并重新构建。
+
+在能访问服务并读取 Gateway 证书文件的环境中，从仓库根目录运行 `go run ./cmd/review-metadata --auth-mode=entra --config=FILE`。审查实际方法、工具组、权限、重试和身份模式后，逐个更新 `targets.<name>.approvedDigest`。禁止自动批准。缺失或不匹配会撤下对应服务。详见[发布与迁移](../../../docs/Routes-and-Permissions.html#approval)。
+
+更新已挂载的 settings ConfigMap 可热加载审批。Kustomize 也可能生成新名称并滚动更新 Gateway。其他设置改动需要重启。默认清单无需路由 Secret。执行 `go run ./cmd/reload-intent --scope routes --file deploy/kubernetes/v1/entra/gateway-settings.yaml` 可生成路由审批的监控目标。请换成实际部署的配置文件。
+
+四个服务显式共享 `business-internal-api`。需要隔离时，同时覆盖 Gateway 对应目标和接收端的受众。示例仅额外允许带 `app.kubernetes.io/name: report-job` 标签的 Pod 访问报表服务的 HTTPS 端口。该任务应单独持有 `report-job.business.svc.cluster.local` 客户端证书和私钥。清单不创建任务或签发任务密钥。未启用时可移除该授权和网络策略。
 
 ## 03 配置用户身份与权限
 
 两种模式都使用 `permissions.yaml` 定义角色和服务间授权。以 `permissions.example.yaml` 为模板，保留各接收方的 `catalog.read`、业务权限和 Gateway 独立的 `metrics.read` 授权。按下列两条路径选择一条。
+
+服务调用方、AD 组和直连应用都可写单个 `action`、引用 `roles: [NotesReader]`，也可同时填写，权限取并集。组和应用仍可简写为 `[NotesReader]`。角色只包含业务权限。请先升级所有读取器，再发布新写法。回滚程序前，先用新版本号恢复兼容策略。
 
 ### Local · 本地账号
 
@@ -109,19 +117,26 @@ printf 'Release directory: %s\n' "$REL"
 ```yaml
 entraGroupRoles:
   "11111111-1111-4111-8111-111111111111":
-    'CORP\NotesReaders': [NotesReader]
+    'CORP\NotesReaders': {roles: [NotesReader]}
     'CORP\ProjectsReaders': [ProjectsReader]
-    'CORP\ProfileReaders': [ProfileReader]
+    'CORP\ProfileReaders': {action: profile.read}
     'CORP\ReportsReaders': [ReportsReader]
+entraClientRoles:
+  "11111111-1111-4111-8111-111111111111":
+    "33333333-3333-4333-8333-333333333333": {roles: [NotesReader, ProfileReader]}
+    "44444444-4444-4444-8444-444444444444": {action: report.read, roles: [ProjectsReader]}
 ```
 
-示例值必须替换。租户键与配置中的 `tenant` 一致。组键逐字匹配已验签令牌中的 `groups`。如果租户发出组对象 ID，就使用对应 ID。多个匹配角色的权限取并集。
+示例值必须替换。租户键与配置中的 `tenant` 一致。组键逐字匹配已验签令牌中的 `groups`。如果租户发出组对象 ID，就使用对应 ID。先合并员工各组直接授予的权限与角色权限。直连时再与应用的权限取交集。
+
+企业 Agent 自行完成委托登录。将应用的客户端 ID（`azp`）配置在同一租户的 `entraClientRoles` 下。应用凭据由 Agent 保管。Gateway 接受签名令牌中字符串类型的 `azpacr` 值 `1`（密钥）或 `2`（证书）。先升级服务侧读取器，再暂停直连流量，更新 Gateway 和共享策略，逐副本核验版本和两种应用的实际权限。回滚到不限制应用的版本时，保持直连入口关闭。见[配置和迁移示例](../../../docs/Routes-and-Permissions.html)。
 
 | 条件 | 预期行为 |
 | --- | --- |
-| 空组、缺组、组超限或没有匹配 | 不授予相应角色，首版不补查 Active Directory |
-| 已配置租户对应的映射为 {} | 撤销这个租户的全部组映射 |
-| 缺少配置租户的键 | 首次启动失败，热更新时保留上次有效版本 |
+| 空组、缺组、组超限或没有匹配 | 不授予相应权限，首版不补查 Active Directory |
+| `entraGroupRoles` 对应租户映射为 `{}` | 撤销这个租户的全部组映射 |
+| `entraGroupRoles` 缺少配置租户的键 | 首次启动失败，热更新时保留上次有效版本 |
+| `entraClientRoles` 缺失、没有此租户或未登记此应用 | 受保护的直连请求返回 403。有效 Broker 票据仍遵循原有组权限和资源绑定 |
 
 > 认证隔离
 > Entra 不挂载本地账号和本地签名密钥，登录路径返回 404。用真实测试用户验收时，使用已映射的 Entra 组并通过 `permissions` 声明验证访问范围与资源归属。
@@ -139,7 +154,7 @@ entraGroupRoles:
 | NAME-tls-cert、NAME-tls-key | tls.crt、tls.key | 各自的工作负载 |
 | enterprise-ca | ca.crt | 五个工作负载 |
 | gateway-permissions | permissions.yaml | 五个工作负载 |
-| gateway-routes | routes.yaml | 仅 Gateway |
+| gateway-settings（ConfigMap） | settings.yaml | 仅 Gateway |
 | gateway-internal-signing | internal.key | 仅 Gateway |
 | internal-jwt-public | internal.pem | 四个示例服务 |
 | gateway-users | users.yaml | 本地模式和 trial 的 Gateway |
@@ -155,7 +170,7 @@ entraGroupRoles:
 本地令牌和内部令牌分别使用独立的非对称签名密钥（支持 `ES256` 默认推荐、`EdDSA` 或至少 2048 位 `RS256`）。签名私钥使用未加密的 PKCS #8 PEM 文件，存入受保护的 Secret。Gateway 本地令牌重叠轮换使用 JWKS JSON（单密钥 PEM 仅放单把公钥）；`pkg/gwauth` 接收方同时支持 JWKS JSON 与多块 `PUBLIC KEY` PEM 热轮换（将多块 PEM 缩回单把公钥前，确保 `verify.kid` 为空或已更新为保留公钥的 `kid`），禁止复用 TLS 私钥。
 
 > 确认数据来源
-> 以第 2 节的 routes.yaml 和第 3 节的 permissions.yaml 为准。发布前核对 external-secrets/ 中每个 remoteRef.key。不要将真实口令、令牌或私钥写入发布目录。
+> 以第 2 节的目标设置及审批摘要 和第 3 节的 permissions.yaml 为准。发布前核对 external-secrets/ 中每个 remoteRef.key。不要将真实口令、令牌或私钥写入发布目录。
 
 ## 05 为 Tempo 准备 S3 和身份
 
@@ -342,7 +357,7 @@ unset TOKEN
 
 示例用户 Alex 读取 `ws-eng/reports/RPT-101` 和 `ws-ops/reports/RPT-202` 分别得到 200 和 403。以上命令只读工具列表第一页。用模型上下文协议（MCP）客户端沿 nextCursor 读完所有页，分别核对 `/mcp/notes`、`/mcp/projects` 和 `/mcp/workspace`。
 
-Alex 在 workspace 看到 `get_note`、`list_notes`、`get_project`、`list_projects`。Sam 只看到项目相关工具，直接调用 `get_note` 应收到未知工具错误，且 `mcp-notes` 没有新增业务请求。
+本地模式下 Alex 在 workspace 看到 `get_note`、`list_notes`、`get_project`、`get_project_metrics`、`list_projects`。Sam 只看到项目相关工具，直接调用 `get_note` 应收到未知工具错误，且 `mcp-notes` 没有新增业务请求。直连 Entra 时，使用上面第一个应用验证笔记和个人资料，用第二个应用验证项目和报表。即使员工拥有全部四个角色，应用也只能访问各自获准的部分。
 
 ## 09 确认指标和日志
 
