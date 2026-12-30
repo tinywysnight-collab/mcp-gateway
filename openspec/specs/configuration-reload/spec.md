@@ -19,7 +19,7 @@ The same Gateway build SHALL support `--auth-mode=local` and `--auth-mode=entra`
 - **THEN** startup fails before any listener serves traffic and the error identifies the setting without exposing secrets
 
 ### Requirement: Separate configuration by reader
-The Gateway team SHALL own route and access policy files. Workloads SHALL use read-only directory mounts without `subPath` and distinct TLS credentials per process. Only the Gateway SHALL mount routes, the internal signing key and optional Entra OAuth secrets; only a local Gateway SHALL mount local accounts and the local signing key. Split edge Ingress deployments SHALL isolate API paths from login and OAuth paths without exposing `/metrics`.
+The Gateway team SHALL own approvals, legacy routes and access policy. Workloads SHALL use distinct TLS credentials and read-only directory mounts without `subPath`. Only the Gateway SHALL mount target settings, legacy routes, the internal signing key and optional Entra OAuth secrets. Only local Gateways SHALL mount local accounts and their signing key. Split ingress SHALL isolate API paths from login and OAuth paths and never expose `/metrics`.
 
 #### Scenario: Inspect the service mounts and edge isolation
 - **WHEN** an operator inspects an Orders pod and an optional split-ingress edge deployment
@@ -55,7 +55,7 @@ Local and internal token verifiers SHALL load and refresh trusted public keys fr
 - **AND** a failed update preserves the last valid key set and records a safe event
 
 ### Requirement: Apply access changes per pod
-The Gateway SHALL reload routes and permissions, including Entra group mappings in Entra mode. It SHALL reload accounts only in local mode. Receiving services SHALL reload permissions. Each pod SHALL use its latest valid rules on the next request even on an existing connection and report the version it loaded.
+The Gateway SHALL reload routes and permissions, including Entra group mappings and direct client limits in Entra mode. It SHALL reload accounts only in local mode. Receiving services SHALL reload permissions. Each pod SHALL use its latest valid rules on the next request even on an existing connection and report the version it loaded.
 
 #### Scenario: E07 Observe local revocation on every replica
 - **WHEN** an operator separately removes a group member, revokes a role and disables an account
@@ -65,7 +65,7 @@ The Gateway SHALL reload routes and permissions, including Entra group mappings 
 #### Scenario: Load one policy format in both modes and at receivers
 - **WHEN** `permissions.yaml` has valid roles and service rules but omits `entraGroupRoles` or the configured tenant key
 - **THEN** the local Gateway and receiving services can start, while the Entra Gateway rejects the policy at startup or keeps its last valid version on reload
-- **AND** all readers validate any mapping supplied, but only the Entra Gateway derives roles from it
+- **AND** all readers validate any mapping supplied, but only the Entra Gateway derives user and application permissions from these bindings
 
 #### Scenario: E16 Reload Entra group mappings and grants together
 - **WHEN** a new `permissions.yaml` changes `entraGroupRoles` and local role grants
@@ -138,7 +138,7 @@ Each Gateway and participating receiver SHALL report the revision it actually us
 - **AND** a process with invalid required settings still fails startup and cannot claim a successful load
 
 #### Scenario: Apply only the changed component
-- **WHEN** a running Gateway publishes new routes while its policy stays unchanged
+- **WHEN** a running Gateway reloads a changed approval set or legacy route file while its policy stays unchanged
 - **THEN** the routes revision and application time change together, the origin becomes `reload` and exactly one successful reload is counted
 - **AND** the policy revision, application time and reload counts stay unchanged even if it was checked again
 
@@ -168,7 +168,7 @@ A completed check SHALL advance the last check time. Only a validated change aft
 - **AND** a failed fetch cannot extend the lifetime of the trusted keys
 
 ### Requirement: Use safe comparable release identities
-A comparable revision SHALL identify the validated input for the intended reader. Versioned files SHALL use approved release IDs. TLS and verification key identities SHALL be based only on public material. Readers without a safe comparison SHALL expose check health without claiming that a release is applied. An unsafe identifier SHALL NOT change configuration validation or access decisions.
+A revision SHALL identify validated input for its reader. Versioned files SHALL use approved release IDs. The derived routes revision SHALL cover only target names and approved digests. It does not attest to catalog availability. TLS and verification key revisions SHALL use only public material. Readers without a safe comparison SHALL report check health without claiming activation. An unsafe identifier SHALL NOT affect validation or access decisions.
 
 #### Scenario: Compare shared policy across services
 - **WHEN** two services use different rule sections of the same published policy
@@ -179,3 +179,56 @@ A comparable revision SHALL identify the validated input for the intended reader
 - **WHEN** only the trusted certificate authorities change or an overlapping verification key set loses a retired key
 - **THEN** the corresponding public revision changes after validation even if the leaf certificate or the remaining key stays the same
 - **AND** no identifier is derived from private keys, password hashes, OAuth secrets or state keys
+
+### Requirement: Validate and reload client role limits
+Every shared policy reader SHALL accept an optional `entraClientRoles` map from exact tenant to application client ID to business role names. Only an Entra Gateway SHALL enforce it. Missing mappings grant no direct access. Each request SHALL use one published policy version for the user, client and effective permissions.
+
+#### Scenario: Reject malformed application grants
+- **WHEN** a client map contains an invalid tenant key, a null tenant map, a malformed client ID, an empty or null role list, a wildcard or an unknown role
+- **THEN** the Gateway and strict service readers reject startup or preserve the last valid version on reload
+- **AND** a valid client map never changes the receiving service's own caller rules
+
+#### Scenario: Remove or narrow access with existing credentials
+- **WHEN** a replica reloads a policy that removes a client role, removes a client, sets the tenant map to `{}` or omits the client section
+- **THEN** the next direct request on an existing connection uses the new limit even with an old bearer token
+- **AND** a removed client loses all direct access, regardless of the user's remaining group grants or a previously cached view
+- **AND** other clients and the broker continue to use their own applicable rules
+
+### Requirement: Accept individual and grouped permission bindings
+Every reader SHALL accept an exact `action`, a nonempty list of known `roles`, or both on a `services` caller rule and in a tenant's `entraGroupRoles` and `entraClientRoles` values. A role list alone in either tenant map SHALL remain shorthand for a binding containing only `roles`. Each binding grants the union of the named action and all referenced permissions. Only an explicit caller action can name a reserved system permission.
+
+#### Scenario: Read old and new entries together
+- **WHEN** a policy includes a single-action caller rule, a caller with roles, an AD group with a direct action and a client with a bare role list
+- **THEN** all readers accept it and repeated permissions have the same effect as one grant
+- **AND** no reader treats a bare list as direct actions or grants rights based on an unreferenced role
+
+#### Scenario: Reject invalid bindings before publication
+- **WHEN** any binding is empty, contains an unknown field, supplies a malformed action, supplies a null or empty role list or references an unknown role
+- **THEN** every reader refuses startup or keeps the prior version and decisions on reload, including for unrelated services and tenants
+- **AND** a null caller entry or a null item in a role definition is invalid, even beside a valid permission
+- **AND** a direct user or client action of `catalog.read`, `metrics.read` or `auth.login` fails the same way
+
+#### Scenario: Withdraw a shared role
+- **WHEN** a reader reloads a policy setting a role's definition to `[]`
+- **THEN** that role contributes no permissions at any reference on that reader, while independent grants in the binding remain active
+
+### Requirement: Discover targets from trusted settings
+When no route file is configured the Gateway SHALL use its own target settings for discovery. Each target declares supported protocols, optional connection and path overrides and a review digest. Missing approval grants no access. A file-based Gateway SHALL keep its existing route checks. A configuration MUST NOT mix the two publication models.
+
+#### Scenario: Register a typical service
+- **WHEN** settings declare a target in the business namespace with REST or MCP
+- **THEN** the defaults use the service DNS name on port 8443 and only the selected paths at `/openapi.json` and `/mcp`
+- **AND** invalid destinations, paths, protocols or malformed approval digests fail validation
+
+#### Scenario: Update approvals
+- **WHEN** an operator replaces approved digests in an otherwise unchanged settings file
+- **THEN** the Gateway can apply the validated approvals without restarting, including a withdrawal
+- **AND** an invalid settings replacement retains the prior approvals
+
+### Requirement: Resolve a single trusted internal audience
+A protected target SHALL use an explicit audience override ahead of the shared internal audience. The Gateway MUST NOT derive the audience from service metadata or a request. Anonymous targets SHALL receive no user token. Receivers SHALL continue to check the exact single audience.
+
+#### Scenario: Share a trust boundary
+- **WHEN** a deployed group shares an audience but a separate target overrides it
+- **THEN** the shared receivers can verify a forwarded user token and the separate target rejects it
+- **AND** forwarding preserves the user, effective grants and expiry without exchanging the token

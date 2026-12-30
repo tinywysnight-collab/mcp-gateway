@@ -15,7 +15,7 @@ The four starter demos SHALL use synthetic records keyed by verified `(tid, sub)
 - **THEN** Alex can read only Alex's owned notes (`N-101`), projects (`PRJ-01`), and reports (`ws-eng` / `RPT-101`), while Sam can read only Sam's owned projects (`PRJ-02`) and reports (`ws-ops` / `RPT-202`) and is denied access to `mcp-notes` (`N-202`)
 
 ### Requirement: Provide two standalone MCP HTTP server guides
-The repository SHALL include two zero-SDK MCP-only HTTP servers (`demos/mcp-notes` and `demos/mcp-projects`) wired into Gateway routes, permissions, and demo setup. Each server SHALL import zero Gateway packages, verify mTLS and internal JWT `permissions`, continue W3C traces as OpenTelemetry child spans, and include standalone metadata tests.
+The repository SHALL include two standalone MCP-only HTTP servers (`demos/mcp-notes` and `demos/mcp-projects`) wired into Gateway routes, permissions, and demo setup. Each server SHALL NOT import any Gateway `internal/` package. It SHALL verify mTLS, check internal JWT `permissions` on user requests, continue W3C traces as OpenTelemetry child spans, and include standalone metadata tests.
 
 #### Scenario: Aggregate and filter tools across two standalone MCP HTTP servers
 - **WHEN** an authenticated user connects to the Gateway's `notes`, `projects`, and aggregated `workspace` MCP tool groups
@@ -24,10 +24,10 @@ The repository SHALL include two zero-SDK MCP-only HTTP servers (`demos/mcp-note
 
 #### Scenario: Verify metadata and user identity on each standalone MCP server
 - **WHEN** local independent metadata tests run for `mcp-notes` and `mcp-projects`
-- **THEN** each server's published `tools/list` matches its registered handlers, permissions, and retry policies in both directions, rejects `catalog.read`-only callers from `tools/call`, rejects expired tokens (zero `exp` leeway) or tokens lacking the tool's permission, and enforces per-user ownership using verified `(tid, sub)`
+- **THEN** each server's published `tools/list` matches its registered handlers, permissions, retry policies and publication declarations in both directions, rejects `catalog.read`-only callers from `tools/call`, rejects expired tokens (zero `exp` leeway) or tokens lacking the tool's permission, and enforces per-user ownership using verified `(tid, sub)`
 
 ### Requirement: Provide two standalone REST API server guides
-The repository SHALL include two zero-SDK REST-only API servers (`demos/rest-profile` and `demos/rest-reports`) wired into Gateway routes, permissions, and demo setup. Each server SHALL import zero Gateway packages, verify mTLS and internal JWT `permissions`, continue traces as OpenTelemetry child spans, follow `docs/API-Responses.html`, output the verified login username, and include standalone metadata tests.
+The repository SHALL include two standalone REST-only API servers (`demos/rest-profile` and `demos/rest-reports`) wired into Gateway routes, permissions, and demo setup. Each server SHALL NOT import any Gateway `internal/` package. It SHALL verify mTLS, check internal JWT `permissions` on user requests, continue traces as OpenTelemetry child spans, follow `docs/API-Responses.html`, output the verified login username for user requests, and include standalone metadata tests.
 
 #### Scenario: Return and log verified login username through both REST API servers
 - **WHEN** an authenticated user calls `GET /profile` on `rest-profile` and `GET /reports` or `GET /workspaces/{workspaceID}/reports/{reportID}` on `rest-reports` through the Gateway in local or Entra mode
@@ -37,4 +37,17 @@ The repository SHALL include two zero-SDK REST-only API servers (`demos/rest-pro
 #### Scenario: Forward service-defined Problem Details errors through Gateway passthrough
 - **WHEN** an authorized user requests a nonexistent report from `rest-reports` through the Gateway
 - **THEN** `rest-reports` returns HTTP 404 `application/problem+json` with its own code `REPORT_NOT_FOUND` and safe `detail`, and the Gateway passes that response through unmodified with matching `X-Trace-Id`
-- **AND** independent local metadata tests verify each REST server's published OpenAPI document matches its registered handlers, permissions, and retry policies in both directions
+- **AND** independent local metadata tests verify each REST server's published OpenAPI document matches its registered handlers, permissions, retry policies and publication declarations in both directions
+
+### Requirement: Demonstrate approved discovery and a restricted job
+The local demo SHALL run the two MCP and two REST services with reviewed digests, explicit shared audience, no manually maintained route list and the original groups and user outcomes. A separate job credential SHALL demonstrate a workload call to the reports service. Independent metadata tests SHALL compare registration and publication for all four services.
+
+#### Scenario: Start the four targets
+- **WHEN** the local stack starts with the supplied demo inputs
+- **THEN** the approved notes, projects, profile and reports operations are discovered with correct permissions and resource parameters
+- **AND** the notes, projects and workspace groups retain the expected authenticated user views
+
+#### Scenario: Run the reports job
+- **WHEN** the job uses its dedicated certificate on the shared report list
+- **THEN** it receives only approved job data and cannot access a user-only report detail
+- **AND** a user still sees only owned data and cannot use the job path without a token

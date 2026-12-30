@@ -7,10 +7,10 @@ Discover what each service offers and check its declarations against the operati
 ## Requirements
 
 ### Requirement: Read the service catalog
-The Gateway SHALL read OpenAPI, MCP `tools/list`, upstream `instructions`, and advertised MCP `resources/list` over mutual TLS at startup and periodic refresh into its in-memory catalog, with no CI job, registration endpoint or database. Invalid metadata SHALL quarantine only the affected entry. A transient failure SHALL retain the last valid catalog up to a stale TTL (default ten minutes) with a warning; expiry, an endpoint change or a whole-service non-transient failure SHALL evict it.
+On startup and refresh the Gateway SHALL skip targets awaiting approval and read OpenAPI, MCP `tools/list`, `instructions` and advertised `resources/list` over mTLS into memory without CI, a registration endpoint or a database. Invalid entries SHALL be quarantined individually in legacy mode and block the affected service in approval mode. On transient failure the Gateway SHALL retain the unchanged source’s last valid catalog with a warning until the stale limit (default ten minutes).
 
 #### Scenario: Discover a new tool
-- **WHEN** an upstream adds an operation on the second page with no matching Gateway route
+- **WHEN** an upstream in legacy route file mode adds an operation on the second page with no matching Gateway route
 - **THEN** discovery reads the definition without executing the tool, changing routes, granting access or publishing it to clients
 
 #### Scenario: Retain catalog across a brief transient refresh blip
@@ -25,7 +25,7 @@ The Gateway SHALL read OpenAPI, MCP `tools/list`, upstream `instructions`, and a
 - **AND** a successful later refresh restores only tools that pass the current checks
 
 #### Scenario: Quarantine one invalid operation
-- **WHEN** a refresh of `mcp-notes` reads a valid `list_notes` and a `get_note` that has no `_meta["com.example/permission"]`
+- **WHEN** a legacy route file deployment refreshes `mcp-notes` and reads a valid `list_notes` and a `get_note` that has no `_meta["com.example/permission"]`
 - **THEN** the Gateway keeps serving `list_notes`, hides `get_note`, rejects direct calls to `get_note`, and emits an `operation_quarantined` warning naming the target and operation
 - **AND** a later refresh with valid `get_note` metadata restores it after the normal route and permission checks
 
@@ -54,7 +54,7 @@ A missing or conflicting MCP definition SHALL prevent listing and execution of t
 - **THEN** the Gateway hides that tool, rejects a direct call and blocks the REST request even for a user with both permissions
 
 #### Scenario: Retry metadata is missing
-- **WHEN** an otherwise approved GET lacks its retry declaration and returns 503
+- **WHEN** a GET configured in a legacy route file lacks its retry declaration and returns 503
 - **THEN** the Gateway sends it once and reports the metadata issue
 
 ### Requirement: Independent metadata checks
@@ -65,7 +65,7 @@ Each service SHALL have a separate local test comparing actual handler registrat
 - **THEN** the test fails and identifies the affected service and method or tool
 
 #### Scenario: Inconsistent declarations
-- **WHEN** a name, permission or retry field is missing, blank, invalid or different from the registered value
+- **WHEN** a name, permission or retry field is missing, blank, invalid or different from the registered value, or exposure, resource parameter, group membership or authentication modes differ from registration
 - **THEN** the test identifies the affected operation even if its business test passes
 
 #### Scenario: Verify built-in OAuth endpoint declarations
@@ -78,7 +78,7 @@ During MCP discovery the Gateway SHALL retain non-gateway keys under each tool's
 #### Scenario: Discover an MCP Apps tool with UI metadata
 - **WHEN** `a2ui` publishes `render_table_view` with `_meta["com.example/permission"] = "a2ui.render"`, `_meta["com.example/retry"] = {"allowed": false, "maxRetries": 0}` and `_meta.ui.resourceUri = "ui://company-a2ui/shell.html"`
 - **THEN** discovery validates the permission and retry fields and stores the complete tool definition including `_meta.ui.resourceUri`
-- **AND** if `com.example/permission` or `com.example/retry` is missing, discovery quarantines that tool and does not expose it, while other valid tools from `a2ui` stay available
+- **AND** if `com.example/permission` or `com.example/retry` is missing, discovery quarantines that tool and does not expose it, while other valid tools from `a2ui` stay available in legacy route file mode
 
 ### Requirement: Check retry field names exactly
 A retry declaration SHALL contain case-sensitive fields `allowed` of boolean type and `maxRetries` of integer type. A field with different casing SHALL NOT enable retries.
@@ -86,7 +86,7 @@ A retry declaration SHALL contain case-sensitive fields `allowed` of boolean typ
 #### Scenario: Read misspelled retry fields
 - **WHEN** an operation substitutes `Allowed` or `MaxRetries` for the required field
 - **THEN** independent metadata validation fails and MCP discovery rejects an invalid tool declaration
-- **AND** runtime REST discovery warns and keeps an otherwise valid operation limited to one attempt
+- **AND** legacy REST discovery warns and keeps an otherwise valid operation limited to one attempt. Settings-based discovery withdraws the incomplete contract
 
 ### Requirement: Overlap independent metadata reads within a bound
 Discovery SHALL allow independent targets to progress concurrently with a fixed concurrency bound. It SHALL retain per-target timeouts, one bounded startup recheck of transient failures and publication of a complete result for each pass. An ordinary refresh SHALL preserve shared connections while honoring certificate rotation.
@@ -105,7 +105,7 @@ Every MCP resource published by a non-anonymous service SHALL declare a specific
 
 #### Scenario: Reject a non-anonymous resource missing permission metadata
 - **WHEN** a non-anonymous service publishes an MCP resource without `_meta["com.example/permission"]` or with a reserved permission such as `catalog.read`
-- **THEN** Gateway discovery quarantines that resource, does not expose it, and emits an `operation_quarantined` warning, while the service's valid tools and resources stay available
+- **THEN** legacy discovery quarantines that resource, does not expose it, and emits an `operation_quarantined` warning while keeping the service’s valid operations available. Settings-based discovery rejects the incomplete contract
 - **AND** an anonymous service configured with `anonymous: true` may continue serving anonymous UI shell resources in `auth: none` groups
 
 #### Scenario: Verify registered and published MCP resources bidirectionally
@@ -120,7 +120,7 @@ The Gateway SHALL change its catalog generation only when a refresh changes a se
 - **THEN** the catalog generation stays the same, and the next `tools/list` reuses the cached view
 
 #### Scenario: Refresh with a changed tool
-- **WHEN** an upstream changes a tool description and the next refresh reads it
+- **WHEN** an upstream changes a tool description and a refresh reads it under a matching new approval or a legacy route file
 - **THEN** the catalog generation changes, and the next `tools/list` returns the new description
 
 ### Requirement: Report stateful upstream MCP sessions
@@ -154,12 +154,11 @@ A closed connection, truncated HTTP transfer or timeout during OpenAPI or MCP di
 - **THEN** the Gateway removes the service catalog even within the stale interval
 
 ### Requirement: Refresh discovery when service sources change
-
-The Gateway SHALL schedule discovery when a validated reload changes the service set, changes a discovery source or binds a new operation to a target. It MUST NOT use a retired endpoint's catalog for its replacement. Discovery SHALL apply the latest source set without overlapping scheduled and change-driven passes. Group-only edits MUST NOT trigger extra discovery.
+The Gateway SHALL schedule discovery when a valid reload changes services, discovery sources, approvals or operation bindings. It MUST immediately withdraw old routes for a changed approval and never reuse a retired endpoint's catalog for its replacement. Scheduled and change-driven passes SHALL use the latest sources without overlapping. Group-only edits in a legacy route file MUST NOT trigger extra discovery.
 
 #### Scenario: Introduce a new API alongside a working API
 
-- **WHEN** a service adds an operation and the operator adds its route while keeping existing routes and service addresses unchanged
+- **WHEN** a service adds an operation and the operator adds its route to a legacy route file while keeping existing routes and service addresses unchanged
 - **THEN** the existing authorized operations remain available during discovery
 - **AND** the new operation becomes available after validation without waiting for the next periodic poll
 
@@ -176,5 +175,27 @@ The Gateway SHALL schedule discovery when a validated reload changes the service
 
 #### Scenario: Keep discovery idle for unrelated edits
 
-- **WHEN** a reload fails validation or changes only tool group membership
+- **WHEN** a reload fails validation or changes only tool group membership in a legacy route file
 - **THEN** the source set stays unchanged and the Gateway does not schedule a discovery pass
+
+### Requirement: Review and activate a service contract
+The Gateway SHALL calculate a deterministic, service-bound SHA-256 digest of the discovered metadata that determines publication and authorization. A read-only command SHALL display the contract and candidate digest over mutual TLS without executing business operations or editing approvals. Only an exact match with the trusted digest can publish routes.
+
+#### Scenario: Review the same service twice
+- **WHEN** equivalent declarations arrive in a different order
+- **THEN** the digest is unchanged
+- **AND** changing a path, method, operation ID, tool, permission, retry policy, publication flag, group, authentication mode or resource parameter changes the digest
+
+#### Scenario: Disallow an unapproved change
+- **WHEN** a successful refresh no longer matches an approved service
+- **THEN** the affected service cannot be reached through an old route or cached view
+- **AND** unrelated approved services remain usable and a diagnostic identifies the affected target
+- **AND** an approved contract can recover on a later refresh
+
+### Requirement: Derive routes from explicit operation declarations
+Approved REST methods SHALL use operation-level `x-gateway-expose`, `x-permission`, `x-retry`, optional `x-resource-param` and `x-auth-modes`. The Gateway SHALL apply existing path, resource, reserved action and collision rules before publishing. A workload-only operation MUST NOT become a user route.
+
+#### Scenario: Discover a protected REST API
+- **WHEN** a target publishes an approved GET and an unmarked POST on the same path
+- **THEN** only the GET can receive Gateway traffic
+- **AND** incomplete, conflicting or invalid publication metadata cannot open a route or grant access

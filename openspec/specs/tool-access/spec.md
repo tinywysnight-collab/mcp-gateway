@@ -18,7 +18,7 @@ The Gateway SHALL use the URL `/mcp/{group}` to select a configured group. A gro
 - **THEN** the Gateway returns HTTP 404 with no tool catalog and makes no upstream call
 
 ### Requirement: Visible tools
-For `tools/list`, the Gateway SHALL return only group members with a configured route, an available matching definition from that target, and either a permission granted to the current user or—for an explicitly configured `auth: none` group—an `anonymous: true` target service. It SHALL preserve full tool definitions, use unique public names and filter before pagination in stable group order.
+For `tools/list`, the Gateway SHALL return only group members with an approved derived route or legacy binding and a matching definition from the target. Protected groups SHALL require the effective user permission after any direct client limit. An explicitly configured `auth: none` group SHALL contain only tools from `anonymous: true` targets. The Gateway SHALL preserve full tool definitions, use unique public names and filter before pagination in stable group order.
 
 #### Scenario: E04 Compare both users on group URLs
 - **GIVEN** the route, account and grant examples in `review/`
@@ -54,7 +54,7 @@ The Gateway SHALL repeat the visibility checks for every `tools/call`. A missing
 - **AND** Alex can still request order 42 through orders
 
 ### Requirement: Configure anonymous tool groups
-The Gateway SHALL allow `routes.yaml` to mark specific MCP tool groups as unauthenticated (`auth: none`) while requiring authentication on all other MCP groups and all REST routes by default. A configuration reload SHALL fail if an anonymous group references any tool whose target service is not explicitly marked `anonymous: true`.
+The Gateway SHALL allow operator-owned `toolGroupSettings` in Gateway settings or a legacy `routes.yaml` to mark specific MCP tool groups as unauthenticated (`auth: none`) while requiring authentication on all other MCP groups and all REST routes by default. A legacy route reload SHALL fail if an anonymous group references a tool whose target service lacks `anonymous: true`. In settings-based mode the Gateway SHALL reject publication of the conflicting service.
 
 #### Scenario: Access an anonymous MCP tool group without credentials
 - **WHEN** a client without a bearer token connects to `/mcp/a2ui` where `a2ui` is configured with `auth: none` and targets an `anonymous: true` service
@@ -73,7 +73,7 @@ The Gateway SHALL accept `routes.yaml` entries that define an MCP tool (`tool`, 
 - **THEN** the Gateway loads the routes table, exposes the tools in the `a2ui` group and returns HTTP 404 for REST requests to unrelated paths
 
 ### Requirement: Synthesize group MCP instructions
-The Gateway SHALL populate the MCP server `instructions` returned during `initialize` for `/mcp/{group}` by combining discovered upstream `instructions` from services that have at least one visible tool in that group with any group-level `instructions` configured in `routes.yaml`.
+The Gateway SHALL populate the MCP server `instructions` returned during `initialize` for `/mcp/{group}` by combining discovered upstream `instructions` from services that have at least one visible tool in that group with any group-level `instructions` configured in Gateway settings or the legacy route file.
 
 #### Scenario: Combine upstream and gateway group instructions
 - **WHEN** a client initializes `/mcp/orders` where Orders advertises domain rendering hints and `routes.yaml` configures group-level A2UI rendering guidance for `orders`
@@ -81,7 +81,7 @@ The Gateway SHALL populate the MCP server `instructions` returned during `initia
 - **AND** if a user has no visible tools from a service in that group, that service's upstream instructions are omitted
 
 ### Requirement: Append optional tool description suffixes
-When `routes.yaml` configures `descriptionSuffix` on a route or on `toolGroupSettings.<group>`, the Gateway SHALL append that suffix to the returned tool `description` in `tools/list` without mutating the cached catalog definition. Route-level `descriptionSuffix` SHALL take precedence over group-level `descriptionSuffix`.
+When the operator sets `descriptionSuffix` on `toolGroupSettings.<group>` or on a legacy route, the Gateway SHALL append that suffix to the returned tool `description` in `tools/list` without mutating the cached catalog definition. Route-level `descriptionSuffix` SHALL take precedence over group-level `descriptionSuffix`.
 
 #### Scenario: Append conditional A2UI hint on tools/list
 - **WHEN** `routes.yaml` configures a route-level `descriptionSuffix` on `list_orders` and a group-level `descriptionSuffix` on `orders`
@@ -156,3 +156,15 @@ When multiple concurrent requests miss the filtered MCP server view cache for th
 #### Scenario: Coalesce concurrent rebuilds after a route or catalog change
 - **WHEN** multiple concurrent requests with the same group and effective permission set arrive right after a route or catalog generation increment
 - **THEN** the Gateway constructs the new filtered MCP server view once for that cache key and shares the built view across the waiting requests
+
+### Requirement: Build approved tool groups from discovery
+In settings-based routing, the Gateway SHALL derive group membership from approved MCP tool metadata under the company prefix using `toolGroups`, `resourceParam` and `authModes` alongside permission and retry fields. Group endpoints SHALL preserve user filters, broker resource binding and per-call checks. Only operator settings can enable anonymous access.
+
+#### Scenario: Combine two services
+- **WHEN** tools from two approved services declare membership in the same group
+- **THEN** a user can list and call only authorized members of that group
+- **AND** absent memberships, unapproved tools and workload-only tools never authorize a user invocation
+
+#### Scenario: Prevent a public group escalation
+- **WHEN** a protected service tries to join an anonymous group or an anonymous service is not approved for that group
+- **THEN** the Gateway does not publish that binding, even if the service has an approved digest

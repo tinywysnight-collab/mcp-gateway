@@ -20,13 +20,13 @@ Services SHALL use distinct certificates and mutual TLS (mTLS). Each peer SHALL 
 - **AND** business REST requests and `tools/call` are denied before any business handler runs
 
 ### Requirement: Issue a scoped user token
-After approval the Gateway SHALL issue a short-lived (at most 60s) separately signed internal JWT (`ES256`, `EdDSA`, or `RS256`) carrying verified `tid`, `sub`, optional `preferred_username`, target `aud`, and the user's sorted, deduplicated granted `permissions` array. The token SHALL expire no later than the client token and SHALL omit client credentials, roles, groups, and reserved system permissions.
+For an approved user request to a protected service the Gateway SHALL issue a short-lived (at most 60s) separately signed internal JWT (`ES256`, `EdDSA`, or `RS256`) carrying verified `tid`, `sub`, optional `preferred_username`, target `aud`, and the sorted, deduplicated effective `permissions` array for that user and client. The token SHALL expire no later than the client token and SHALL omit client credentials, roles, groups, and reserved system permissions.
 
 #### Scenario: Preserve the verified user in either mode
-- **WHEN** the Gateway approves a REST request or tool call
+- **WHEN** the Gateway approves a protected REST request or tool call for a user
 - **THEN** it sets internal `tid` and `sub` to `local` and the stable account ID in local mode, or to the verified Entra `tid` and `oid` in Entra mode
 - **AND** it sets internal `preferred_username` to the verified local account username or Entra `preferred_username` when non-empty, omitting the claim when empty
-- **AND** it populates `permissions` with the user's sorted granted business permissions, excluding client bearer tokens, role lists, group lists, and reserved system permissions
+- **AND** it populates `permissions` with the user's sorted business permissions after any direct client limit, excluding client bearer tokens, role lists, group lists, and reserved system permissions
 
 #### Scenario: Shared name still targets Orders
 - **WHEN** Alex requests `get_order` for 42 through support
@@ -43,7 +43,7 @@ After approval the Gateway SHALL issue a short-lived (at most 60s) separately si
 - **THEN** it signs internal JWTs with the algorithm matching that key type and rejects unsupported, weak, or TLS-shared keys at startup
 
 ### Requirement: Enforce record ownership
-Each service SHALL check ownership with the verified tenant and stable subject. It SHALL apply the same data rules to REST and MCP. List operations SHALL filter by owner before paging. Services MAY inspect the verified `preferred_username` claim from the internal token for display or service-owned business queries, but equal usernames across different tenant/subject principals SHALL NOT imply shared ownership.
+For user requests each service SHALL check ownership with the verified tenant and stable subject. It SHALL apply the same data rules to REST and MCP. User list operations SHALL filter by owner before paging. Services MAY inspect the verified `preferred_username` claim from the internal token for display or service-owned business queries, but equal usernames across different tenant/subject principals SHALL NOT imply shared ownership.
 
 #### Scenario: E06 Read one order
 - **WHEN** Alex requests orders 42 and 77 through each protocol with valid tokens
@@ -71,10 +71,10 @@ The service and Gateway SHALL reject `catalog.read` as a business permission in 
 - **THEN** the protocol exchanges succeed and a subsequent business call is denied before its handler runs
 
 ### Requirement: Verify the internal permissions token at the receiver
-Each receiver SHALL verify the internal key, pinned asymmetric algorithm (`ES256`, `EdDSA`, or `RS256`), signature, issuer, sole audience, expiration, issue time, tenant, and subject using standard JOSE verification without requiring a Gateway SDK. It SHALL require the operation's declared permission to appear in the `permissions` array, expose verified `tid`, `sub`, and optional `preferred_username`, and SHALL NOT fall back to a job identity.
+For each user request the receiver SHALL verify the internal key, pinned asymmetric algorithm (`ES256`, `EdDSA`, or `RS256`), signature, issuer, sole audience, expiration, issue time, tenant, and subject using standard JOSE verification without requiring a Gateway SDK. It SHALL require the operation's declared permission to appear in the `permissions` array, expose verified `tid`, `sub`, and optional `preferred_username`, and SHALL NOT fall back to a job identity.
 
 #### Scenario: E03 Reject a client token sent directly to a service
-- **WHEN** an authorized mTLS caller presents a local or Entra client access token, an expired token, a token for another audience, a token lacking `permissions`, or no user token for a business request
+- **WHEN** an authorized mTLS caller in user mode presents a local or Entra client access token, an expired token, a token for another audience, a token lacking `permissions`, or no user token for a business request
 - **THEN** the receiver denies access without executing the operation or switching to a job endpoint
 
 #### Scenario: E03 Check each call on a reused connection
@@ -96,7 +96,7 @@ Each receiver SHALL verify the internal key, pinned asymmetric algorithm (`ES256
 - **THEN** each key verifies only tokens signed with its exact pinned asymmetric algorithm and rejects symmetric (`HS*`), `none`, or mismatched-algorithm headers
 
 ### Requirement: Enforce canonical paths and safe resource identifiers at receivers
-Receiving REST services SHALL reject non-canonical request paths without issuing unauthenticated redirects before caller and token checks. Receiving REST and MCP services SHALL verify the internal user token before parsing request resource parameters and SHALL validate every REST path placeholder and configured MCP `resourceParam` against generic safety rules—non-empty after trimming whitespace, containing no `/` or `\`, and containing no control characters—before executing any business handler.
+REST receivers SHALL reject non-canonical paths without unauthenticated redirects. Before parsing resource parameters, REST and MCP receivers SHALL verify the caller and any required internal user token. Before dispatch, they SHALL check every REST path placeholder and configured MCP `resourceParam`. Each value MUST be non-empty after trimming whitespace and contain no `/`, `\` or control characters.
 
 #### Scenario: Reject non-canonical REST paths without unauthenticated redirects
 - **WHEN** an mTLS caller sends a non-canonical REST path such as `//profile` or `/workspaces/a/../b/reports/RPT-101` directly to a receiving REST service
@@ -119,7 +119,7 @@ When a receiving service loads internal JWT verification keys from a PEM file, i
 - **AND** a PEM file containing a `CERTIFICATE` or `PRIVATE KEY` block or trailing garbage is rejected while keeping the previous valid keys
 
 ### Requirement: Block bypassed MCP registrations and fail fast on invalid bindings
-Receiving MCP registries SHALL install their authorization middleware idempotently when constructing an HTTP handler and SHALL verify registration membership, mTLS caller grants, and internal tokens before dispatching `tools/call` or `resources/read`, rejecting unregistered or overwritten callbacks without running them. REST and MCP registration functions SHALL fail immediately at startup on non-canonical paths, duplicate identifiers, invalid retry rules, or reserved permissions.
+MCP registries SHALL install authorization middleware idempotently when building HTTP handlers. Before dispatching `tools/call` or `resources/read`, they SHALL reject unregistered or overwritten callbacks and verify mTLS caller grants, authentication mode and any required user token. REST and MCP registration SHALL fail at startup on non-canonical paths, duplicate identifiers, invalid retry rules or reserved permissions.
 
 #### Scenario: Reject bypassed or overwritten MCP tool and resource callbacks
 - **WHEN** a tool or resource is added directly to an MCP server outside the authorization registry—or overwrites a registered name—or the caller omits manual middleware attachment before building the HTTP handler
@@ -139,3 +139,36 @@ Receiving services loading internal verification keys from a JWKS SHALL require 
 #### Scenario: Cap internal token expiry by the outer OAuth Broker token
 - **WHEN** an OAuth Broker access token has five seconds remaining while its wrapped Entra access token has ten minutes remaining
 - **THEN** the Gateway caps the authenticated user expiration at five seconds so the forwarded internal JWT expires no later than the outer broker token
+
+### Requirement: Resolve caller roles at the receiving service
+A receiver SHALL check the verified caller against the combined actions of its own matching caller rules on each request. A role reference grants only its current business actions. The receiver MUST still enforce the handler permission, internal user token and ownership checks where required.
+
+#### Scenario: Combine discovery and business grants
+- **WHEN** a service grants a caller `action: catalog.read` and `roles: [NotesReader]`, and that role contains `note.read`
+- **THEN** the caller passes this service's caller checks for discovery and `note.read` only
+- **AND** another caller, another receiver or a user without the required permission gains no access from this rule
+
+#### Scenario: Remove a role permission on an open connection
+- **WHEN** a receiver activates a policy removing the only role grant for a business action
+- **THEN** the next call on the same connection fails before the handler even with a valid user token
+- **AND** an independently granted catalog action remains available
+- **AND** a caller whose only rule expands to no actions cannot qualify for connection admission through that rule
+
+### Requirement: Bind user and workload access to verified caller identities
+A receiver SHALL authorize an operation only when the verified certificate identity has the required permission and its configured mode is supported by that operation. Caller rules default to `user`. Only explicit `workload` grants can authorize an unattended job. Unknown, empty or conflicting modes MUST fail validation. A receiver MUST NOT infer a job from a missing or invalid bearer token.
+
+#### Scenario: Share a handler safely
+- **WHEN** a method permits both user and workload modes
+- **THEN** the user caller still needs a valid internal JWT with the required permission and the correct owner
+- **AND** the workload caller uses its own verified certificate and narrowly scoped data access without a user token
+- **AND** a workload presenting a user authorization header or an ambiguous caller identity is rejected before dispatch
+
+#### Scenario: Restrict workloads
+- **WHEN** a job invokes a user-only operation, or its permission is revoked on an open connection
+- **THEN** the receiver denies it without invoking the handler
+- **AND** the audit distinguishes the verified job from a user, with no fabricated human identity
+
+#### Scenario: Declare supported modes
+- **WHEN** a REST method or MCP tool declares user, workload or both at registration
+- **THEN** published modes match the enforced modes and omission defaults to user
+- **AND** jobs cannot acquire discovery access from business grants or reach a user route through the Gateway

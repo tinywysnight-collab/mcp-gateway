@@ -11,7 +11,7 @@ In Entra mode the Gateway SHALL verify a delegated v2.0 user access token on eve
 
 #### Scenario: E13 Accept a Gateway user token
 - **WHEN** the user presents a valid v2.0 access token for this Gateway from the configured tenant with the required scope
-- **THEN** the Gateway identifies the user by `tid` and `oid` and checks their mapped roles for the requested operation
+- **THEN** the Gateway identifies the user by `tid` and `oid` and checks both the registered direct client and the user’s mapped permissions for the requested operation
 - **AND** it needs no local password, matching username or local account
 
 #### Scenario: E14 Reject a mismatched token version
@@ -33,10 +33,10 @@ In Entra mode the Gateway SHALL verify a delegated v2.0 user access token on eve
 - **THEN** the Gateway returns HTTP 403 before listing tools or forwarding any request
 
 ### Requirement: Map verified groups to local roles
-The Gateway SHALL match the verified tenant and exact values of `groups` against `entraGroupRoles` in the current `permissions.yaml`. It SHALL combine the mapped local roles and apply the current role grants, routes and tool group checks. Token `roles`, usernames, unverified group names and caller headers SHALL NOT grant roles.
+The Gateway SHALL match the verified tenant and exact values of `groups` against `entraGroupRoles` in the current `permissions.yaml`. It SHALL combine the mapped role permissions, apply the direct client limit where applicable and check routes and tool groups. Token `roles`, usernames, unverified group names and caller headers SHALL NOT grant roles.
 
 #### Scenario: E13 Use a mapped group on both protocols
-- **GIVEN** `CORP\OrderReaders` maps to `OrderReader` and `CORP\SupportReaders` to `SupportReader` for the configured tenant
+- **GIVEN** `CORP\OrderReaders` maps to `OrderReader` and `CORP\SupportReaders` to `SupportReader` for the configured tenant and an approved direct client permits both reads
 - **WHEN** a user with both groups and one unrelated group lists tools in support, calls `get_order` there and requests the same order over REST
 - **THEN** the list contains all three configured support tools and both reads go to Orders with the same verified owner identity
 - **AND** each approved read gets a scoped internal token and Orders receives no Entra token
@@ -86,7 +86,7 @@ The Gateway SHALL select a key by key ID (`kid`) only from the configured tenant
 - **THEN** a token signed with the retired key is rejected with HTTP 401
 
 ### Requirement: Broker OAuth 2.1 authorization for MCP clients
-When `entra.oauth` is configured in Entra mode, the Gateway SHALL expose OAuth 2.1 protected-resource metadata, authorization-server metadata and stateless authorization-code endpoints with PKCE S256 backed by Microsoft Entra ID, while continuing to accept direct Entra v2.0 bearer tokens. Browser consent and state `__Host-` cookies SHALL be scoped per flow and cleared after use. Broker tokens SHALL remain bound to the approved client and exact `/mcp/{group}` resource URL.
+With `entra.oauth` enabled in Entra mode, the Gateway SHALL expose OAuth 2.1 protected-resource and authorization-server metadata and stateless authorization-code endpoints with PKCE S256 backed by Entra ID. It SHALL also accept direct Entra v2.0 bearer tokens from approved confidential clients. Consent and state `__Host-` cookies SHALL be scoped per flow and cleared after use. Broker tokens SHALL bind to the approved client and exact `/mcp/{group}` resource URL.
 
 #### Scenario: Challenge and discover per-group OAuth metadata
 - **WHEN** an unauthenticated MCP client calls `/mcp/all` or `/mcp/orders` with OAuth brokering enabled
@@ -122,3 +122,46 @@ Verifying a token signed by a cached Entra key ID SHALL NOT wait on in-flight pe
 - **WHEN** a scheduled refresh or rate-limited unknown-`kid` refresh encounters a slow Entra discovery or JWKS endpoint, or the request that triggered an unknown-`kid` refresh disconnects mid-fetch
 - **THEN** concurrent requests presenting tokens signed by an already cached `kid` verify without waiting for the network refresh
 - **AND** the detached coalesced refresh still completes within its own timeout and emits its structured `event` log record
+
+### Requirement: Admit only registered direct clients
+For a direct delegated token on a protected endpoint, the Gateway SHALL require the verified `azp` in the configured tenant's `entraClientRoles` and a verified `azpacr` of `"1"` (secret) or `"2"` (certificate). Only a validated broker ticket SHALL use the existing broker path. Neither request parameters nor a client ID alone SHALL select that path.
+
+#### Scenario: Reject a direct client before business access
+- **WHEN** a valid delegated token has no registered application in this tenant, lacks a client ID or uses a missing, public or unknown client authentication method
+- **THEN** the Gateway returns HTTP 403 on protected REST and MCP requests without issuing an internal token or contacting a business service
+- **AND** a forged header, a token role, a client ID equal to the Gateway's ID or a client registered only in another tenant cannot establish broker access
+- **AND** invalid credentials and app-only tokens still fail authentication with HTTP 401
+
+#### Scenario: Preserve other entry paths
+- **WHEN** the client map is absent or empty
+- **THEN** no direct application is authorized
+- **AND** valid broker tickets retain their user group and resource checks, including after refresh
+- **AND** local login and explicitly anonymous MCP groups retain their existing behavior
+
+### Requirement: Limit every direct request to the permission intersection
+The Gateway SHALL use the intersection of the employee's mapped permissions and the registered application's role permissions for every protected direct request. It SHALL preserve the verified user, client, authentication path, policy version and decision in Gateway access records after successful authentication without recording credentials or group membership.
+
+#### Scenario: Different applications act for the same employee
+- **GIVEN** the employee can read notes and projects, one client can read only notes and another can read only projects
+- **WHEN** the employee uses both clients on the same group or REST route
+- **THEN** tool and resource visibility, direct calls, resource reads and REST checks use only the respective common permissions, including on cache hits
+- **AND** a blocked tool remains hidden when called by name and a blocked REST operation returns HTTP 403 without a business request
+- **AND** internal tokens retain the employee's identity and carry only the sorted common business permissions
+
+#### Scenario: Do not grant an employee a new right
+- **WHEN** the application permits an action but the user has no matching permission, including missing or incomplete group claims
+- **THEN** the application cannot grant that action and the existing empty visibility and denial behavior applies
+- **AND** different role names that grant the same permission still allow that common action when the route and group checks pass
+
+### Requirement: Resolve group and Agent grants by business action
+For verified Active Directory (AD) groups the Gateway SHALL combine business actions from matching group bindings. For a registered direct Agent it SHALL independently resolve the matching client binding and intersect the two action sets from the same snapshot. The form of the binding SHALL NOT change the tenant, client, user or authentication checks.
+
+#### Scenario: Match a role against a direct action
+- **WHEN** the employee has `note.read` through an AD group role and the registered Agent names that action directly
+- **THEN** the common permission is available on approved routes and tools
+- **AND** the result is the same when the group names the action directly and the Agent references a role containing it
+
+#### Scenario: Limit combined bindings
+- **WHEN** both bindings have a direct action and roles but only one business permission is common
+- **THEN** only the common permission can appear in the internal user token or authorize a protected operation
+- **AND** a missing direct client still denies access, while a broker user gets only the employee's group grants and local accounts retain their own roles

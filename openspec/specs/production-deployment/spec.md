@@ -7,7 +7,7 @@ Define how the Gateway reports liveness and readiness, drains traffic on shutdow
 ## Requirements
 
 ### Requirement: Report liveness and readiness
-The Gateway SHALL serve unauthenticated `GET /healthz` and `GET /readyz` on its main HTTPS listener, rejecting other methods with HTTP 405 (`Allow: GET`) and operation `health`. `/healthz` SHALL return 200 while running. `/readyz` SHALL return 200 only after active settings load and the first discovery pass finishes, and 503 while draining. Both SHALL return an empty or fixed body with no configuration, target or identity details. `routes.yaml` SHALL NOT use either path.
+The Gateway SHALL serve unauthenticated HTTPS `GET /healthz` and `GET /readyz` on the main listener. Other methods SHALL return 405 with `Allow: GET` and operation `health`. Liveness SHALL return 200 while running. Readiness SHALL return 200 only after settings load and initial discovery finishes, and 503 while draining. Bodies SHALL be empty or fixed, with no configuration, target or identity details. Both paths SHALL be reserved in both routing modes.
 
 #### Scenario: Probe a starting replica
 - **WHEN** a Kubernetes or load balancer probe calls `/readyz` before the first discovery pass completes
@@ -74,7 +74,7 @@ For monitored releases the publisher SHALL provide a single trusted, non-sensiti
 - **AND** the route target applies only to Gateways and a workload's certificate target does not apply to another workload
 
 #### Scenario: Reject ambiguous release evidence
-- **WHEN** an operator attempts to publish changed YAML under the same release ID, or monitoring still shows another release
+- **WHEN** an operator attempts to publish changed versioned YAML under the same release ID, or monitoring still shows another release
 - **THEN** the release check fails and cannot certify the update
 - **AND** a rollback of versioned YAML uses a fresh release ID and retains required revocations
 
@@ -145,3 +145,15 @@ The Gateway and receivers SHALL start, serve requests and reload configuration w
 - **THEN** the change takes effect independently of scraping and reading telemetry is unnecessary for recovery
 - **AND** the first authorized scrape after collection resumes reports the current active state without a restart or another configuration change
 - **AND** operators can check retained events per pod during the gap and must treat missing evidence as unverified
+
+### Requirement: Deploy the approved starter contracts
+Starter deployment templates SHALL support settings-based target discovery and render matching internal audiences and reviewed contracts. This configuration SHALL NOT require a manual routes Secret, route volume or external route Secret sync. Credentials for a job SHALL remain separate from regular service and Gateway credentials.
+
+#### Scenario: Render the starters
+- **WHEN** operators use the supplied settings-based starter templates
+- **THEN** all enabled starter targets have the intended protocol, approval and audience
+- **AND** deployment validation does not require a manual route source for those targets
+
+#### Scenario: Migrate from explicit files
+- **WHEN** a deployment still uses an explicit routes file
+- **THEN** its file watcher, validated activation and failure retention remain available until the operator switches modes
