@@ -15,18 +15,22 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"example.com/mcp-gateway/internal/refresh"
 )
 
 type Files struct{ Certificate, PrivateKey, TrustBundle string }
 type material struct{ chain, key, cas []byte }
 type generation struct {
-	pair    tls.Certificate
-	roots   *x509.CertPool
-	hash    [3][32]byte
-	expires time.Time
+	revision string
+	pair     tls.Certificate
+	roots    *x509.CertPool
+	hash     [3][32]byte
+	expires  time.Time
 }
 
 type Manager struct {
+	State  refresh.Tracker
 	files  Files
 	names  []string
 	mu     sync.Mutex
@@ -46,18 +50,24 @@ func New(f Files, ownDNS ...string) (*Manager, error) {
 }
 
 // The files can arrive independently. Only publish a validated set.
-func (m *Manager) Reload() (bool, error) {
+func (m *Manager) Reload() (changed bool, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	chain, err := os.ReadFile(m.files.Certificate)
+	var chain, key, cas []byte
+	defer func() {
+		if !changed {
+			m.State.Checked(err, chain, key, cas)
+		}
+	}()
+	chain, err = os.ReadFile(m.files.Certificate)
 	if err != nil {
 		return false, err
 	}
-	key, err := os.ReadFile(m.files.PrivateKey)
+	key, err = os.ReadFile(m.files.PrivateKey)
 	if err != nil {
 		return false, err
 	}
-	cas, err := os.ReadFile(m.files.TrustBundle)
+	cas, err = os.ReadFile(m.files.TrustBundle)
 	if err != nil {
 		return false, err
 	}
@@ -71,7 +81,7 @@ func (m *Manager) Reload() (bool, error) {
 		return false, err
 	}
 	next.hash = hash
-	m.active.Store(next)
+	m.State.Publish(next.revision, func() { m.active.Store(next) })
 	return true, nil
 }
 
@@ -203,8 +213,34 @@ func validate(b material, names []string, now time.Time) (*generation, error) {
 			}
 		}
 	}
-	return &generation{pair: pair, roots: roots, expires: expires}, nil
+	return &generation{revision: refresh.TLSRevision(pair.Certificate, caBlocks), pair: pair, roots: roots, expires: expires}, nil
 }
 
 // PublicKey returns the leaf public key for a startup key separation check.
 func (m *Manager) PublicKey() any { return m.active.Load().pair.Leaf.PublicKey }
+
+// PublicRevision computes release intent from public PEM only. A publisher
+// never needs the workload's private key or a copy of its live Secret.
+func PublicRevision(cert, bundle []byte) (string, error) {
+	chain, err := decodeStrictPEM(cert, "CERTIFICATE")
+	if err != nil {
+		return "", err
+	}
+	roots, err := decodeStrictPEM(bundle, "CERTIFICATE")
+	if err != nil {
+		return "", err
+	}
+	der := make([][]byte, 0, len(chain))
+	for _, block := range chain {
+		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+			return "", err
+		}
+		der = append(der, block.Bytes)
+	}
+	for _, block := range roots {
+		if ca, err := x509.ParseCertificate(block.Bytes); err != nil || !ca.IsCA {
+			return "", errors.New("invalid CA certificate")
+		}
+	}
+	return refresh.TLSRevision(der, roots), nil
+}

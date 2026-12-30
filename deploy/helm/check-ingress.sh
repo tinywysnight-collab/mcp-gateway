@@ -177,11 +177,34 @@ if render --set 'networkPolicies.gatewayIngressCIDRs={not-a-cidr}' > /dev/null 2
 fi
 helm template mcp-gateway "$chart" -f "$chart/values-eks.yaml" \
   --set monitoring.serviceMonitors.enabled=false \
-  --set monitoring.grafanaDashboard.enabled=false > "$work/eks-no-prom"
+  --set monitoring.grafanaDashboard.enabled=false \
+  --set monitoring.toolAlerts.enabled=false > "$work/eks-no-prom"
 if grep -Eq 'monitoring\.coreos\.com|grafana_dashboard' "$work/eks-no-prom"; then
   echo "Expected Prometheus-disabled render to omit ServiceMonitor/PrometheusRule/Grafana resources" >&2
   exit 1
 fi
+kube="$chart/../../kubernetes/v1"
+kubectl kustomize "$kube/entra-unmonitored" > "$work/kube-no-prom"
+kubectl kustomize "$kube/external-secrets" > "$work/application-secrets"
+grep -q 'name: gateway-permissions' "$work/application-secrets"
+if grep -Eq 'namespace: observability|prometheus-scrape|mcp/tls/prometheus' "$work/application-secrets"; then
+  echo "Application-only secrets include scraper credentials" >&2
+  exit 1
+fi
+for doc in "$work/eks-no-prom" "$work/kube-no-prom"; do
+  if grep -Eq 'monitoring\.coreos\.com|grafana_dashboard|prometheus-scrape|mcp/tls/prometheus|metricsListen|monitoring\.example\.com/' "$doc"; then
+    echo "Unexpected monitoring dependency in $doc" >&2
+    exit 1
+  fi
+  test "$(grep -c 'metrics: ":9090"' "$doc")" -eq 1
+  test "$(grep -c 'containerPort: 9090' "$doc")" -eq 1
+  test "$(grep -c 'targetPort: metrics' "$doc")" -eq 1
+done
+for profile in minikube entra; do
+  kubectl kustomize "$kube/$profile-monitored" > "$work/$profile-monitored"
+  test "$(grep -c '^kind: ServiceMonitor$' "$work/$profile-monitored")" -eq 5
+  test "$(grep -c 'metricsListen: ":9090"' "$work/$profile-monitored")" -eq 4
+done
 render \
   --set-string 'workloads.mcpNotes.healthListen=:8181' \
   --set-string 'workloads.mcpProjects.healthListen=0.0.0.0:8182' \

@@ -117,6 +117,9 @@ data:
   settings.yaml: |
     listen: ":8443"
     healthListen: {{ $svc.healthListen | default ":8081" | quote }}
+    {{- if $.Values.monitoring.receiverMetrics.enabled }}
+    metricsListen: ":9090"
+    {{- end }}
     {{- if $svc.drainDelay }}
     drainDelay: {{ $svc.drainDelay }}
     {{- end }}

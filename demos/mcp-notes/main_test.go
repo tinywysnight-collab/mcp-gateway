@@ -402,7 +402,21 @@ verify:
 	if _, err := loadSettings([]string{"--config=" + file, "extra"}); err == nil {
 		t.Fatal("trailing positional argument accepted")
 	}
+	if cfg.MetricsListen != "" {
+		t.Fatal("metrics enabled by default")
+	}
+	if err := os.WriteFile(file, []byte(validYAML+"metricsListen: ':9090'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if enabled, err := loadSettings([]string{"--config=" + file}); err != nil || enabled.MetricsListen != ":9090" {
+		t.Fatal("metricsListen rejected", err)
+	}
 	for _, bad := range []string{
+		validYAML + "metricsListen: invalid\n",
+		validYAML + "metricsListen: ':0'\n",
+		validYAML + "metricsListen: ':65536'\n",
+		validYAML + "metricsListen: ':8081'\n",
+		validYAML + "metricsListen: '" + cfg.Listen + "'\n",
 		validYAML + "metrics: \":9090\"\n",
 		validYAML + "---\nlisten: \"127.0.0.1:8444\"\n",
 		strings.Replace(validYAML, `listen: "127.0.0.1:8443"`, `listen: ""`, 1),

@@ -31,6 +31,9 @@ spec:
     app.kubernetes.io/name: {{ $name }}
   ports:
     - {name: https, port: 8443, targetPort: https}
+    {{- if $.Values.monitoring.receiverMetrics.enabled }}
+    - {name: metrics, port: 9090, targetPort: metrics}
+    {{- end }}
 {{- end }}
 {{- end }}
 {{- if .Values.workloads.a2ui.enabled }}

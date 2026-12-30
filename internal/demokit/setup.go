@@ -31,10 +31,11 @@ const (
 )
 
 type Ports struct {
-	Gateway                 string
-	MCPNotes, MCPProjects   string
+	Gateway                  string
+	MCPNotes, MCPProjects    string
 	RESTProfile, RESTReports string
-	GatewayMetrics          string
+	GatewayMetrics           string
+	ReceiverMetrics          map[string]string
 }
 
 func DefaultPorts() Ports {
@@ -238,7 +239,11 @@ func (s *setup) fixtures(review string, ports Ports) error {
 		return errors.New("missing caller grants")
 	}
 	allProcesses := append([]string{"gateway"}, backendServices...)
-	rules.Services["gateway"] = append(rules.Services["gateway"], map[string]string{"caller": MonitoringDNS, "action": "metrics.read"})
+	for _, name := range allProcesses {
+		if name == "gateway" || ports.ReceiverMetrics[name] != "" {
+			rules.Services[name] = append(rules.Services[name], map[string]string{"caller": MonitoringDNS, "action": "metrics.read"})
+		}
+	}
 	for _, name := range allProcesses {
 		s.yaml(name+"/permissions.yaml", rules)
 	}
@@ -248,10 +253,11 @@ func (s *setup) fixtures(review string, ports Ports) error {
 // Generate writes only to an empty directory. The caller selects loopback ports.
 func Generate(dir, review string, p Ports) error {
 	p = p.withDefaults()
-	for _, addr := range []string{
-		p.Gateway, p.MCPNotes, p.MCPProjects, p.RESTProfile, p.RESTReports,
-		p.GatewayMetrics,
-	} {
+	addresses := []string{p.Gateway, p.MCPNotes, p.MCPProjects, p.RESTProfile, p.RESTReports, p.GatewayMetrics}
+	for _, addr := range p.ReceiverMetrics {
+		addresses = append(addresses, addr)
+	}
+	for _, addr := range addresses {
 		h, _, err := net.SplitHostPort(addr)
 		if err != nil || h != "127.0.0.1" {
 			return errors.New("demo requires IPv4 loopback")
@@ -310,10 +316,11 @@ func Generate(dir, review string, p Ports) error {
 	}
 	for _, sc := range svcConfigs {
 		s.yaml(fmt.Sprintf("%s/%s.yaml", sc.name, sc.name), config.Service{
-			Server:   server(sc.name, sc.addr, ""),
-			Issuer:   InternalIssuer,
-			Audience: targets[sc.name].Audience,
-			Verify:   config.Verification{PublicKey: "internal.pem", Kid: "internal-1"},
+			Server:        server(sc.name, sc.addr, ""),
+			MetricsListen: p.ReceiverMetrics[sc.name],
+			Issuer:        InternalIssuer,
+			Audience:      targets[sc.name].Audience,
+			Verify:        config.Verification{PublicKey: "internal.pem", Kid: "internal-1"},
 		})
 	}
 	return s.err

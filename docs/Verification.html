@@ -84,6 +84,34 @@ openspec validate --all --strict --no-interactive</code></pre>
     </table>
   </div>
 
+  <h2 id="reload-verification">
+    <span data-lang="en">Verify pod reload evidence</span>
+    <span data-lang="zh">验证各 Pod 热加载证据</span>
+  </h2>
+  <p data-lang="en">Use a disposable cluster. Check <a href="Observability.html#reload-enrollment">enrollment and independent targets</a> first. Run the local checks with Helm, kubectl, Python 3 with PyYAML, and promtool. The tests cover both authentication modes, the dashboard without rules, incomplete inventory, restarts, counter resets, urgent withdrawal and recovery.</p>
+  <p data-lang="zh">使用隔离集群。先检查<a href="Observability.html#reload-enrollment">监控接入和独立发布目标</a>。本地检查需要 Helm、kubectl、安装 PyYAML 的 Python 3 和 promtool。覆盖两种认证模式、无记录规则的仪表盘、清单不全、重启、计数器重置、紧急撤权和恢复。</p>
+  <pre><code>go test -race -count=1 ./e2e ./pkg/gwauth ./cmd/reload-intent
+bash deploy/helm/check-ingress.sh
+python3 deploy/helm/check-reload.py
+python3 deploy/helm/check-reload-rules.py
+python3 deploy/helm/check-tool-alerts.py
+python3 deploy/kubernetes/v1/test_reload_logs.py</code></pre>
+  <p data-lang="en">Check both namespace selectors and label selectors on the actual Prometheus resource. Match the ServiceMonitor and PrometheusRule metadata. Compare current pod identifiers, desired counts and start times with the table. Run the example against the evaluating Prometheus after an interval. Change the group suffix for a different business namespace. The check below assumes reload alerts are enabled.</p>
+  <p data-lang="zh">检查实际 Prometheus 对象的命名空间选择器和标签选择器，分别与 ServiceMonitor 和 PrometheusRule 的元数据匹配。将当前 Pod 标识、目标副本数和启动时间与表格核对。等待一次求值周期后，在实际执行规则的 Prometheus 上运行示例。其他业务命名空间需修改组名后缀。下面假定已开启热加载告警。</p>
+  <pre id="check-reload-rules"><code>kubectl --context "$CONTEXT" -n observability get prometheus -o json | jq '
+  .items[].spec | {serviceMonitorSelector,serviceMonitorNamespaceSelector,ruleSelector,ruleNamespaceSelector}'
+kubectl --context "$CONTEXT" -n observability get servicemonitor,prometheusrule --show-labels
+kubectl --context "$CONTEXT" -n business get deployments,pods -o wide
+curl -fsS "$PROM/api/v1/rules" | jq -e '
+  [.data.groups[] | select(.name == "mcp.reload.business") | .rules[]] as $r |
+  ($r | length &gt; 6) and
+  all($r[]; .health == "ok" and (.lastError // "") == "") and
+  ([$r[] | select(.type == "alerting") | .name] | sort) ==
+  ["MCPConfigChecksStalled","MCPConfigEvidenceMissing","MCPConfigPolicyTargetMissing",
+   "MCPConfigReloadRejected","MCPConfigRevisionPending","MCPConfigRevocationUnconfirmed"]'</code></pre>
+  <p data-lang="en">Keep two Gateway pods and two receiver pods. Stage a release on one reader. Reject one malformed candidate, remove a scrape grant, restore it and replace a pod. Verify the four states, current UID and timing after each step. For an urgent withdrawal require immediate alert evaluation, a matching target on every pod and actual denied requests to each replica. Retain the denial during rollback. See <a href="Observability.html#reload-alerts">alert triage</a>. A healthy rule and a firing alert prove evaluation only. The Minikube example disables Alertmanager. Verify notification delivery separately through the site's approved test route before production.</p>
+  <p data-lang="zh">保留两个 Gateway 副本和两个接收端副本。先只更新一个读取器，再测试无效候选、撤销抓取授权、恢复和替换 Pod。每一步都核对四种状态、当前 UID 和时间。紧急撤权要求立即触发告警求值、所有 Pod 与目标匹配，并逐副本实测拒绝。回滚时仍须保持拒绝。参见<a href="Observability.html#reload-alerts">告警排查</a>。规则健康和告警触发仅能证明求值有效。Minikube 示例关闭了 Alertmanager。生产上线前需通过现场认可的测试通道单独验证通知送达。</p>
+
   <h2 id="restricted-cluster">
     <span data-lang="zh">隔离集群验证（E01–E11 与 E18）</span>
     <span data-lang="en">Restricted cluster (E01–E11 &amp; E18)</span>

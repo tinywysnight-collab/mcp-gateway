@@ -43,7 +43,7 @@ def all_panels(raw):
 
 
 def panels(raw):
-    selected = [p for p in all_panels(raw) if p["id"] >= 20]
+    selected = [p for p in all_panels(raw) if 20 <= p["id"] <= 25]
     assert len(selected) == 6 and 'scope="global"' in str(selected)
     return selected
 

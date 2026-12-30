@@ -1,0 +1,5 @@
+# Merge into the existing kube-prometheus-stack release only when using
+# monitoring.reload.enabled. Preserve any other site-approved entries.
+kube-state-metrics:
+  metricLabelsAllowlist:
+    - configmaps=[monitoring.example.com/revision,monitoring.example.com/urgency]

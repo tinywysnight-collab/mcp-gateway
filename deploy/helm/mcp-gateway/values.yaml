@@ -40,12 +40,49 @@ networkPolicies:
 
 # Prometheus Operator ServiceMonitors in namespaces.observability
 monitoring:
+  # Attach a stable identity at discovery. This chart serves one cluster.
+  cluster: mcp
+  # Only for starter images that understand metricsListen. Grant metrics.read centrally.
+  receiverMetrics:
+    enabled: false
   serviceMonitors:
     enabled: true
     labels:
       team: gateway
     interval: 30s
     scrapeTimeout: 10s
+  # A trusted inventory and independent release targets enable reconciliation.
+  reload:
+    enabled: false
+    labels:
+      team: gateway
+      release: kube-prometheus-stack
+    inventory:
+      service: kube-prometheus-stack-kube-state-metrics
+      job: kube-state-metrics
+      interval: 30s
+      scrapeTimeout: 10s
+    # Positive whole seconds, minutes or hours. The receiver's 250ms poll
+    # rounds up to one second, below the minimum scrape freshness window.
+    checkPeriods:
+      gateway: 30s
+      receiver: 1s
+      remote: 5m
+    # cert-manager renewals default to health only. Other TLS is managed.
+    # Override a specific workload with "managed" or "health".
+    tlsModes: {}
+    # External Deployment names mapped to their application container and scopes.
+    # externalWorkloads:
+    #   inventory:
+    #     container: app
+    #     checkPeriod: 30s
+    #     readers: {policy: policy, jwtkeys: internal-jwtkeys, tls: health}
+    externalWorkloads: {}
+    alerts:
+      enabled: false
+      pendingFor: 5m
+      missingFor: 2m
+      runbookURL: ""
   # Requires Prometheus Operator rule discovery and an HTTPS runbook.
   # Use the effective serviceMonitors.interval even with external scraping.
   toolAlerts:

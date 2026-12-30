@@ -31,11 +31,16 @@ func TestStructuredEvents(t *testing.T) {
 	rules.Watch(ctx, monitor.Events())
 	for _, component := range []string{"routes", "mtls", "jwtkeys"} {
 		ctx, cancel := context.WithCancel(t.Context())
-		refresh.Run(ctx, nil, time.Millisecond, monitor.Events().With("component", component), func() (bool, error) {
+		var state refresh.Tracker
+		state.Publish("v1", func() {})
+		state.Watch(ctx, nil, time.Millisecond, monitor.Events(), component, func() (bool, error) {
 			cancel()
 			if component == "jwtkeys" {
-				return false, errors.New("unsafe input\nexample-secret")
+				err := errors.New("unsafe input\nexample-secret")
+				state.Checked(err)
+				return false, err
 			}
+			state.Publish("v2", func() {})
 			return true, nil
 		})
 		cancel()
@@ -44,8 +49,8 @@ func TestStructuredEvents(t *testing.T) {
 		t.Fatal("logged a raw reload error")
 	}
 	rows := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(rows) != 4 {
-		t.Fatalf("expected four single-line events, got %d", len(rows))
+	if len(rows) != 7 {
+		t.Fatalf("expected seven single-line events, got %d", len(rows))
 	}
 	for i, row := range rows {
 		var item map[string]any
@@ -55,14 +60,17 @@ func TestStructuredEvents(t *testing.T) {
 		if strings.Count(row, `"service":`) != 1 || item["service"] != "gateway" || item["log_type"] != "event" {
 			t.Fatal("incorrect service or log type")
 		}
-		if item["event"] != []string{"policy_loaded", "reload_completed", "reload_completed", "reload_rejected"}[i] ||
-			item["component"] != []string{"policy", "routes", "mtls", "jwtkeys"}[i] {
+		if item["event"] != []string{"policy_loaded", "routes_loaded", "routes_loaded", "reload_completed", "reload_completed", "reload_completed", "reload_rejected"}[i] ||
+			item["component"] != []string{"policy", "routes", "routes", "mtls", "mtls", "jwtkeys", "jwtkeys"}[i] {
 			t.Fatalf("incorrect event %s", row)
 		}
 		if i == 0 && item["policy_version"] != "v1" {
 			t.Fatal("missing policy version")
 		}
-		if i == 3 && item["level"] != "ERROR" {
+		if i < 6 && (item["origin"] != []string{"startup", "startup", "reload", "startup", "reload", "startup"}[i] || item["revision"] == nil) {
+			t.Fatal("missing activation evidence")
+		}
+		if i == 6 && (item["level"] != "ERROR" || item["revision"] != "v1") {
 			t.Fatal("missing error level")
 		}
 	}

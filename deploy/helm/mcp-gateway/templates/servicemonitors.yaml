@@ -2,6 +2,13 @@
 {{- if .Values.monitoring.serviceMonitors.enabled }}
 {{- $sm := .Values.monitoring.serviceMonitors -}}
 {{- $targets := list (dict "name" "gateway" "dns" .Values.workloads.gateway.dns) -}}
+{{- if .Values.monitoring.receiverMetrics.enabled }}
+{{- range $name, $svc := dict "mcp-notes" .Values.workloads.mcpNotes "mcp-projects" .Values.workloads.mcpProjects "rest-profile" .Values.workloads.restProfile "rest-reports" .Values.workloads.restReports }}
+{{- if $svc.enabled }}
+{{- $targets = append $targets (dict "name" $name "dns" $svc.dns) }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- range $i, $t := $targets }}
 {{- if gt $i 0 }}
 ---
@@ -33,6 +40,12 @@ spec:
         - sourceLabels: [__meta_kubernetes_pod_ready]
           regex: "true"
           action: keep
+        - sourceLabels: [__meta_kubernetes_pod_uid]
+          targetLabel: pod_uid
+        - sourceLabels: [__meta_kubernetes_service_name]
+          targetLabel: workload
+        - targetLabel: cluster
+          replacement: {{ $.Values.monitoring.cluster | quote }}
       tlsConfig:
         {{- include "mcp-gateway.monitorTLSConfig" (dict "root" $ "serverName" $t.dns) | nindent 8 }}
 {{- end }}

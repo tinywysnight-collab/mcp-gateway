@@ -136,3 +136,12 @@ func parse(data []byte, alg, pemID string) (keyset, error) {
 	}
 	return out, nil
 }
+
+// PublicRevision uses the same parser and algorithm pins as the local verifier.
+func PublicRevision(raw []byte, kid, alg string) (string, error) {
+	keys, err := parse(raw, alg, kid)
+	if err != nil {
+		return "", err
+	}
+	return keyRevision(keys), nil
+}

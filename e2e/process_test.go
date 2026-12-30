@@ -153,6 +153,13 @@ func temporaryPorts(t *testing.T) demokit.Ports {
 		defer l.Close()
 		*a = l.Addr().String()
 	}
+	p.ReceiverMetrics = map[string]string{}
+	for _, name := range []string{"mcp-notes", "mcp-projects", "rest-profile", "rest-reports"} {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		testkit.Check(t, err)
+		defer l.Close()
+		p.ReceiverMetrics[name] = l.Addr().String()
+	}
 	return p
 }
 

@@ -15,14 +15,20 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func TestFiveProcesses(t *testing.T) {
-	if testing.Short() {
-		t.Skip("multi-process acceptance test")
-	}
+func buildDemos(t *testing.T) string {
+	t.Helper()
 	bin := t.TempDir()
 	if output, err := exec.Command("go", "build", "-o", bin, "../demos/mcp-notes", "../demos/mcp-projects", "../demos/rest-profile", "../demos/rest-reports").CombinedOutput(); err != nil {
 		t.Fatalf("build demo servers: %s", output)
 	}
+	return bin
+}
+
+func TestFiveProcesses(t *testing.T) {
+	if testing.Short() {
+		t.Skip("multi-process acceptance test")
+	}
+	bin := buildDemos(t)
 	for _, mode := range []string{"local", "entra"} {
 		t.Run(mode, func(t *testing.T) {
 			s := startStack(t, bin, mode)

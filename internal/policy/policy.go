@@ -43,6 +43,7 @@ type snapshot struct {
 }
 
 type Store struct {
+	State                 refresh.Tracker
 	file, service, tenant string
 	mu                    sync.Mutex
 	current               atomic.Pointer[snapshot]
@@ -65,10 +66,15 @@ func NewForTenant(file, service, tenant string) (*Store, error) {
 	return p, nil
 }
 
-func (p *Store) Reload() (bool, error) {
+func (p *Store) Reload() (changed bool, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	data, err := os.ReadFile(p.file)
+	defer func() {
+		if !changed {
+			p.State.Checked(err, data)
+		}
+	}()
 	if err != nil {
 		return false, err
 	}
@@ -127,23 +133,13 @@ func (p *Store) Reload() (bool, error) {
 		doc.Roles = nil
 	}
 	// No rules for this receiver means no access.
-	p.current.Store(&snapshot{Version: doc.Version, Rules: doc.Services[p.service], Roles: doc.Roles, Groups: doc.EntraGroupRoles[p.tenant], raw: data})
+	next := &snapshot{Version: doc.Version, Rules: doc.Services[p.service], Roles: doc.Roles, Groups: doc.EntraGroupRoles[p.tenant], raw: data}
+	p.State.PublishVersion(doc.Version, func() { p.current.Store(next) })
 	return true, nil
 }
 
 func (p *Store) Watch(ctx context.Context, log *slog.Logger) {
-	if log == nil {
-		log = slog.Default()
-	}
-	log = log.With("component", "policy")
-	log.Info("policy loaded", "event", "policy_loaded", "policy_version", p.current.Load().Version)
-	refresh.Run(ctx, []string{p.file}, 30*time.Second, log, func() (bool, error) {
-		changed, err := p.Reload()
-		if changed {
-			log.Info("policy loaded", "event", "policy_loaded", "policy_version", p.current.Load().Version)
-		}
-		return false, err
-	})
+	p.State.Watch(ctx, []string{p.file}, 30*time.Second, log, "policy", p.Reload)
 }
 
 func (r rule) matches(peer *x509.Certificate) bool {

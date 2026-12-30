@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -9,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -328,6 +331,17 @@ func TestOAuthBrokerMultiReplicaFlowAndSecurity(t *testing.T) {
 	if changed, err := replicaA.Reload(); err != nil || !changed {
 		t.Fatal("state key did not rotate")
 	}
+	state := replicaA.State.Snapshot()
+	if !state.Success || state.Revision != "unavailable" || state.Reloads != 2 || state.Rejections != 1 {
+		t.Fatal(state)
+	}
+	var out bytes.Buffer
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	replicaA.Watch(ctx, slog.New(slog.NewJSONHandler(&out, nil)))
+	if !strings.Contains(out.String(), `"revision":"unavailable"`) || strings.Contains(out.String(), nextKey) || strings.Contains(out.String(), originalKey) || strings.Contains(out.String(), "entra-secret") {
+		t.Fatal("unsafe broker events")
+	}
 	if _, err := replicaA.Authenticate(t.Context(), tok.AccessToken, "/mcp/orders"); err == nil {
 		t.Fatal("old ticket still valid after changing state key")
 	}
@@ -467,10 +481,10 @@ func TestOAuthBrokerShortOuterExpiryCapsInternalJWT(t *testing.T) {
 	cfg := config.Entra{
 		Tenant: testkit.Tenant, Application: testkit.Application, Scope: "gateway.access",
 		OAuth: &config.EntraOAuth{
-			PublicURL:           "https://gateway.internal.company.com",
-			IssuerURL:           "https://auth.internal.company.com",
-			ClientSecretFile:    secFile,
-			StateKeyFile:        keyFile,
+			PublicURL:            "https://gateway.internal.company.com",
+			IssuerURL:            "https://auth.internal.company.com",
+			ClientSecretFile:     secFile,
+			StateKeyFile:         keyFile,
 			PreauthorizedClients: map[string][]string{"vscode-copilot": {"https://vscode.dev/redirect"}},
 		},
 	}
@@ -494,7 +508,7 @@ func TestOAuthBrokerShortOuterExpiryCapsInternalJWT(t *testing.T) {
 	verifier := strings.Repeat("v", 43)
 	q := url.Values{
 		"response_type": {"code"}, "client_id": {"vscode-copilot"},
-		"redirect_uri": {"https://vscode.dev/redirect"},
+		"redirect_uri":   {"https://vscode.dev/redirect"},
 		"code_challenge": {pkceS256(verifier)}, "code_challenge_method": {"S256"},
 		"state": {"s1"}, "resource": {"https://gateway.internal.company.com/mcp/notes"},
 	}

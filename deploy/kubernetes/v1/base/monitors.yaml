@@ -21,6 +21,12 @@ spec:
         - sourceLabels: [__meta_kubernetes_pod_ready]
           regex: "true"
           action: keep
+        - sourceLabels: [__meta_kubernetes_pod_uid]
+          targetLabel: pod_uid
+        - sourceLabels: [__meta_kubernetes_service_name]
+          targetLabel: workload
+        - targetLabel: cluster
+          replacement: mcp
       tlsConfig:
         serverName: gateway.business.svc.cluster.local
         ca:

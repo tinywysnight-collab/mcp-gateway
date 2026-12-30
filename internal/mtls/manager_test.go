@@ -80,6 +80,7 @@ func TestSeparateSecrets(t *testing.T) {
 	next := b.issue(t, "order", 11, true)
 	f, m := setup(t, old, "order")
 	original := m.active.Load()
+	initial := m.State.Snapshot()
 	write(t, f.Certificate, next.chain)
 	if _, e := m.Reload(); e == nil {
 		t.Fatal("accepted wrong key")
@@ -91,16 +92,23 @@ func TestSeparateSecrets(t *testing.T) {
 	if m.active.Load() != original {
 		t.Fatal("replaced valid snapshot")
 	}
+	if got := m.State.Snapshot(); got.Revision != initial.Revision || got.Applied != initial.Applied || got.Success || got.Rejections != 2 {
+		t.Fatal(got)
+	}
 	write(t, f.TrustBundle, append(a.raw, b.raw...))
 	changed, e := m.Reload()
 	check(t, e)
 	if !changed || m.active.Load().pair.Leaf.SerialNumber.Int64() != 11 {
 		t.Fatal("no rotation")
 	}
+	rotated := m.State.Snapshot()
+	if rotated.Revision == initial.Revision || rotated.Reloads != 1 || !rotated.Success {
+		t.Fatal(rotated)
+	}
 	write(t, f.TrustBundle, b.raw)
 	changed, e = m.Reload()
 	check(t, e)
-	if !changed || len(m.active.Load().roots.Subjects()) != 1 {
+	if !changed || len(m.active.Load().roots.Subjects()) != 1 || m.State.Snapshot().Revision == rotated.Revision || m.State.Snapshot().Reloads != 2 {
 		t.Fatal("CA-only update lost")
 	}
 }

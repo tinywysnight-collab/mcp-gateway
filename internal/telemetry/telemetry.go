@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"example.com/mcp-gateway/internal/policy"
+	"example.com/mcp-gateway/internal/refresh"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -300,6 +301,10 @@ func (m *Monitor) Begin(ctx context.Context, trustedParent http.Header) (context
 			m.retries.WithLabelValues(a.Protocol, a.Operation, target).Add(float64(a.RetryCount))
 		}
 		sc := span.SpanContext()
+		version := a.PolicyVersion
+		if version != "" {
+			version = refresh.SafeVersion(version)
+		}
 		log := m.log
 		if len(a.RetryReasons) > 0 {
 			log = log.With("retry_reasons", a.RetryReasons)
@@ -320,7 +325,7 @@ func (m *Monitor) Begin(ctx context.Context, trustedParent http.Header) (context
 			"tenant_id", a.TenantID, "user_id", a.UserID, "username", a.Username, "client_id", a.ClientID, "client_ip", a.ClientIP,
 			"caller", a.Caller, "target_service", a.TargetService, "target", a.Target, "protocol", a.Protocol, "tool_group", a.ToolGroup, "operation", a.Operation,
 			"resource_type", a.ResourceType, "resource_id", a.ResourceID, "permission", a.Permission,
-			"policy_version", a.PolicyVersion, "decision", a.Decision, "outcome", a.Outcome, "reason", a.Reason,
+			"policy_version", version, "decision", a.Decision, "outcome", a.Outcome, "reason", a.Reason,
 			"retry_count", a.RetryCount, "http_status", a.HTTPStatus, "mcp_error", a.MCPError, "duration_ms", float64(elapsed.Microseconds())/1000)
 	}
 	return ctx, finish

@@ -160,11 +160,15 @@ func TestEntraMaxKeyAgeOutageAndRetirement(t *testing.T) {
 	fm := &fakeEntraMetrics{}
 	e.SetMetrics(fm)
 
+	initialState := e.State.Snapshot()
 	// Simulate Entra metadata outage for 2 hours: tokens signed with cached key still pass.
 	p.BadIssuer.Store(true)
 	now = now.Add(2 * time.Hour)
 	if _, err := e.Reload(ctx); err == nil {
 		t.Fatal("expected metadata reload error during outage")
+	}
+	if state := e.State.Snapshot(); state.Success || state.Rejections != 1 || state.Applied != initialState.Applied || state.Revision != initialState.Revision {
+		t.Fatal(state)
 	}
 	if got := fm.getAge(); got < 7199 || got > 7201 {
 		t.Fatalf("expected key age ~7200s, got %v", got)
@@ -311,6 +315,10 @@ func TestEntraUnknownKidDetachedSingleflightAndStructuredEvents(t *testing.T) {
 		t.Fatalf("unexpected structured event payload: %+v", ev)
 	}
 
+	rotated := e.State.Snapshot()
+	if rotated.Reloads != 1 || rotated.Origin != "reload" || rotated.Revision != ev["revision"] || ev["origin"] != "reload" {
+		t.Fatal(rotated)
+	}
 	// Suppressed miss within the 1-minute cooldown makes zero network calls and emits zero events.
 	eventBuf.Reset()
 	reqsAfterFirst := p.Requests.Load()
@@ -338,6 +346,9 @@ func TestEntraUnknownKidDetachedSingleflightAndStructuredEvents(t *testing.T) {
 	var evUnchanged map[string]any
 	if err := json.Unmarshal(bytes.TrimSpace(eventBuf.Bytes()), &evUnchanged); err != nil {
 		t.Fatalf("expected single-line JSON event for unchanged refresh, got %q: %v", eventBuf.String(), err)
+	}
+	if state := e.State.Snapshot(); state.Reloads != 1 || state.Applied != rotated.Applied || !state.Checked.After(rotated.Checked) || evUnchanged["origin"] != nil {
+		t.Fatal(state)
 	}
 	if evUnchanged["event"] != "reload_completed" || evUnchanged["changed"] != false || strings.Contains(eventBuf.String(), "still-unknown") {
 		t.Fatalf("unexpected unchanged refresh event: %+v", evUnchanged)

@@ -2,6 +2,10 @@
 
 适用于团队自行维护的 Amazon EKS（托管 Kubernetes）集群。Gateway 与四个零 SDK 示例服务（`mcp-notes`、`mcp-projects`、`rest-profile`、`rest-reports`）将追踪发送到 OpenTelemetry Collector，再由 Tempo 写入 Amazon S3。Grafana 负责查询。
 
+## 可选监控方案
+
+无 Prometheus Operator 时用 `kubectl kustomize deploy/kubernetes/v1/entra-unmonitored`。若使用 External Secrets，另用 `kubectl kustomize deploy/kubernetes/v1/external-secrets` 只生成应用所需资源。Gateway 保留私有监听。省略未使用的监控授权。仅监控 Gateway 时使用原方案。接入全部四个示例服务时改用 `entra-monitored`（证书分开）或 `minikube-monitored`（组合证书），只选一套。按[发布与接入指南](../../../docs/Observability.html#reload-enrollment)验证。目标 ConfigMap 由发布端维护，不随应用清单更新。
+
 ## 01 选择部署模式
 
 同一版本支持两种认证方式。每个实例必须显式选择一种，同一个入口后的所有副本使用相同模式。

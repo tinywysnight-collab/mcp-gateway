@@ -198,6 +198,9 @@ spec:
           ports:
             - {name: https, containerPort: 8443}
             - {name: health, containerPort: {{ include "mcp-gateway.healthPort" $svc }}}
+    {{- if $.Values.monitoring.receiverMetrics.enabled }}
+            - {name: metrics, containerPort: 9090}
+    {{- end }}
           readinessProbe:
             httpGet: {path: /readyz, port: health, scheme: HTTP}
             periodSeconds: 3

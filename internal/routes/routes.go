@@ -59,6 +59,7 @@ type table struct {
 }
 
 type Gateway struct {
+	State       refresh.Tracker
 	file        string
 	permissions *policy.Store
 	targets     map[string]Target
@@ -128,10 +129,15 @@ func pathPlaceholders(p string) ([]string, bool) {
 	return out, true
 }
 
-func (g *Gateway) Reload() (bool, error) {
+func (g *Gateway) Reload() (changed bool, err error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	b, err := os.ReadFile(g.file)
+	defer func() {
+		if !changed {
+			g.State.Checked(err, b)
+		}
+	}()
 	if err != nil {
 		return false, err
 	}
@@ -294,7 +300,7 @@ func (g *Gateway) Reload() (bool, error) {
 	t.groups = doc.Groups
 	g.nextGen++
 	t.gen = g.nextGen
-	g.current.Store(t)
+	g.State.PublishVersion(doc.Version, func() { g.current.Store(t) })
 	if prev != nil && (!maps.Equal(prev.services, t.services) ||
 		addedDestination(prev.http, t.http) || addedDestination(prev.tools, t.tools)) {
 		// Discovery reads the latest snapshot. One queued wakeup covers a
@@ -322,23 +328,12 @@ func (g *Gateway) Watch(ctx context.Context, log *slog.Logger) {
 }
 
 func (g *Gateway) WatchWithHook(ctx context.Context, log *slog.Logger, onChange func(map[string]Service)) {
-	if log == nil {
-		log = slog.Default()
-	}
-	log = log.With("component", "routes")
-	loaded := func() {
-		log.Info("routes loaded", "event", "routes_loaded", "routes_version", g.current.Load().version)
-	}
-	loaded()
-	refresh.Run(ctx, []string{g.file}, 30*time.Second, log, func() (bool, error) {
+	g.State.Watch(ctx, []string{g.file}, 30*time.Second, log, "routes", func() (bool, error) {
 		changed, err := g.Reload()
-		if changed {
-			loaded()
-			if onChange != nil {
-				onChange(g.Services())
-			}
+		if changed && onChange != nil {
+			onChange(g.Services())
 		}
-		return false, err
+		return changed, err
 	})
 }
 
@@ -374,9 +369,11 @@ func (v View) EffectiveDescriptionSuffix(group string, route Route) string {
 	}
 	return v.t.groupSettings[group].DescriptionSuffix
 }
-func (v View) Service(name string) Service  { return v.t.services[name] }
-func (v View) Generation() uint64           { return v.t.gen }
-func (v View) Allows(action string) bool    { return !v.anonymous && action != "" && v.grants.Allows(action) }
+func (v View) Service(name string) Service { return v.t.services[name] }
+func (v View) Generation() uint64          { return v.t.gen }
+func (v View) Allows(action string) bool {
+	return !v.anonymous && action != "" && v.grants.Allows(action)
+}
 func (v View) Permissions() []string {
 	if v.anonymous {
 		return nil

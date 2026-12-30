@@ -75,6 +75,33 @@ histogram_quantile(0.95, sum by (le, protocol, operation) (
   rate(gateway_request_duration_seconds_bucket{namespace="business", service="gateway"}[5m])
 ))</code></pre>
 
+  <h2 id="configuration-reload">
+    <span data-lang="en">Configuration &amp; Hot Reload</span>
+    <span data-lang="zh">配置与热加载</span>
+  </h2>
+  <p data-lang="en">Check the active revision first. A replacement pod may start on the target version without a hot reload. A recent reload can also load an older version. The private listener returns six samples for each enabled reader, even before the first request. Prometheus is optional. A scrape only reads the current snapshot.</p>
+  <p data-lang="zh">先核对当前版本。新 Pod 可能在启动时直接加载目标版本，最近热加载的 Pod 也可能加载了旧版本。每个已启用的读取器从首次业务请求前就提供六个样本。Prometheus 可选，抓取只读当前快照。</p>
+  <table>
+    <thead><tr><th><span data-lang="en">Metric and labels</span><span data-lang="zh">指标与标签</span></th><th><span data-lang="en">How to read it</span><span data-lang="zh">如何判断</span></th></tr></thead>
+    <tbody>
+      <tr><td><code>config_active_info{component,revision,origin}</code></td><td><span data-lang="en">One gauge at 1. Origin is <code>startup</code> or <code>reload</code>. The next activation replaces this series.</span><span data-lang="zh">唯一值为 1 的当前状态。来源是启动 <code>startup</code> 或热加载 <code>reload</code>。新版本生效后替换旧序列。</span></td></tr>
+      <tr><td><code>config_last_applied_timestamp_seconds{component}</code></td><td><span data-lang="en">Unix time in seconds of the last activation, including startup.</span><span data-lang="zh">最近一次生效的 Unix 秒时间戳，含启动。</span></td></tr>
+      <tr><td><code>config_last_check_timestamp_seconds{component}</code></td><td><span data-lang="en">Unix time of the last completed check, including failures and unchanged input.</span><span data-lang="zh">最近一次检查完成的 Unix 秒时间戳，含失败和无变更。</span></td></tr>
+      <tr><td><code>config_last_reload_success{component}</code></td><td><span data-lang="en">1 for a valid check, 0 for a failure. Restoring the last valid file clears the failure without a new activation.</span><span data-lang="zh">检查成功为 1，失败为 0。恢复原有效文件会清除失败状态，生效时间保持不变。</span></td></tr>
+      <tr><td><code>config_reload_total{component,result}</code></td><td><span data-lang="en">Two counters start at zero. <code>success</code> counts runtime changes. <code>rejected</code> counts distinct consecutive file failures and each failed fetch.</span><span data-lang="zh">两个计数器从零开始。<code>success</code> 只计运行中生效的变更。<code>rejected</code> 对连续相同的无效文件只计一次，每次实际远程抓取失败各计一次。</span></td></tr>
+    </tbody>
+  </table>
+  <p data-lang="en">All readers use <code>policy</code> and <code>tls</code>. The Gateway also reports <code>routes</code>. Local mode adds <code>users</code> and <code>jwtkeys</code>. Receivers check their own internal <code>jwtkeys</code>. Entra mode adds <code>entra_keys</code> and, when enabled, <code>entra_oauth</code>. The broker only reports health. Compare public certificate chains, trust roots and verification sets using their <code>p-</code> revisions. Use a distinct safe release ID for every YAML change and rollback. <code>unavailable</code> cannot confirm a release.</p>
+  <p data-lang="zh">全部进程都有 <code>policy</code> 和 <code>tls</code>。Gateway 还有 <code>routes</code>。本地模式增加 <code>users</code> 和 <code>jwtkeys</code>。接收端的 <code>jwtkeys</code> 对应独立的内部验签密钥集。Entra 模式增加 <code>entra_keys</code>，启用代理后还有只观察健康状态的 <code>entra_oauth</code>。公开证书链、信任根及验签密钥集使用 <code>p-</code> 版本。每次 YAML 变更或回滚都要使用新的安全版本号。<code>unavailable</code> 无法确认版本。</p>
+  <pre><code>config_active_info{component="policy",origin="reload",revision="v12"} 1
+config_reload_total{component="policy",result="success"} 1
+config_reload_total{component="policy",result="rejected"} 0</code></pre>
+  <p data-lang="en">Correlate events with the pod and container start. Gateway events <code>policy_loaded</code>, <code>routes_loaded</code> and <code>users_loaded</code> retain their version fields. Other readers emit <code>reload_completed</code>. The Gateway logs the TLS component as <code>mtls</code>. Ignore <code>changed=false</code> when counting changes. A <code>reload_rejected</code> event identifies the retained revision. These examples show selected fields only.</p>
+  <p data-lang="zh">按 Pod 和容器启动时间关联事件。Gateway 的 <code>policy_loaded</code>、<code>routes_loaded</code>、<code>users_loaded</code> 保留原有版本字段，其他读取器发出 <code>reload_completed</code>。Gateway 的 TLS 日志组件名为 <code>mtls</code>。统计变更时排除 <code>changed=false</code>。<code>reload_rejected</code> 记录继续使用的版本。下面只展示部分字段。</p>
+  <pre><code>{"component":"policy","event":"policy_loaded","origin":"startup","revision":"v11","policy_version":"v11"}
+{"component":"policy","event":"policy_loaded","origin":"reload","revision":"v12","policy_version":"v12"}
+{"component":"policy","event":"reload_rejected","revision":"v12","reason":"validation_failed","retained":true}</code></pre>
+
   <h2 id="protect-metrics">
     <span data-lang="zh">保护 <code>/metrics</code> 端口</span>
     <span data-lang="en">Protect the metrics endpoint</span>
@@ -113,11 +140,74 @@ spec:
         - sourceLabels: [__meta_kubernetes_pod_ready]
           regex: "true"
           action: keep
+        - sourceLabels: [__meta_kubernetes_pod_uid]
+          targetLabel: pod_uid
+        - sourceLabels: [__meta_kubernetes_service_name]
+          targetLabel: workload
+        - targetLabel: cluster
+          replacement: mcp
       tlsConfig:
         serverName: gateway.business.svc.cluster.local
         ca: {secret: {name: enterprise-ca, key: ca.crt}}
         cert: {secret: {name: prometheus-scrape-cert, key: tls.crt}}
         keySecret: {name: prometheus-scrape-key, key: tls.key}</code></pre>
+
+  <h3 id="reload-enrollment">
+    <span data-lang="en">Enroll and publish a release</span>
+    <span data-lang="zh">接入监控与发布版本</span>
+  </h3>
+  <p data-lang="en">For manual import, run this command from the repository root with Helm and PyYAML installed. In Grafana, import <code>gateway-hot-reload.json</code> and choose your Prometheus data source. It opens on the policy reader and has its own dashboard ID. Use <code>gateway-dashboard.json</code> for the full overview. Its last section contains the same panels. The export also includes <code>gateway-servicemonitor.yaml</code>. Adjust the cluster label, namespaces and selectors for your site.</p>
+  <p data-lang="zh">手动导入时，准备好 Helm 和 PyYAML，在仓库根目录运行以下命令。到 Grafana 导入 <code>gateway-hot-reload.json</code>，选择已有的 Prometheus 数据源。独立看板有自己的 ID，默认显示权限策略。完整总览 <code>gateway-dashboard.json</code> 的最后一节包含相同面板。命令同时导出 <code>gateway-servicemonitor.yaml</code>。按实际环境调整集群标签、命名空间和选择器。</p>
+  <pre><code>python3 deploy/helm/export-monitoring.py --out output/gateway-monitoring</code></pre>
+  <p data-lang="en">Put <code>version: v12</code> at the top level of the <a href="../deploy/kubernetes/v1/permissions.example.yaml">permissions file</a>, alongside <code>roles</code> and <code>services</code>. The release owner assigns a fresh version for each change, including rollbacks. The same rule applies separately to the routes file and local users file. The application never increments this field or uses Kubernetes <code>resourceVersion</code> as the release ID.</p>
+  <p data-lang="zh">在 <a href="../deploy/kubernetes/v1/permissions.example.yaml">permissions.yaml</a> 顶层填写 <code>version: v12</code>，与 <code>roles</code>、<code>services</code> 同级。发布方每次修改或回滚都要分配新版本号。<code>routes.yaml</code> 和本地 <code>users.yaml</code> 各自维护版本。应用不会自动递增这个字段，也不会用 Kubernetes 的 <code>resourceVersion</code> 作为发布版本。</p>
+  <p data-lang="en">Updating the mounted Secret is enough to trigger a check once the file reaches each pod. For External Secrets, change the source value. To track rollout progress, publish the desired version from that same approved file before the update. The helper writes only the target ConfigMap. A Secret change alone leaves the previous target in place. A pod can then show <code>Pending</code> even after a successful reload.</p>
+  <p data-lang="zh">只需更新挂载的 Secret，各 Pod 收到文件后就会检查并热加载。使用 External Secrets 时更新上游值。要跟踪发布进度，先用同一份已批准文件发布目标版本，再更新 Secret。辅助命令只写目标 ConfigMap。单独更新 Secret 会保留原来的目标，Pod 即使热加载成功也可能显示 <code>Pending</code>。</p>
+  <p data-lang="en">These switches use an existing monitoring stack. None installs Prometheus. For a manual ServiceMonitor and Grafana import, leave <code>serviceMonitors.enabled</code>, <code>grafanaDashboard.enabled</code> and <code>toolAlerts.enabled</code> off. To let Helm own the monitor, enable the first switch. A manually managed monitor needs its own credentials. The operator reads the CA (certificate authority) bundle, client certificate and client key from Secrets in the monitor namespace. Match the service DNS name, verify both trust directions and grant the monitoring identity only <code>metrics.read</code>. Never import private keys into Grafana.</p>
+  <p data-lang="zh">这些开关使用已有监控栈，都不会安装 Prometheus。手动维护 ServiceMonitor 并导入 Grafana 时，<code>serviceMonitors.enabled</code>、<code>grafanaDashboard.enabled</code>、<code>toolAlerts.enabled</code> 均可关闭。由 Helm 管理抓取配置时打开第一项。手动管理时要自行准备抓取凭据。Operator 从 ServiceMonitor 所在命名空间的 Secret 引用 CA（证书颁发机构）信任包、客户端证书和私钥。匹配服务 DNS 名称，确认双向信任，在各接收端只给监控身份授予 <code>metrics.read</code>。Grafana 不需要私钥。</p>
+  <p data-lang="en">Deploy compatible receivers first. Add the <a href="../deploy/kubernetes/v1/permissions.example.yaml">explicit monitoring grants</a> to a fresh policy release. Set <code>monitoring.receiverMetrics.enabled=true</code> or use the monitored overlay. Verify one ready target per pod. To compare with intent, merge the <a href="../deploy/kubernetes/v1/kube-state-metrics-reload-values.yaml">two-label allowlist</a> into the existing kube-state-metrics installation. Set <code>monitoring.reload.enabled=true</code>. Match its inventory job, service, scrape intervals and rule labels to the cluster. Enroll outside Deployments under <code>externalWorkloads</code>. Missing readers, including older A2UI images, remain unknown.</p>
+  <p data-lang="zh">先更新兼容的接收端，再用新策略版本加入<a href="../deploy/kubernetes/v1/permissions.example.yaml">明确的监控授权</a>。启用 <code>monitoring.receiverMetrics.enabled=true</code> 或使用带监控的 Kustomize 方案，确认每个就绪 Pod 各有一个目标。若要核对发布版本，将<a href="../deploy/kubernetes/v1/kube-state-metrics-reload-values.yaml">两个标签的白名单</a>合并进现有 kube-state-metrics。启用 <code>monitoring.reload.enabled=true</code>，按集群设置清单任务、服务、抓取周期和规则标签。外部 Deployment 在 <code>externalWorkloads</code> 登记。没有指标的读取器（包括旧版 A2UI）保持未知。</p>
+  <p data-lang="en">Keep one <a href="../deploy/kubernetes/v1/reload-intent.example.yaml">target ConfigMap</a> per input in the monitoring namespace. Only the release owner may update these exact names. Keep them outside Helm. Use a durable, private history directory with mode 0700 for each publisher. Render from the approved artifact. Publish before distributing the same bytes to the direct Secret or external store. Verify the target in Prometheus after distribution. A visible target alone cannot confirm application. If monitoring is down, follow the normal emergency withdrawal procedure and record the release as unconfirmed.</p>
+  <p data-lang="zh">每份输入在监控命名空间用一个固定名称的<a href="../deploy/kubernetes/v1/reload-intent.example.yaml">目标 ConfigMap</a>。只允许发布负责人更新，交由 Helm 之外的发布流程维护。发布端使用权限为 0700 的持久私有历史目录。从已批准文件预览，先发布目标，再将相同内容写入直接管理的 Secret 或外部机密库。分发后再次核对 Prometheus 中的目标。看到目标只能证明声明已送达。监控故障时照常执行紧急撤权流程，并记录为未确认。</p>
+  <pre><code>go build -o /tmp/reload-intent ./cmd/reload-intent
+/tmp/reload-intent -scope policy -file "$APPROVED/permissions.yaml" -urgent
+/tmp/reload-intent -action publish -context "$CONTEXT" -history "$HISTORY" \
+  -prometheus "$PROM" -scope policy -file "$APPROVED/permissions.yaml" -urgent
+/tmp/reload-intent -action verify -history "$HISTORY" -prometheus "$PROM" \
+  -scope policy -file "$APPROVED/permissions.yaml" -urgent
+/tmp/reload-intent -scope gateway-tls -file "$APPROVED/tls.crt" -ca "$APPROVED/ca.crt"
+/tmp/reload-intent -scope internal-jwtkeys -file "$APPROVED/internal.pem" -kid internal-1</code></pre>
+  <p data-lang="en">Use <code>policy</code>, <code>routes</code>, <code>users</code>, <code>local-jwtkeys</code>, <code>internal-jwtkeys</code> and <code>&lt;workload&gt;-tls</code> as applicable. Use the actual PEM key ID and algorithm. Automatic cert-manager renewals are health-only by default. To roll back YAML, preserve revocations and use a fresh ID. For an exporter rollback turn off alerts, then recording rules and receiver listeners before reverting the images. Remove only obsolete grants.</p>
+  <p data-lang="zh">范围按实际情况选择 <code>policy</code>、<code>routes</code>、<code>users</code>、<code>local-jwtkeys</code>、<code>internal-jwtkeys</code> 和 <code>&lt;工作负载&gt;-tls</code>。PEM 密钥标识和算法必须与实际配置一致。cert-manager 自动续期默认只看健康状态。回滚 YAML 时保留撤权并使用新版本。回滚指标实现时，先关闭告警，再关闭记录规则、接收端监听，最后回退镜像。仅移除不再需要的监控授权。</p>
+  <h3 id="reload-logs">
+    <span data-lang="en">Check current container logs without Prometheus</span>
+    <span data-lang="zh">没有 Prometheus 时检查当前容器日志</span>
+  </h3>
+  <pre><code>python3 deploy/kubernetes/v1/check-reload-logs.py --context "$CONTEXT" \
+  --namespace business --revision v12 gateway mcp-notes mcp-projects rest-profile rest-reports</code></pre>
+  <p data-lang="en">List every expected Deployment. The helper uses the examples' name labels and a matching container name. Use <code>deployment:container</code> to override the latter. It checks the pod UID, current container start, readiness and startup event before considering later loads. Missing history, an unresolved rejection or changing inventory gives <code>unconfirmed</code>. <code>observed</code> means the latest retained activation matches. Logs cannot prove check freshness or the absence of later lost events. Verify sensitive denials directly.</p>
+  <p data-lang="zh">列全预期的 Deployment。工具使用示例中的名称标签和同名容器，也可写 <code>deployment:container</code>。先核对 Pod UID、当前容器启动时间、就绪状态和启动事件，再查看后续加载。历史缺失、拒绝后未见新加载或清单变化均为 <code>unconfirmed</code>。<code>observed</code> 只表示现存日志中最后生效的版本匹配。日志不能证明检查仍在进行，也无法排除后续事件丢失。敏感撤权需要直接验证拒绝结果。</p>
+
+  <h3 id="reload-alerts">
+    <span data-lang="en">Triage a reload alert</span>
+    <span data-lang="zh">处理热加载告警</span>
+  </h3>
+  <p data-lang="en">Start with the <strong>Configuration &amp; Hot Reload</strong> table. Filter by workload and reader. Applied means a fresh match. Pending means a healthy reader on a different version. Rejected means the latest timely check failed. Unknown means evidence is incomplete. Each managed reader on each current pod appears once. The separate health mode has no desired target. Direct samples without rules show <code>observed</code>. Use <code>mcp_reload:complete</code> to check a complete release across all readers sharing a marker. Require value 1 for the intended version. A missing result, a zero replica target or an inventory gap cannot confirm a release.</p>
+  <p data-lang="zh">先看 <strong>Configuration &amp; Hot Reload</strong> 表，按工作负载和读取器筛选。Applied 表示新鲜证据与目标匹配。Pending 表示检查成功但版本不同。Rejected 表示最近一次有效期内的检查失败。Unknown 表示证据不足。每个当前 Pod 的每个托管读取器只计一次。健康模式不设目标。未启用记录规则时，直接样本显示 <code>observed</code>。使用 <code>mcp_reload:complete</code> 核对共享同一发布声明的全部读取器，要求预期版本的值为 1。结果缺失、副本目标为零或清单不全都不能确认发布。</p>
+  <p data-lang="en">Check the <a href="Verification.html#reload-verification">rule selectors and evaluation</a> before enabling <code>monitoring.reload.alerts.enabled</code>. Supply an HTTPS <code>runbookURL</code> for the on-call team. These rules need no user traffic. Alertmanager delivery requires its own test.</p>
+  <p data-lang="zh">启用 <code>monitoring.reload.alerts.enabled</code> 前检查<a href="Verification.html#reload-verification">规则选择和求值</a>。为值班团队配置 HTTPS <code>runbookURL</code>。这些规则无需用户流量。Alertmanager 是否送达要单独测试。</p>
+  <table>
+    <thead><tr><th><span data-lang="en">Alert</span><span data-lang="zh">告警</span></th><th><span data-lang="en">Action</span><span data-lang="zh">操作</span></th></tr></thead>
+    <tbody>
+      <tr><td><code>MCPConfigReloadRejected</code></td><td><span data-lang="en">Immediate. Check <code>reload_rejected</code>, the retained version and file sync. A counter increase over three scrape periods can catch a failure that has cleared.</span><span data-lang="zh">立即检查 <code>reload_rejected</code>、保留版本和文件同步情况。三个抓取周期内计数器的增加可以发现已恢复的短暂失败。</span></td></tr>
+      <tr><td><code>MCPConfigRevisionPending</code></td><td><span data-lang="en">After <code>pendingFor</code> (5m by default), compare the same desired revision with distribution and mount progress. A new target restarts the wait.</span><span data-lang="zh">等待 <code>pendingFor</code>（默认 5 分钟）后核对同一目标的分发和挂载进度。目标变更会重新计时。</span></td></tr>
+      <tr><td><code>MCPConfigRevocationUnconfirmed</code><br><code>MCPConfigPolicyTargetMissing</code></td><td><span data-lang="en">Immediate. Treat the withdrawal as unconfirmed. Check the publisher and every replica, including unready pods. Test the revoked action and an allowed control directly on every affected pod. Do not rely on load-balanced requests.</span><span data-lang="zh">立即按撤权未确认处理。核对发布端和每个副本，包括未就绪 Pod。逐个直连受影响的 Pod，实测被撤销操作和仍获准的对照操作。只经过负载均衡无法覆盖所有副本。</span></td></tr>
+      <tr><td><code>MCPConfigChecksStalled</code></td><td><span data-lang="en">Scrapes work. Inspect the reader after the longer of three check periods and two scrape periods plus timeout. Entra keys normally refresh every five minutes. An old application time alone is harmless.</span><span data-lang="zh">抓取正常。检查停滞阈值取三次检查周期与两次抓取周期加超时时间的较大者。Entra 密钥通常每五分钟刷新。生效时间久远本身无需告警。</span></td></tr>
+      <tr><td><code>MCPConfigEvidenceMissing</code></td><td><span data-lang="en">After <code>missingFor</code> (2m by default), follow the reason. Check the Deployment and owner chain, readiness, current container start, monitor selection, mutual TLS and grant. Check for incomplete or conflicting samples and missing intent.</span><span data-lang="zh">超过 <code>missingFor</code>（默认 2 分钟）后按原因排查。检查 Deployment 与所属关系、就绪状态、容器启动时间、抓取选择器、双向 TLS 和授权。核对样本是否缺失、冲突或未声明目标。</span></td></tr>
+    </tbody>
+  </table>
+  <p data-lang="en">After every affected pod denies the revoked action and <code>mcp_reload:complete</code> is 1 for that urgent policy, publish the identical artifact again with <code>-verified-denials</code> and omit <code>-urgent</code>. To restore a safe configuration use a fresh version, retain the withdrawal and repeat the checks. Confirm a new TLS handshake for certificate changes. Counters reset at process start. Recent activity is an estimate. A dash or gap means the baseline or samples are missing. Use structured events for exact transitions.</p>
+  <p data-lang="zh">每个受影响 Pod 都拒绝被撤销操作，且紧急策略的 <code>mcp_reload:complete</code> 为 1 后，用同一文件加 <code>-verified-denials</code> 再发布一次，去掉 <code>-urgent</code>。回退到安全配置时使用新版本，保留撤权并重复验证。证书变更还要实测新 TLS 握手。计数器随进程重启清零。最近活动为估计值，短横线或断点表示基线或样本不足。精确变更请查结构化事件。</p>
 
   <h2 id="structured-logs">
     <span data-lang="zh">结构化 JSON 日志</span>

@@ -169,6 +169,20 @@ func TestHTTPSKeyRefresh(t *testing.T) {
 	}
 	_, e = v.Verify(token)
 	must(t, e)
+	state := v.State.Snapshot()
+	if state.Success || state.Reloads != 1 || state.Rejections != 1 {
+		t.Fatal(state)
+	}
+	if _, err := v.Reload(t.Context()); err == nil {
+		t.Fatal("accepted invalid fetch")
+	}
+	data.Store(append(jwks(t, b), '\n'))
+	if changed, err := v.Reload(t.Context()); err != nil || changed {
+		t.Fatal("same keys counted as activation")
+	}
+	if got := v.State.Snapshot(); !got.Success || got.Rejections != 2 || got.Applied != state.Applied || got.Reloads != 1 {
+		t.Fatal(got)
+	}
 	cfg.File = "extra"
 	if _, e = New(t.Context(), cfg); e == nil {
 		t.Fatal("ambiguous source")

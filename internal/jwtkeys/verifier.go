@@ -37,6 +37,7 @@ type snapshot struct {
 }
 
 type Verifier struct {
+	State  refresh.Tracker
 	cfg    Config
 	client *http.Client
 	mu     sync.Mutex
@@ -100,16 +101,26 @@ func (v *Verifier) open(ctx context.Context) (io.ReadCloser, error) {
 }
 
 // Reload publishes a complete valid key set. An error never resets its age.
-func (v *Verifier) Reload(ctx context.Context) (bool, error) {
+func (v *Verifier) Reload(ctx context.Context) (changed bool, err error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	var b []byte
+	defer func() {
+		if !changed {
+			if v.cfg.File == "" {
+				v.State.Checked(err)
+			} else {
+				v.State.Checked(err, b)
+			}
+		}
+	}()
 	r, err := v.open(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer r.Close()
 	const limit = 1 << 20
-	b, err := io.ReadAll(io.LimitReader(r, limit+1))
+	b, err = io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil {
 		return false, err
 	}
@@ -124,8 +135,22 @@ func (v *Verifier) Reload(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	v.active.Store(&snapshot{keys: keys, raw: b, loaded: time.Now()})
+	next := &snapshot{keys: keys, raw: b, loaded: time.Now()}
+	revision := keyRevision(keys)
+	if v.active.Load() != nil && v.State.Snapshot().Revision == revision {
+		v.active.Store(next)
+		return false, nil
+	}
+	v.State.Publish(revision, func() { v.active.Store(next) })
 	return true, nil
+}
+
+func keyRevision(keys keyset) string {
+	public := make([]refresh.PublicKey, 0, len(keys))
+	for id, entry := range keys {
+		public = append(public, refresh.PublicKey{ID: id, Algorithm: string(entry.alg), Key: entry.key})
+	}
+	return refresh.KeysRevision(public)
 }
 
 func (v *Verifier) Watch(ctx context.Context, log *slog.Logger) {
@@ -136,7 +161,7 @@ func (v *Verifier) Watch(ctx context.Context, log *slog.Logger) {
 	if v.cfg.File != "" {
 		paths = []string{v.cfg.File}
 	}
-	refresh.Run(ctx, paths, v.cfg.Interval, log.With("component", "jwtkeys"), func() (bool, error) { return v.Reload(ctx) })
+	v.State.Watch(ctx, paths, v.cfg.Interval, log, "jwtkeys", func() (bool, error) { return v.Reload(ctx) })
 }
 
 // Verify never performs I/O. The caller checks business claims after success.

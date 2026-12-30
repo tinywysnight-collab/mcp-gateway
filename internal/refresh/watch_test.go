@@ -24,10 +24,9 @@ func TestStartupRecheck(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		Run(ctx, []string{filepath.Join(dir, "a"), filepath.Join(dir, "b")}, time.Minute, slog.New(slog.DiscardHandler), func() (bool, error) {
+		Schedule(ctx, []string{filepath.Join(dir, "a"), filepath.Join(dir, "b")}, time.Minute, slog.New(slog.DiscardHandler), func() {
 			first <- time.Since(start)
 			cancel()
-			return false, nil
 		})
 	}()
 	select {
@@ -56,17 +55,24 @@ func TestRejectionReasonAndRetention(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			var out bytes.Buffer
-			logger := slog.New(slog.NewJSONHandler(&out, nil)).With("component", "test")
-			Run(ctx, []string{path}, time.Minute, logger, func() (bool, error) {
+			logger := slog.New(slog.NewJSONHandler(&out, nil))
+			var tracker Tracker
+			tracker.Publish("v1", func() {})
+			tracker.Watch(ctx, []string{path}, time.Minute, logger, "test", func() (bool, error) {
+				tracker.Checked(tc.err)
 				cancel()
 				return false, tc.err
 			})
-			var entry map[string]any
-			if err := json.Unmarshal(out.Bytes(), &entry); err != nil {
+			var initial, entry map[string]any
+			events := json.NewDecoder(bytes.NewReader(out.Bytes()))
+			if err := events.Decode(&initial); err != nil {
+				t.Fatal(err)
+			}
+			if err := events.Decode(&entry); err != nil {
 				t.Fatal(err)
 			}
 			if entry["event"] != "reload_rejected" || entry["reason"] != tc.want || entry["component"] != "test" ||
-				entry["retained"] != true || strings.Contains(out.String(), "private-marker") {
+				entry["retained"] != true || entry["revision"] != "v1" || strings.Contains(out.String(), "private-marker") {
 				t.Fatalf("unexpected reload record: %s", out.String())
 			}
 		})

@@ -1,0 +1,21 @@
+# Illustrative targets only. Keep these objects out of application overlays.
+# Generate them from the approved release with cmd/reload-intent.
+# Direct Secret example. Every policy reader shares this urgent target.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mcp-business-policy
+  namespace: observability
+  labels:
+    monitoring.example.com/revision: v12
+    monitoring.example.com/urgency: urgent
+---
+# External Secrets example. Only the Gateway consumes mcp/gateway/routes.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mcp-business-routes
+  namespace: observability
+  labels:
+    monitoring.example.com/revision: routes-17
+    monitoring.example.com/urgency: normal

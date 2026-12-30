@@ -31,14 +31,15 @@ const serviceName = "rest-reports"
 
 type settings struct {
 	// Only the owned record lookup is slowed, never discovery or authorization.
-	ptDelay      time.Duration
-	ptFailEvery  uint64
-	Listen       string `yaml:"listen"`
-	HealthListen string `yaml:"healthListen,omitempty"`
-	Permissions  string `yaml:"permissions"`
-	Issuer      string `yaml:"issuer"`
-	Audience    string `yaml:"audience"`
-	TLS         struct {
+	ptDelay       time.Duration
+	ptFailEvery   uint64
+	Listen        string `yaml:"listen"`
+	HealthListen  string `yaml:"healthListen,omitempty"`
+	MetricsListen string `yaml:"metricsListen,omitempty"`
+	Permissions   string `yaml:"permissions"`
+	Issuer        string `yaml:"issuer"`
+	Audience      string `yaml:"audience"`
+	TLS           struct {
 		Cert       string `yaml:"cert"`
 		Key        string `yaml:"key"`
 		CA         string `yaml:"ca"`
@@ -194,6 +195,9 @@ func loadSettings(args []string) (settings, error) {
 			return settings{}, errors.New("healthListen requires a separate host:port")
 		}
 	}
+	if err := gwauth.ValidateMetricsListen(cfg.MetricsListen, cfg.Listen, cfg.HealthListen); err != nil {
+		return settings{}, err
+	}
 	if cfg.DrainDelay != nil && *cfg.DrainDelay < 0 {
 		return settings{}, errors.New("negative drainDelay")
 	}
@@ -268,7 +272,7 @@ func main() {
 	if cfg.DrainDelay != nil && *cfg.DrainDelay >= 0 {
 		drainDelay = *cfg.DrainDelay
 	}
-	if err := gwauth.ServeWithDrainHealth(ctx, ln, healthLn, guard.TLSConfig(), handler, drainDelay, 10*time.Second, logger); err != nil {
+	if err := guard.ServeWithMetrics(ctx, ln, healthLn, cfg.MetricsListen, handler, drainDelay, 10*time.Second); err != nil {
 		logger.Error("server error", "log_type", "event", "event", "startup_failed", "reason", "listener")
 		os.Exit(1)
 	}

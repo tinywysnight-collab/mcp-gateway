@@ -2,11 +2,13 @@ package e2e
 
 import (
 	"bytes"
+	"crypto/tls"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"example.com/mcp-gateway/internal/demokit"
 	"example.com/mcp-gateway/internal/testkit"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -145,5 +147,106 @@ func (s *stack) reloadEntra(t *testing.T, notes, workspace *mcp.ClientSession) {
 	}
 	if strings.Contains(gw.logs(t), "groups-secret") {
 		t.Fatal("raw claims leaked")
+	}
+}
+
+func TestPrivateReloadEvidence(t *testing.T) {
+	if testing.Short() {
+		t.Skip("multi-process acceptance test")
+	}
+	bin := buildDemos(t)
+	foreignDir := t.TempDir()
+	testkit.Check(t, demokit.Generate(foreignDir, "../review", demokit.DefaultPorts()))
+	foreign, err := tls.LoadX509KeyPair(filepath.Join(foreignDir, "client/tls.crt"), filepath.Join(foreignDir, "client/tls.key"))
+	testkit.Check(t, err)
+	for _, mode := range []string{"local", "entra"} {
+		t.Run(mode, func(t *testing.T) {
+			s := startStack(t, bin, mode)
+			gateway := s.readerEvidence(t, "gateway")
+			var keyset string
+			for name := range s.ports.ReceiverMetrics {
+				rows := s.readerEvidence(t, name)
+				if len(rows) != 3 || rows["policy"].Revision != "v1" || rows["tls"].Revision == gateway["tls"].Revision || rows["jwtkeys"].Revision == gateway["jwtkeys"].Revision {
+					t.Fatal(name, rows)
+				}
+				if keyset != "" && keyset != rows["jwtkeys"].Revision {
+					t.Fatal("inconsistent internal key set")
+				}
+				keyset = rows["jwtkeys"].Revision
+				for _, r := range rows {
+					if !r.OK || r.Origin != "startup" || r.Rejections != 0 || r.Reloads != 0 {
+						t.Fatal(r)
+					}
+				}
+			}
+			receiver := s.apps["mcp-notes"]
+			rules := testkit.Read(t, filepath.Join(receiver.dir, "permissions.yaml"))
+			receiver.update(t, "permissions", "isolated", rules)
+			before := s.readerEvidence(t, "mcp-notes")
+			receiver.rejectPolicy(t, []byte("services: [secret-marker"))
+			after := s.readerEvidence(t, "mcp-notes")
+			if r := after["policy"]; r.OK || r.Revision != "isolated" || r.Applied != before["policy"].Applied || r.Reloads != 1 || r.Rejections != 1 {
+				t.Fatal(r)
+			}
+			receiver.update(t, "permissions", "recovered", rules)
+			for _, key := range []string{"tls", "jwtkeys"} {
+				if after[key].Applied != before[key].Applied {
+					t.Fatal("unrelated activation")
+				}
+			}
+			if s.readerEvidence(t, "gateway")["policy"].Applied != gateway["policy"].Applied || s.readerEvidence(t, "rest-profile")["policy"].Revision != "v1" {
+				t.Fatal("reader cross talk")
+			}
+			s.receiverBoundaries(t, foreign)
+		})
+	}
+}
+
+// No Prometheus process or scrape is needed to validate, apply or reject policy.
+func TestEntraRevocationWithoutCollector(t *testing.T) {
+	if testing.Short() {
+		t.Skip("multi-process acceptance test")
+	}
+	s := startStack(t, buildDemos(t), "entra")
+	gw := s.apps["gateway"]
+	workspace := s.group(t, s.alex, "workspace", "")
+	waitFor(t, "catalog before revocation", func() bool { return len(testkit.Tools(t, workspace)) == 5 })
+	probes := func() {
+		for _, path := range []string{"/healthz", "/readyz"} {
+			testkit.Request(t, s.user, "GET", s.root+path, "", nil, 200)
+		}
+	}
+	probes()
+	s.get(t, s.alex, "/reports", 200)
+	call(t, workspace, "get_note", "noteID", "N-101", "success")
+	initial := testkit.Read(t, filepath.Join(gw.dir, "permissions.yaml"))
+	revoked := replace(t, initial, "        notes: [NotesReader]\n", "")
+	revoked = replace(t, revoked, "        reports: [ReportsReader]\n", "")
+	gw.update(t, "permissions", "withdrawn", revoked)
+	check := func() {
+		probes()
+		s.get(t, s.alex, "/reports", 403)
+		s.get(t, s.alex, "/profile", 200)
+		call(t, workspace, "get_note", "noteID", "N-101", "hidden")
+		call(t, workspace, "get_project", "projectID", "PRJ-01", "success")
+	}
+	check()
+	gw.rejectPolicy(t, []byte("version: secret-marker\nservices: ["))
+	check()
+	logs := gw.logs(t)
+	if !strings.Contains(logs, `"revision":"withdrawn"`) || !strings.Contains(logs, `"origin":"reload"`) || !strings.Contains(logs, `"event":"reload_rejected"`) || strings.Contains(logs, "secret-marker") {
+		t.Fatal("missing or unsafe event history")
+	}
+	first := s.readerEvidence(t, "gateway")["policy"]
+	if first.Revision != "withdrawn" || first.OK || first.Origin != "reload" || first.Reloads != 1 || first.Rejections != 1 {
+		t.Fatal(first)
+	}
+	// Leave the scrape client idle while a second approved release preserves
+	// the revocation and replaces the malformed file.
+	gw.update(t, "permissions", "withdrawn-v2", revoked)
+	check()
+	resumed := s.readerEvidence(t, "gateway")["policy"]
+	if resumed.Revision != "withdrawn-v2" || !resumed.OK || resumed.Reloads != 2 || resumed.Rejections != 1 || resumed.Applied <= first.Applied {
+		t.Fatal(resumed)
 	}
 }

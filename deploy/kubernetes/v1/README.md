@@ -2,6 +2,10 @@
 
 [中文部署手册](README.zh-CN.md) · Use a dedicated test installation with the `business` and `observability` namespaces. Check the selected cluster first. The two Kustomize overlays use the same Gateway binary. Each sets one required startup flag. The base alone has no authentication mode. Do not apply the old order workflow patches to these demos.
 
+## Optional monitoring profiles
+
+Use `kubectl kustomize deploy/kubernetes/v1/entra-unmonitored` for Entra without Prometheus Operator. For application-only External Secrets, render `kubectl kustomize deploy/kubernetes/v1/external-secrets` separately. The Gateway keeps its private listener. Omit unused monitoring grants. For the monitored paths below, use the original overlay for Gateway only or `entra-monitored` (split credentials) and `minikube-monitored` (combined credentials) for all four starters. Choose one overlay. Follow the [enrollment and release runbook](../../../docs/Observability.html#reload-enrollment). Target ConfigMaps belong to the publisher and stay outside application manifests.
+
 ## Prepare the images and settings
 
 Build from the repository root. Set `REGISTRY` to an approved private repository and `TAG` to a unique release tag. The example uses Podman. Publish through the team's normal release process. Replace the five `example.invalid/mcp` image references with the approved image digests, or load those exact example names in a disposable cluster.

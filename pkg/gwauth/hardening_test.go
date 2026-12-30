@@ -272,7 +272,7 @@ entraGroupRoles:
 	rejected := 0
 	for _, ev := range events {
 		if ev["event"] == "reload_rejected" && ev["component"] == "policy" {
-			if ev["reason"] != "validation_failed" || ev["retained"] != true {
+			if ev["reason"] != "validation_failed" || ev["retained"] != true || ev["revision"] != "v1" {
 				t.Fatalf("invalid reload diagnostics: %+v", ev)
 			}
 			rejected++
@@ -289,7 +289,7 @@ entraGroupRoles:
 	if err == nil || changed {
 		t.Fatal("missing policy replaced the valid configuration")
 	}
-	guard.logRejection("policy", err)
+	guard.logRejection("policy", guard.policyState.snapshot().Revision, err)
 	events = parseGWAuthLogs(t, logBuf.String(), "event")
 	if len(events) != 1 || events[0]["reason"] != "file_read_failed" || events[0]["retained"] != true || strings.Contains(logBuf.String(), permFile) {
 		t.Fatalf("unexpected unreadable file record: %+v", events)
@@ -942,6 +942,9 @@ func TestReloadableMTLSRotationAndSessionTickets(t *testing.T) {
 	if tlsRejected != 1 {
 		t.Fatalf("tls reload_rejected count = %d, want 1 (deduplicated)", tlsRejected)
 	}
+	if s := guard.ConfigStatus()["tls"]; s.Rejections != 1 || s.Reloads < 1 || !s.Success || !strings.HasPrefix(s.Revision, "p-") {
+		t.Fatal(s)
+	}
 	if tlsLoaded < 2 {
 		t.Fatalf("tls_loaded count = %d, want >= 2 (initial + rotation)", tlsLoaded)
 	}
@@ -1116,10 +1119,10 @@ func TestAdversarialAuditPEMTraceAndSubtreeHardening(t *testing.T) {
 	})
 
 	for name, h := range map[string]http.Handler{
-		"require":  g.Require("GET /x", "item.read", "", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})),
-		"catalog":  g.CatalogOnly("GET /openapi.json", func(http.ResponseWriter, *http.Request) {}),
-		"restReg":  restReg.Handler(),
-		"mcpHTTP":  mcpReg.HTTPHandler(mcpSrv, "/mcp"),
+		"require": g.Require("GET /x", "item.read", "", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})),
+		"catalog": g.CatalogOnly("GET /openapi.json", func(http.ResponseWriter, *http.Request) {}),
+		"restReg": restReg.Handler(),
+		"mcpHTTP": mcpReg.HTTPHandler(mcpSrv, "/mcp"),
 	} {
 		logBuf.Reset()
 		req := httptest.NewRequest(http.MethodGet, "https://svc/x", nil)
@@ -1865,7 +1868,9 @@ func TestMCPOuterMiddlewareOrderingAndResourceSDKParity(t *testing.T) {
 			obsReg := guard.NewMCPRegistry()
 			obsToolRuns, obsResRuns := 0, 0
 			obsReg.AddTool(obsSrv, &mcp.Tool{Name: "a_spacer", InputSchema: map[string]any{"type": "object"}}, "item.read", "",
-				func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) { return &mcp.CallToolResult{}, nil })
+				func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					return &mcp.CallToolResult{}, nil
+				})
 			obsReg.AddTool(obsSrv, &mcp.Tool{Name: "z_target", InputSchema: map[string]any{"type": "object"}}, "item.read", "",
 				func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 					obsToolRuns++

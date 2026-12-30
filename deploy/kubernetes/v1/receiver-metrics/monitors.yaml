@@ -1,0 +1,147 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: mcp-notes
+  namespace: observability
+  labels:
+    team: gateway
+spec:
+  namespaceSelector:
+    matchNames: [business]
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mcp-notes
+  endpoints:
+    - port: metrics
+      scheme: https
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 10s
+      relabelings:
+        - sourceLabels: [__meta_kubernetes_pod_ready]
+          regex: "true"
+          action: keep
+        - sourceLabels: [__meta_kubernetes_pod_uid]
+          targetLabel: pod_uid
+        - sourceLabels: [__meta_kubernetes_service_name]
+          targetLabel: workload
+        - targetLabel: cluster
+          replacement: mcp
+      tlsConfig:
+        serverName: mcp-notes.business.svc.cluster.local
+        ca:
+          secret: {name: enterprise-ca, key: ca.crt}
+        cert:
+          secret: {name: prometheus-scrape-cert, key: tls.crt}
+        keySecret: {name: prometheus-scrape-key, key: tls.key}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: mcp-projects
+  namespace: observability
+  labels:
+    team: gateway
+spec:
+  namespaceSelector:
+    matchNames: [business]
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mcp-projects
+  endpoints:
+    - port: metrics
+      scheme: https
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 10s
+      relabelings:
+        - sourceLabels: [__meta_kubernetes_pod_ready]
+          regex: "true"
+          action: keep
+        - sourceLabels: [__meta_kubernetes_pod_uid]
+          targetLabel: pod_uid
+        - sourceLabels: [__meta_kubernetes_service_name]
+          targetLabel: workload
+        - targetLabel: cluster
+          replacement: mcp
+      tlsConfig:
+        serverName: mcp-projects.business.svc.cluster.local
+        ca:
+          secret: {name: enterprise-ca, key: ca.crt}
+        cert:
+          secret: {name: prometheus-scrape-cert, key: tls.crt}
+        keySecret: {name: prometheus-scrape-key, key: tls.key}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: rest-profile
+  namespace: observability
+  labels:
+    team: gateway
+spec:
+  namespaceSelector:
+    matchNames: [business]
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rest-profile
+  endpoints:
+    - port: metrics
+      scheme: https
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 10s
+      relabelings:
+        - sourceLabels: [__meta_kubernetes_pod_ready]
+          regex: "true"
+          action: keep
+        - sourceLabels: [__meta_kubernetes_pod_uid]
+          targetLabel: pod_uid
+        - sourceLabels: [__meta_kubernetes_service_name]
+          targetLabel: workload
+        - targetLabel: cluster
+          replacement: mcp
+      tlsConfig:
+        serverName: rest-profile.business.svc.cluster.local
+        ca:
+          secret: {name: enterprise-ca, key: ca.crt}
+        cert:
+          secret: {name: prometheus-scrape-cert, key: tls.crt}
+        keySecret: {name: prometheus-scrape-key, key: tls.key}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: rest-reports
+  namespace: observability
+  labels:
+    team: gateway
+spec:
+  namespaceSelector:
+    matchNames: [business]
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rest-reports
+  endpoints:
+    - port: metrics
+      scheme: https
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 10s
+      relabelings:
+        - sourceLabels: [__meta_kubernetes_pod_ready]
+          regex: "true"
+          action: keep
+        - sourceLabels: [__meta_kubernetes_pod_uid]
+          targetLabel: pod_uid
+        - sourceLabels: [__meta_kubernetes_service_name]
+          targetLabel: workload
+        - targetLabel: cluster
+          replacement: mcp
+      tlsConfig:
+        serverName: rest-reports.business.svc.cluster.local
+        ca:
+          secret: {name: enterprise-ca, key: ca.crt}
+        cert:
+          secret: {name: prometheus-scrape-cert, key: tls.crt}
+        keySecret: {name: prometheus-scrape-key, key: tls.key}

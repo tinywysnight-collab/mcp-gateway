@@ -1,0 +1,12 @@
+# Application-only External Secrets for the unmonitored Entra profile.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources: [common.yaml]
+patches:
+  - target: {group: external-secrets.io, kind: ExternalSecret, namespace: observability}
+    patch: |-
+      $patch: delete
+      apiVersion: external-secrets.io/v1
+      kind: ExternalSecret
+      metadata:
+        name: scraper

@@ -1,0 +1,30 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - monitors.yaml
+patches:
+  - target: {kind: Deployment, name: "(mcp-notes|mcp-projects|rest-profile|rest-reports)"}
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/ports/-
+        value: {name: metrics, containerPort: 9090}
+  - target: {kind: Service, name: "(mcp-notes|mcp-projects|rest-profile|rest-reports)"}
+    patch: |-
+      - op: add
+        path: /spec/ports/-
+        value: {name: metrics, port: 9090, targetPort: metrics}
+  - target: {kind: NetworkPolicy, name: mcp-metrics}
+    patch: |-
+      - op: replace
+        path: /spec/podSelector
+        value:
+          matchExpressions:
+            - key: app.kubernetes.io/name
+              operator: In
+              values: [gateway, mcp-notes, mcp-projects, rest-profile, rest-reports]
+replacements:
+  - sourceValue: 'metricsListen: ":9090"'
+    targets:
+      - select: {kind: ConfigMap, name: "(mcp-notes|mcp-projects|rest-profile|rest-reports)-settings"}
+        fieldPaths: ['data.[settings.yaml]']
+        options: {delimiter: "\n", index: -1}

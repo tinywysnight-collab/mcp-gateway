@@ -156,15 +156,16 @@ data:
             }
           ]
         },
-        {{ include "mcp-gateway.toolPanels" . | indent 8 }}
+        {{ include "mcp-gateway.toolPanels" . | indent 8 }},
+        {{ include "mcp-gateway.reloadPanels" . | indent 8 }}
       ],
       "refresh": "10s",
       "schemaVersion": 39,
       "tags": ["mcp-gateway", "prometheus", "mtls"],
-      "templating": {"list": []},
+      "templating": {"list": {{ include "mcp-gateway.reloadFilters" . }} },
       "time": {"from": "now-30m", "to": "now"},
       "title": "MCP Gateway Overview",
       "uid": "mcp-gateway-overview",
-      "version": 1
+      "version": 3
     }
 {{- end }}

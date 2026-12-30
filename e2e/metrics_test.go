@@ -1,6 +1,9 @@
 package e2e
 
 import (
+	"bytes"
+	"crypto/tls"
+	"io"
 	"maps"
 	"net/http"
 	"path/filepath"
@@ -68,4 +71,93 @@ func (s *stack) metrics(t *testing.T, notes, samWorkspace *mcp.ClientSession) {
 	testkit.Write(t, file, replace(t, old, "version: v1", "version: restored"))
 	p.waitFor(t, `"policy_version":"restored"`)
 	read()
+}
+
+func (s *stack) readerEvidence(t *testing.T, name string) map[string]testkit.Reader {
+	t.Helper()
+	addr := s.ports.ReceiverMetrics[name]
+	if name == "gateway" {
+		addr = s.ports.GatewayMetrics
+	}
+	client := testkit.Client(t, s.dir, "client", demokit.DNS(name))
+	defer client.CloseIdleConnections()
+	header, raw := testkit.Request(t, client, "GET", "https://"+addr+"/metrics", "", nil, 200)
+	if header.Get("X-Trace-Id") != "" || !strings.HasPrefix(header.Get("Content-Type"), "text/plain") {
+		t.Fatal("invalid private exposition", name)
+	}
+	for _, marker := range []string{"secret-marker", "u-17", "u-23", "entra-alex", "trace_id", "internal-1", "local-1", "PRIVATE KEY", "$argon2", s.alex, s.sam} {
+		if marker != "" && bytes.Contains(raw, []byte(marker)) {
+			t.Fatal("private marker disclosed", name)
+		}
+	}
+	if name != "gateway" && bytes.Contains(raw, []byte("gateway_requests_")) {
+		t.Fatal("receiver exported Gateway traffic")
+	}
+	return testkit.Readers(t, raw)
+}
+
+func (s *stack) receiverBoundaries(t *testing.T, foreign tls.Certificate) {
+	t.Helper()
+	addresses := map[string]string{"mcp-notes": s.ports.MCPNotes, "mcp-projects": s.ports.MCPProjects, "rest-profile": s.ports.RESTProfile, "rest-reports": s.ports.RESTReports}
+	for name, addr := range s.ports.ReceiverMetrics {
+		url := "https://" + addr
+		monitor := testkit.Client(t, s.dir, "client", demokit.DNS(name))
+		h, _ := testkit.Request(t, monitor, "POST", url+"/metrics", "", nil, 405)
+		if h.Get("Allow") != "GET" {
+			t.Fatal("missing method restriction")
+		}
+		for _, path := range []string{"/healthz", "/readyz", "/openapi.json", "/mcp", "/metrics/"} {
+			testkit.Request(t, monitor, "GET", url+path, "", nil, 404)
+		}
+		for _, kind := range []string{"missing", "token-only", "untrusted"} {
+			bad := testkit.Client(t, s.dir, "", demokit.DNS(name))
+			req, err := http.NewRequestWithContext(t.Context(), "GET", url+"/metrics", nil)
+			testkit.Check(t, err)
+			if kind == "token-only" {
+				req.Header.Set("Authorization", "Bearer "+s.alex)
+			}
+			if kind == "untrusted" {
+				bad.Transport.(*http.Transport).TLSClientConfig.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return &foreign, nil }
+			}
+			if res, err := bad.Do(req); err == nil {
+				res.Body.Close()
+				t.Fatal("unverified scrape accepted", name, kind)
+			}
+		}
+		// Make a separate, catalog-only peer without granting any business method.
+		app := s.apps[name]
+		policy := testkit.Read(t, filepath.Join(app.dir, "permissions.yaml"))
+		catalogRule := "    " + name + ":\n"
+		changed := replace(t, policy, catalogRule, catalogRule+"        - caller: "+demokit.DNS("rest-profile")+"\n          action: catalog.read\n")
+		app.update(t, "permissions", "catalog-peer", changed)
+		catalog := testkit.Client(t, s.dir, "rest-profile", demokit.DNS(name))
+		_, body := testkit.Request(t, catalog, "GET", url+"/metrics", s.alex, nil, 403)
+		if len(body) != 0 {
+			t.Fatal("catalog-only caller received data")
+		}
+		business := "https://" + addresses[name]
+		req, err := http.NewRequestWithContext(t.Context(), "GET", business+"/metrics", nil)
+		testkit.Check(t, err)
+		res, err := monitor.Do(req)
+		testkit.Check(t, err)
+		body, err = io.ReadAll(res.Body)
+		res.Body.Close()
+		testkit.Check(t, err)
+		if res.StatusCode < 400 || bytes.Contains(body, []byte("config_active_info")) {
+			t.Fatal("public metrics exposure", name)
+		}
+		if strings.HasPrefix(name, "rest-") {
+			testkit.Request(t, monitor, "GET", business+"/openapi.json", "", nil, 403)
+		}
+		testkit.Request(t, monitor, "GET", url+"/metrics", "", nil, 200)
+		app.update(t, "permissions", "monitor-withdrawn", bytes.ReplaceAll(policy, []byte("action: metrics.read"), []byte("action: scrape.revoked")))
+		_, body = testkit.Request(t, monitor, "GET", url+"/metrics", "", nil, 403)
+		if len(body) != 0 {
+			t.Fatal("data after monitoring revocation")
+		}
+		app.update(t, "permissions", "monitor-restored", policy)
+		if got := s.readerEvidence(t, name)["policy"]; got.Revision != "monitor-restored" || !got.OK {
+			t.Fatal(got)
+		}
+	}
 }

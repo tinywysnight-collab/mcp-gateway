@@ -1,0 +1,72 @@
+{{- include "mcp-gateway.validate" . -}}
+{{- $r := .Values.monitoring.reload -}}
+{{- if and $r.alerts.enabled (not $r.enabled) }}{{ fail "reload alerts require monitoring.reload.enabled" }}{{ end -}}
+{{- if $r.enabled -}}
+{{- $cluster := .Values.monitoring.cluster -}}
+{{- $ns := .Values.namespaces.business -}}
+{{- $obs := .Values.namespaces.observability -}}
+{{- $sm := .Values.monitoring.serviceMonitors -}}
+{{- $inv := $r.inventory -}}
+{{- range $label := list $cluster $ns $obs $inv.service $inv.job -}}
+  {{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" $label) }}{{ fail "invalid reload cluster, namespace, inventory service or job" }}{{ end -}}
+{{- end -}}
+{{- $interval := include "mcp-gateway.positiveDurationSeconds" $sm.interval | int -}}
+{{- $timeout := include "mcp-gateway.positiveDurationSeconds" $sm.scrapeTimeout | int -}}
+{{- $inventoryInterval := include "mcp-gateway.positiveDurationSeconds" $inv.interval | int -}}
+{{- $inventoryTimeout := include "mcp-gateway.positiveDurationSeconds" $inv.scrapeTimeout | int -}}
+{{- if or (gt $timeout $interval) (gt $inventoryTimeout $inventoryInterval) }}{{ fail "reload scrape timeout must not exceed interval" }}{{ end -}}
+{{- $fresh := add (mul 2 $interval) $timeout -}}
+{{- $ksmFresh := add (mul 2 $inventoryInterval) $inventoryTimeout -}}
+{{- $scope := printf "cluster=%q,namespace=%q" $cluster $ns -}}
+{{- $exporter := printf "job=%q,service=%q" $inv.job $inv.service -}}
+{{- $ksm := printf "%s,namespace=%q" $exporter $ns -}}
+{{- $up := printf "up{%s,namespace=%q}" $exporter $obs -}}
+{{- $rows := include "mcp-gateway.reloadScopes" . | fromJsonArray -}}
+{{- $markers := list -}}
+{{- range $row := $rows }}{{ if eq $row.mode "managed" }}{{ $markers = append $markers $row.marker }}{{ end }}{{ end -}}
+{{- $labels := printf "kube_configmap_labels{%s,namespace=%q,configmap=~%q}" $exporter $obs (uniq $markers | join "|") -}}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: mcp-reload
+  namespace: {{ $obs }}
+  labels:
+    app.kubernetes.io/part-of: mcp-gateway
+    {{- toYaml $r.labels | nindent 4 }}
+spec:
+  groups:
+    - name: mcp.reload.{{ $ns }}
+      interval: {{ min 30 $interval }}s
+      rules:
+        {{- range $row := $rows }}
+        - record: mcp_reload:check_limit_seconds
+          expr: vector({{ max $fresh (mul 3 (int $row.period)) }})
+          labels: {{ merge (dict "cluster" $cluster "namespace" $ns) (omit $row "period") | toJson }}
+        {{- end }}
+        - record: mcp_reload:scope
+          expr: group by (cluster, namespace, workload, app_container, component, mode, marker) (mcp_reload:check_limit_seconds{ {{ $scope }} })
+        - record: mcp_reload:inventory_scrape
+          expr: |
+            max by (job, service, instance) (
+              (timestamp({{ $up }}) > time() - {{ $ksmFresh }}) and ({{ $up }} == 1)
+            )
+          labels: {cluster: {{ $cluster | quote }}, namespace: {{ $ns | quote }}}
+        - record: mcp_reload:target_observation
+          expr: |
+            group by (marker, desired_revision, urgency) (
+              label_replace(label_replace(label_replace(
+                (timestamp({{ $labels }}) == on(job,service,instance) group_left mcp_reload:inventory_scrape{ {{ $scope }} }),
+                "marker","$1","configmap","(.+)"),
+                "desired_revision","$1","label_monitoring_example_com_revision","(.+)"),
+                "urgency","$1","label_monitoring_example_com_urgency","(.+)")
+            )
+          labels: {cluster: {{ $cluster | quote }}, namespace: {{ $ns | quote }}}
+        - record: mcp_reload:target
+          expr: |
+            mcp_reload:target_observation{ {{ $scope }}, urgency=~"normal|urgent", desired_revision!="unavailable", desired_revision=~"[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?" }
+            and on (marker) (count by (marker) (mcp_reload:target_observation{ {{ $scope }} }) == 1)
+        {{- $ctx := dict "r" $r "rows" $rows "scope" $scope "cluster" $cluster "ns" $ns "ksm" $ksm "fresh" $fresh "interval" $interval }}
+        {{- include "mcp-gateway.reloadInventory" $ctx | nindent 8 }}
+        {{- include "mcp-gateway.reloadEvidence" $ctx | nindent 8 }}
+        {{- include "mcp-gateway.reloadAlerts" $ctx | nindent 8 }}
+{{- end }}

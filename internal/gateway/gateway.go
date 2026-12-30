@@ -157,6 +157,19 @@ func New(ctx context.Context, c config.Gateway, out io.Writer, identityTransport
 		h.Close()
 		return nil, err
 	}
+	g.Monitor.RegisterConfig("policy", &g.Rules.State)
+	g.Monitor.RegisterConfig("routes", &g.routes.State)
+	g.Monitor.RegisterConfig("tls", &g.TLS.State)
+	if g.local != nil {
+		g.Monitor.RegisterConfig("users", &g.local.Accounts.State)
+		g.Monitor.RegisterConfig("jwtkeys", &g.local.Keys.State)
+	}
+	if g.entra != nil {
+		g.Monitor.RegisterConfig("entra_keys", &g.entra.State)
+	}
+	if g.oauth != nil {
+		g.Monitor.RegisterConfig("entra_oauth", &g.oauth.State)
+	}
 	return g, nil
 }
 

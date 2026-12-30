@@ -1,0 +1,113 @@
+{
+  "chain": [
+    "bGVhZg==",
+    "aW50ZXJtZWRpYXRl"
+  ],
+  "roots": [
+    "b2xk",
+    "bmV3",
+    "b2xk"
+  ],
+  "keys": [
+    {
+      "id": "k2",
+      "key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+    },
+    {
+      "id": "k1",
+      "key": "Hx4dHBsaGRgXFhUUExIREA8ODQwLCgkIBwYFBAMCAQA="
+    }
+  ],
+  "tls": "p-dosoxdxfkd4gvdejnjxs2zo3phiwjg3mjsqxvskejilsfkzcm2eq",
+  "jwtkeys": "p-jpfm6dluuyjdsk5kr6ivzlyoc4iecrzckyikd7ywkqbujdllwhla",
+  "steps": [
+    {
+      "op": "apply",
+      "input": "v11",
+      "revision": "v11",
+      "ok": true
+    },
+    {
+      "op": "check",
+      "revision": "v11",
+      "ok": true
+    },
+    {
+      "op": "reject",
+      "input": "bad",
+      "revision": "v11",
+      "rejected": 1
+    },
+    {
+      "op": "reject",
+      "input": "bad",
+      "revision": "v11",
+      "rejected": 1
+    },
+    {
+      "op": "reject",
+      "input": "worse",
+      "revision": "v11",
+      "rejected": 2
+    },
+    {
+      "op": "check",
+      "revision": "v11",
+      "ok": true,
+      "rejected": 2
+    },
+    {
+      "op": "reject",
+      "input": "worse",
+      "revision": "v11",
+      "rejected": 3
+    },
+    {
+      "op": "apply",
+      "input": "v12",
+      "revision": "v12",
+      "ok": true,
+      "reloads": 1,
+      "rejected": 3
+    },
+    {
+      "op": "apply",
+      "input": "v12",
+      "revision": "unavailable",
+      "ok": true,
+      "reloads": 2,
+      "rejected": 3
+    },
+    {
+      "op": "check",
+      "revision": "unavailable",
+      "ok": true,
+      "reloads": 2,
+      "rejected": 3
+    },
+    {
+      "op": "apply",
+      "input": "v12",
+      "revision": "unavailable",
+      "ok": true,
+      "reloads": 3,
+      "rejected": 3
+    },
+    {
+      "op": "apply",
+      "input": "v13",
+      "revision": "v13",
+      "ok": true,
+      "reloads": 4,
+      "rejected": 3
+    },
+    {
+      "op": "apply",
+      "input": "bad version",
+      "revision": "unavailable",
+      "ok": true,
+      "reloads": 5,
+      "rejected": 3
+    }
+  ]
+}

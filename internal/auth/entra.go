@@ -1,7 +1,6 @@
 package auth
 
 import (
-	"bytes"
 	"context"
 	"crypto/rsa"
 	"encoding/json"
@@ -31,7 +30,6 @@ type EntraMetrics interface {
 
 type entraKeys struct {
 	keys   map[string]*rsa.PublicKey
-	raw    []byte
 	loaded time.Time
 }
 
@@ -40,6 +38,7 @@ type entraRefresh struct {
 }
 
 type Entra struct {
+	State        refresh.Tracker
 	cfg          config.Entra
 	issuer       string
 	client       *http.Client
@@ -151,11 +150,21 @@ func providerReadFailure(err error) error {
 }
 
 func (e *Entra) Reload(ctx context.Context) (bool, error) {
+	changed, _, err := e.refresh(ctx)
+	return changed, err
+}
+
+// Capture the evidence with the fetch result before another refresh can run.
+func (e *Entra) refresh(ctx context.Context) (bool, refresh.Status, error) {
 	e.refreshMu.Lock()
 	changed, err := e.load(ctx)
+	if !changed {
+		e.State.Checked(err)
+	}
+	status := e.State.Snapshot()
 	e.refreshMu.Unlock()
 	e.reportAge(e.current.Load())
-	return changed, err
+	return changed, status, err
 }
 func (e *Entra) load(ctx context.Context) (bool, error) {
 	b, err := e.read(ctx, e.issuer+"/.well-known/openid-configuration")
@@ -177,7 +186,7 @@ func (e *Entra) load(ctx context.Context) (bool, error) {
 	if json.Unmarshal(b, &set) != nil {
 		return false, errors.New("invalid Entra key set")
 	}
-	next := &entraKeys{keys: map[string]*rsa.PublicKey{}, raw: b, loaded: e.clock()}
+	next := &entraKeys{keys: map[string]*rsa.PublicKey{}, loaded: e.clock()}
 	for _, item := range set.Keys {
 		var k jose.JSONWebKey
 		var meta struct {
@@ -202,12 +211,35 @@ func (e *Entra) load(ctx context.Context) (bool, error) {
 	if len(next.keys) == 0 {
 		return false, errors.New("no trusted Entra signing keys")
 	}
-	prev := e.current.Swap(next)
-	return prev == nil || !bytes.Equal(prev.raw, b), nil
+	keys := make([]refresh.PublicKey, 0, len(next.keys))
+	for id, key := range next.keys {
+		keys = append(keys, refresh.PublicKey{ID: id, Algorithm: "RS256", Key: key})
+	}
+	revision := refresh.KeysRevision(keys)
+	if e.current.Load() != nil && e.State.Snapshot().Revision == revision {
+		e.current.Store(next)
+		return false, nil
+	}
+	e.State.Publish(revision, func() { e.current.Store(next) })
+	return true, nil
 }
 
 func (e *Entra) Watch(ctx context.Context, log *slog.Logger) {
-	refresh.Run(ctx, nil, 5*time.Minute, log.With("component", "entra_keys"), func() (bool, error) { return e.Reload(ctx) })
+	log = log.With("component", "entra_keys")
+	state := e.State.Snapshot()
+	log.Info("keys loaded", "event", "reload_completed", "origin", state.Origin, "revision", state.Revision)
+	refresh.Schedule(ctx, nil, 5*time.Minute, log, func() { e.refreshAndLog(ctx, log, false) })
+}
+
+func (e *Entra) refreshAndLog(ctx context.Context, log *slog.Logger, onDemand bool) {
+	changed, state, err := e.refresh(ctx)
+	if err != nil {
+		log.Warn("key refresh failed", "event", "reload_rejected", "revision", state.Revision, "reason", refresh.FailureReason(err), "retained", true)
+	} else if changed {
+		log.Info("keys refreshed", "event", "reload_completed", "changed", true, "origin", state.Origin, "revision", state.Revision)
+	} else if onDemand {
+		log.Info("keys refreshed", "event", "reload_completed", "changed", false, "revision", state.Revision)
+	}
 }
 
 func (e *Entra) lookup(ctx context.Context, kid string) (*rsa.PublicKey, bool) {
@@ -257,13 +289,7 @@ func (e *Entra) refreshOnMiss(ctx context.Context, kid string) *entraKeys {
 			}()
 			fetchCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			changed, err := e.Reload(fetchCtx)
-			log := e.eventLogger()
-			if err != nil {
-				log.Warn("key refresh failed", "event", "reload_rejected", "component", "entra_keys", "reason", refresh.FailureReason(err), "retained", true)
-			} else {
-				log.Info("keys refreshed", "event", "reload_completed", "component", "entra_keys", "changed", changed)
-			}
+			e.refreshAndLog(fetchCtx, e.eventLogger().With("component", "entra_keys"), true)
 		}(inflight)
 	}
 	e.missMu.Unlock()

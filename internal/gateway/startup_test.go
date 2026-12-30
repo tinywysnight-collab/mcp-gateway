@@ -12,6 +12,7 @@ import (
 
 	"example.com/mcp-gateway/internal/config"
 	"example.com/mcp-gateway/internal/host"
+	"example.com/mcp-gateway/internal/refresh"
 	"example.com/mcp-gateway/internal/testkit"
 )
 
@@ -69,15 +70,52 @@ func TestReloadEvents(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
-	for _, file := range []struct{ path, field string }{{f.g.cfg.Routes, "routes_version"}, {f.g.cfg.Permissions, "policy_version"}, {f.g.cfg.Local.Users, "users_version"}} {
-		await(`"` + file.field + `":"v1"`)
+	f.g.ready.Store(true)
+	for _, file := range []struct {
+		path, component string
+		state           *refresh.Tracker
+		reload          func() (bool, error)
+	}{
+		{f.g.cfg.Routes, "routes", &f.g.routes.State, f.g.routes.Reload},
+		{f.g.cfg.Permissions, "policy", &f.g.Rules.State, f.g.Rules.Reload},
+		{f.g.cfg.Local.Users, "users", &f.g.local.Accounts.State, f.g.local.Accounts.Reload},
+	} {
+		field := file.component + "_version"
+		await(`"` + field + `":"v1"`)
+		before := file.state.Snapshot()
+		if !before.Success || before.Origin != "startup" || before.Reloads != 0 {
+			t.Fatal(before)
+		}
 		old := testkit.Read(t, file.path)
 		testkit.Write(t, file.path, []byte("secret-test: failure\n"))
-		if file.field == "routes_version" {
-			await("reload_rejected")
+		for deadline := time.Now().Add(4 * time.Second); file.state.Snapshot().Success; {
+			if time.Now().After(deadline) {
+				t.Fatal("no failed check", file.component)
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
+		if changed, err := file.reload(); changed || err == nil {
+			t.Fatal("invalid update")
+		}
+		failed := file.state.Snapshot()
+		if failed.Applied != before.Applied || failed.Revision != "v1" || failed.Rejections != 1 || failed.Reloads != 0 {
+			t.Fatal(failed)
+		}
+		testkit.Request(t, f.c, "GET", f.url+"/readyz", "", nil, 200)
 		testkit.Write(t, file.path, bytes.Replace(old, []byte("version: v1"), []byte("version: v2"), 1))
-		await(`"` + file.field + `":"v2"`)
+		await(`"` + field + `":"v2"`)
+		if changed, err := file.reload(); err != nil || changed {
+			t.Fatal("unchanged check")
+		}
+		after := file.state.Snapshot()
+		if !after.Success || after.Revision != "v2" || after.Origin != "reload" || after.Reloads != 1 || after.Rejections != 1 || !after.Applied.After(before.Applied) {
+			t.Fatal(after)
+		}
+	}
+	for _, pattern := range []string{`"origin":"startup"`, `"origin":"reload"`, `"event":"reload_rejected"`} {
+		if strings.Count(f.out.Text(), pattern) != 3 {
+			t.Fatal("expected one event per reader", pattern)
+		}
 	}
 	if strings.Contains(f.out.Text(), "secret-test") || strings.Contains(f.out.Text(), "$argon2") {
 		t.Fatal("logged user file")

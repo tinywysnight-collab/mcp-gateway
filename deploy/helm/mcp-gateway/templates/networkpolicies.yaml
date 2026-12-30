@@ -7,8 +7,21 @@ metadata:
   namespace: {{ .Values.namespaces.business }}
 spec:
   podSelector:
+    {{- if .Values.monitoring.receiverMetrics.enabled }}
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values:
+          - gateway
+          {{- range $name, $svc := dict "mcp-notes" .Values.workloads.mcpNotes "mcp-projects" .Values.workloads.mcpProjects "rest-profile" .Values.workloads.restProfile "rest-reports" .Values.workloads.restReports }}
+          {{- if $svc.enabled }}
+          - {{ $name }}
+          {{- end }}
+          {{- end }}
+    {{- else }}
     matchLabels:
       app.kubernetes.io/name: gateway
+    {{- end }}
   policyTypes: [Ingress]
   ingress:
     - ports: [{protocol: TCP, port: metrics}]

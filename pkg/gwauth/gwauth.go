@@ -22,6 +22,8 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base32"
+	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -35,6 +37,7 @@ import (
 	"path"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -125,18 +128,14 @@ type Options struct {
 	Logger           *slog.Logger  // Optional; defaults to UTC JSON stdout logger
 }
 
-type rejectedState struct {
-	active bool
-	digest [32]byte
-}
-
 type tlsSnapshot struct {
-	pair    tls.Certificate
-	roots   *x509.CertPool
-	expires time.Time
-	certRaw []byte
-	keyRaw  []byte
-	caRaw   []byte
+	revision string
+	pair     tls.Certificate
+	roots    *x509.CertPool
+	expires  time.Time
+	certRaw  []byte
+	keyRaw   []byte
+	caRaw    []byte
 }
 
 // Guard enforces mTLS caller rules, verifies internal JWTs, manages hot-reloaded
@@ -156,10 +155,8 @@ type Guard struct {
 	tracer        trace.Tracer
 	ownedTP       *tracesdk.TracerProvider
 
-	reloadMu     sync.Mutex
-	rejectedPerm rejectedState
-	rejectedKeys rejectedState
-	rejectedTLS  rejectedState
+	reloadMu                        sync.Mutex
+	policyState, keyState, tlsState readerState
 
 	policy   atomic.Pointer[policySnapshot]
 	verifier atomic.Pointer[tokenVerifier]
@@ -419,47 +416,219 @@ func hashInputs(parts ...[]byte) [32]byte {
 	return sum
 }
 
-func (g *Guard) shouldLogRejection(slot *rejectedState, err error) bool {
-	var rf *reloadFailure
-	digest := hashInputs([]byte(err.Error()))
-	if errors.As(err, &rf) {
-		digest = rf.digest
-	}
-	g.reloadMu.Lock()
-	defer g.reloadMu.Unlock()
-	if slot.active && slot.digest == digest {
-		return false
-	}
-	slot.active = true
-	slot.digest = digest
-	return true
+// Public revision encoding is pinned by testdata/reload.json. Keep this
+// implementation self-contained for services that copy only gwauth.go.
+func frame(buf []byte, data []byte) []byte {
+	return append(binary.BigEndian.AppendUint32(buf, uint32(len(data))), data...)
 }
 
-func (g *Guard) logRejection(component string, err error) {
+func publicID(buf []byte) string {
+	sum := sha256.Sum256(buf)
+	return "p-" + strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(sum[:]))
+}
+
+// tlsRevision is computed only from the validated public chain and trust roots.
+func tlsRevision(chain [][]byte, roots []*pem.Block) string {
+	buf := frame(nil, []byte("tls"))
+	for _, der := range chain {
+		buf = frame(frame(buf, []byte("cert")), der)
+	}
+	ordered := make([][]byte, len(roots))
+	for i, root := range roots {
+		ordered[i] = root.Bytes
+	}
+	slices.SortFunc(ordered, bytes.Compare)
+	for _, der := range slices.CompactFunc(ordered, bytes.Equal) {
+		buf = frame(frame(buf, []byte("ca")), der)
+	}
+	return publicID(buf)
+}
+
+// keysRevision identifies the accepted verification set, including algorithm
+// pins, independent of source format, JSON property order or list order.
+func keysRevision(keys []pinnedKey) string {
+	records := make([][]byte, 0, len(keys))
+	for _, k := range keys {
+		der, err := x509.MarshalPKIXPublicKey(k.key)
+		if err != nil {
+			return "unavailable"
+		}
+		record := frame(frame(nil, []byte(k.kid)), []byte(k.alg))
+		records = append(records, frame(record, der))
+	}
+	slices.SortFunc(records, bytes.Compare)
+	buf := frame(nil, []byte("jwtkeys"))
+	for _, record := range records {
+		buf = frame(buf, record)
+	}
+	return publicID(buf)
+}
+
+// ReaderStatus is a copy of the latest evidence from a live configuration reader.
+type ReaderStatus struct {
+	Revision, Origin    string
+	Applied, Checked    time.Time
+	Success             bool
+	Reloads, Rejections uint64
+}
+
+type readerState struct {
+	mu       sync.Mutex
+	status   ReaderStatus
+	rejected [32]byte
+}
+
+var releaseID = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$`)
+
+func safeVersion(version string) string {
+	if !releaseID.MatchString(version) {
+		return "unavailable"
+	}
+	return version
+}
+
+func (r *readerState) snapshot() ReaderStatus {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.status
+}
+
+func (r *readerState) publish(revision string, commit func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	commit()
+	s := &r.status
+	if s.Origin == "" {
+		s.Origin = "startup"
+	} else {
+		s.Origin = "reload"
+		s.Reloads++
+	}
+	s.Revision = revision
+	s.Applied = time.Now()
+	s.Checked, s.Success = s.Applied, true
+	r.rejected = [32]byte{}
+}
+
+func (r *readerState) checked(err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s := &r.status
+	if err != nil {
+		var failure *reloadFailure
+		if !errors.As(err, &failure) || s.Success || failure.digest != r.rejected {
+			s.Rejections++
+		}
+		if failure != nil {
+			r.rejected = failure.digest
+		}
+	} else {
+		r.rejected = [32]byte{}
+	}
+	s.Checked, s.Success = time.Now(), err == nil
+}
+
+// ConfigStatus omits static inputs and disabled readers. No file reads occur.
+func (g *Guard) ConfigStatus() map[string]ReaderStatus {
+	rows := make(map[string]ReaderStatus, 3)
+	if g.permFile != "" {
+		rows["policy"] = g.policyState.snapshot()
+	}
+	if g.pubKeyFile != "" {
+		rows["jwtkeys"] = g.keyState.snapshot()
+	}
+	if g.mtlsFiles != nil {
+		rows["tls"] = g.tlsState.snapshot()
+	}
+	return rows
+}
+
+// MetricsHandler serves the optional private mTLS listener. It never runs
+// business middleware or registers an operation in a service catalog.
+func (g *Guard) MetricsHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/metrics" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if _, _, ok := g.CheckCaller(r.TLS, "metrics.read"); !ok {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		rows := g.ConfigStatus()
+		for _, metric := range []string{"config_active_info", "config_last_applied_timestamp_seconds", "config_last_check_timestamp_seconds", "config_last_reload_success", "config_reload_total"} {
+			kind := "gauge"
+			if metric == "config_reload_total" {
+				kind = "counter"
+			}
+			fmt.Fprintf(w, "# TYPE %s %s\n", metric, kind)
+			for _, component := range []string{"policy", "jwtkeys", "tls"} {
+				s, ok := rows[component]
+				if !ok {
+					continue
+				}
+				switch metric {
+				case "config_active_info":
+					fmt.Fprintf(w, "%s{component=%q,origin=%q,revision=%q} 1\n", metric, component, s.Origin, s.Revision)
+				case "config_last_applied_timestamp_seconds":
+					fmt.Fprintf(w, "%s{component=%q} %.9f\n", metric, component, float64(s.Applied.UnixNano())/float64(time.Second))
+				case "config_last_check_timestamp_seconds":
+					fmt.Fprintf(w, "%s{component=%q} %.9f\n", metric, component, float64(s.Checked.UnixNano())/float64(time.Second))
+				case "config_last_reload_success":
+					fmt.Fprintf(w, "%s{component=%q} %d\n", metric, component, boolByte(s.Success))
+				case "config_reload_total":
+					fmt.Fprintf(w, "%s{component=%q,result=\"success\"} %d\n", metric, component, s.Reloads)
+					fmt.Fprintf(w, "%s{component=%q,result=\"rejected\"} %d\n", metric, component, s.Rejections)
+				}
+			}
+		}
+	})
+}
+
+func (g *Guard) logRejection(component, revision string, err error) {
 	reason := "validation_failed"
 	var failure *reloadFailure
 	if errors.As(err, &failure) && failure.unreadable {
 		reason = "file_read_failed"
 	}
-	g.logger.Error("reload rejected", "log_type", "event", "event", "reload_rejected", "component", component, "reason", reason, "retained", true)
+	g.logger.Error("reload rejected", "log_type", "event", "event", "reload_rejected", "component", component, "revision", revision, "reason", reason, "retained", true)
 }
 
-func (g *Guard) clearRejection(slot *rejectedState) {
-	g.reloadMu.Lock()
-	slot.active = false
-	slot.digest = [32]byte{}
-	g.reloadMu.Unlock()
-}
-
-// Watch polls mounted permissions.yaml, JWT verification key, and mTLS files
-// until ctx is canceled, keeping the last valid snapshot whenever a reload fails
-// and deduplicating repeated reload_rejected logs on unchanged invalid files.
+// Watch checks each enabled mount and emits one event per activation or
+// distinct failure. A direct Reload before Watch may already have failed.
 func (g *Guard) Watch(ctx context.Context) {
-	if snap := g.policy.Load(); snap != nil && g.permFile != "" {
-		g.logger.Info("policy loaded", "log_type", "event", "event", "policy_loaded", "component", "policy", "policy_version", snap.version)
+	type reader struct {
+		component, event string
+		state            *readerState
+		check            func() (bool, error)
+		reported         uint64
 	}
-	if snap := g.tlsSnap.Load(); snap != nil && g.mtlsFiles != nil {
-		g.logger.Info("tls loaded", "log_type", "event", "event", "tls_loaded", "component", "tls")
+	var readers []reader
+	if g.permFile != "" {
+		readers = append(readers, reader{"policy", "policy_loaded", &g.policyState, func() (bool, error) { _, changed, err := g.ReloadPermissions(); return changed, err }, 0})
+	}
+	if g.pubKeyFile != "" {
+		readers = append(readers, reader{"jwtkeys", "jwt_keys_loaded", &g.keyState, g.ReloadKeys, 0})
+	}
+	if g.mtlsFiles != nil {
+		readers = append(readers, reader{"tls", "tls_loaded", &g.tlsState, g.ReloadTLS, 0})
+	}
+	log := g.logger.With("log_type", "event")
+	loaded := func(r *reader, s ReaderStatus) {
+		fields := []any{"event", r.event, "component", r.component, "origin", s.Origin, "revision", s.Revision}
+		if r.component == "policy" {
+			fields = append(fields, "policy_version", s.Revision)
+		}
+		log.Info("configuration loaded", fields...)
+	}
+	for i := range readers {
+		loaded(&readers[i], readers[i].state.snapshot())
 	}
 	ticker := time.NewTicker(g.watchInterval)
 	defer ticker.Stop()
@@ -468,43 +637,15 @@ func (g *Guard) Watch(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if g.permFile != "" {
-				ver, changed, err := g.ReloadPermissions()
-				if err != nil {
-					if g.shouldLogRejection(&g.rejectedPerm, err) {
-						g.logRejection("policy", err)
-					}
-				} else {
-					g.clearRejection(&g.rejectedPerm)
-					if changed {
-						g.logger.Info("policy loaded", "log_type", "event", "event", "policy_loaded", "component", "policy", "policy_version", ver)
-					}
-				}
-			}
-			if g.pubKeyFile != "" {
-				changed, err := g.ReloadKeys()
-				if err != nil {
-					if g.shouldLogRejection(&g.rejectedKeys, err) {
-						g.logRejection("jwtkeys", err)
-					}
-				} else {
-					g.clearRejection(&g.rejectedKeys)
-					if changed {
-						g.logger.Info("jwt keys loaded", "log_type", "event", "event", "jwt_keys_loaded", "component", "jwtkeys")
-					}
-				}
-			}
-			if g.mtlsFiles != nil {
-				changed, err := g.ReloadTLS()
-				if err != nil {
-					if g.shouldLogRejection(&g.rejectedTLS, err) {
-						g.logRejection("tls", err)
-					}
-				} else {
-					g.clearRejection(&g.rejectedTLS)
-					if changed {
-						g.logger.Info("tls loaded", "log_type", "event", "event", "tls_loaded", "component", "tls")
-					}
+			for i := range readers {
+				r := &readers[i]
+				changed, err := r.check()
+				s := r.state.snapshot()
+				if err != nil && s.Rejections != r.reported {
+					g.logRejection(r.component, s.Revision, err)
+					r.reported = s.Rejections
+				} else if changed {
+					loaded(r, s)
 				}
 			}
 		}
@@ -520,6 +661,11 @@ func (g *Guard) ReloadPermissions() (version string, changed bool, err error) {
 	}
 	g.reloadMu.Lock()
 	defer g.reloadMu.Unlock()
+	defer func() {
+		if !changed {
+			g.policyState.checked(err)
+		}
+	}()
 
 	raw, err := os.ReadFile(g.permFile)
 	if err != nil {
@@ -582,7 +728,12 @@ func (g *Guard) ReloadPermissions() (version string, changed bool, err error) {
 		}
 	}
 
-	g.policy.Store(&policySnapshot{version: doc.Version, rules: slices.Clone(doc.Services[g.serviceName]), raw: slices.Clone(raw)})
+	next := &policySnapshot{version: doc.Version, rules: slices.Clone(doc.Services[g.serviceName]), raw: slices.Clone(raw)}
+	revision := safeVersion(doc.Version)
+	if prev := g.policy.Load(); prev != nil && prev.version == doc.Version {
+		revision = "unavailable"
+	}
+	g.policyState.publish(revision, func() { g.policy.Store(next) })
 	return doc.Version, true, nil
 }
 
@@ -594,6 +745,11 @@ func (g *Guard) ReloadKeys() (changed bool, err error) {
 	}
 	g.reloadMu.Lock()
 	defer g.reloadMu.Unlock()
+	defer func() {
+		if !changed {
+			g.keyState.checked(err)
+		}
+	}()
 
 	raw, err := os.ReadFile(g.pubKeyFile)
 	if err != nil {
@@ -606,7 +762,12 @@ func (g *Guard) ReloadKeys() (changed bool, err error) {
 	if err != nil {
 		return false, &reloadFailure{err: err, digest: hashInputs(raw)}
 	}
-	g.verifier.Store(v)
+	revision := keysRevision(v.keys)
+	if g.verifier.Load() != nil && g.keyState.snapshot().Revision == revision {
+		g.verifier.Store(v)
+		return false, nil
+	}
+	g.keyState.publish(revision, func() { g.verifier.Store(v) })
 	return true, nil
 }
 
@@ -619,6 +780,11 @@ func (g *Guard) ReloadTLS() (changed bool, err error) {
 	}
 	g.reloadMu.Lock()
 	defer g.reloadMu.Unlock()
+	defer func() {
+		if !changed {
+			g.tlsState.checked(err)
+		}
+	}()
 
 	certRaw, err1 := os.ReadFile(g.mtlsFiles.CertFile)
 	keyRaw, err2 := os.ReadFile(g.mtlsFiles.KeyFile)
@@ -637,7 +803,7 @@ func (g *Guard) ReloadTLS() (changed bool, err error) {
 	if err != nil {
 		return false, &reloadFailure{err: err, digest: hashInputs(certRaw, keyRaw, caRaw)}
 	}
-	g.tlsSnap.Store(snap)
+	g.tlsState.publish(snap.revision, func() { g.tlsSnap.Store(snap) })
 	return true, nil
 }
 
@@ -770,12 +936,13 @@ func parseTLSSnapshot(certRaw, keyRaw, caRaw []byte, expectedDNS []string, now t
 		}
 	}
 	return &tlsSnapshot{
-		pair:    pair,
-		roots:   roots,
-		expires: expires,
-		certRaw: slices.Clone(certRaw),
-		keyRaw:  slices.Clone(keyRaw),
-		caRaw:   slices.Clone(caRaw),
+		revision: tlsRevision(pair.Certificate, caBlocks),
+		pair:     pair,
+		roots:    roots,
+		expires:  expires,
+		certRaw:  slices.Clone(certRaw),
+		keyRaw:   slices.Clone(keyRaw),
+		caRaw:    slices.Clone(caRaw),
 	}, nil
 }
 
@@ -873,6 +1040,9 @@ type accessRecord struct {
 }
 
 func (g *Guard) logAccess(ctx context.Context, msg string, rec accessRecord) {
+	if rec.policyVersion != "" {
+		rec.policyVersion = safeVersion(rec.policyVersion)
+	}
 	if rec.reason == "" {
 		switch rec.outcome {
 		case "denied":
@@ -1526,6 +1696,45 @@ func ServeWithDrain(ctx context.Context, ln net.Listener, tlsCfg *tls.Config, ha
 // non-GET methods) on healthLn when healthLn is non-nil so Kubernetes kubelet
 // httpGet readiness probes can observe 503 during drainDelay without client certs.
 func ServeWithDrainHealth(ctx context.Context, ln, healthLn net.Listener, tlsCfg *tls.Config, handler http.Handler, drainDelay, shutdownTimeout time.Duration, logger *slog.Logger) error {
+	return serveListeners(ctx, ln, healthLn, nil, tlsCfg, handler, nil, drainDelay, shutdownTimeout, logger)
+}
+
+// ValidateMetricsListen requires a distinct numeric port when monitoring is enabled.
+func ValidateMetricsListen(metrics, business, health string) error {
+	if metrics == "" {
+		return nil
+	}
+	_, port, err := net.SplitHostPort(metrics)
+	n, parseErr := strconv.ParseUint(port, 10, 16)
+	if err != nil || parseErr != nil || n == 0 {
+		return errors.New("metricsListen requires host:port")
+	}
+	for _, addr := range []string{business, health} {
+		if _, p, err := net.SplitHostPort(addr); err == nil {
+			if other, err := strconv.ParseUint(p, 10, 16); err == nil && other == n {
+				return errors.New("metricsListen requires a separate port")
+			}
+		}
+	}
+	return nil
+}
+
+// ServeWithMetrics binds the optional monitoring port before accepting traffic.
+// Business and monitoring share the guard's rotating mTLS identity. Health stays separate.
+func (g *Guard) ServeWithMetrics(ctx context.Context, ln, healthLn net.Listener, metricsListen string, handler http.Handler, drainDelay, shutdownTimeout time.Duration) error {
+	var metricsLn net.Listener
+	if metricsListen != "" {
+		var err error
+		metricsLn, err = net.Listen("tcp", metricsListen)
+		if err != nil {
+			return err
+		}
+		defer metricsLn.Close()
+	}
+	return serveListeners(ctx, ln, healthLn, metricsLn, g.TLSConfig(), handler, g.MetricsHandler(), drainDelay, shutdownTimeout, g.logger)
+}
+
+func serveListeners(ctx context.Context, ln, healthLn, metricsLn net.Listener, tlsCfg *tls.Config, handler, metrics http.Handler, drainDelay, shutdownTimeout time.Duration, logger *slog.Logger) error {
 	if ln == nil || tlsCfg == nil {
 		return errors.New("gwauth: listener and server TLS configuration are required")
 	}
@@ -1580,7 +1789,7 @@ func ServeWithDrainHealth(ctx context.Context, ln, healthLn net.Listener, tlsCfg
 		ErrorLog:     discardStdLog,
 	}
 	servers := []*http.Server{srv}
-	serveErr := make(chan error, 2)
+	serveErr := make(chan error, 3)
 	go func() { serveErr <- srv.Serve(tls.NewListener(ln, tlsCfg)) }()
 
 	if healthLn != nil {
@@ -1599,6 +1808,15 @@ func ServeWithDrainHealth(ctx context.Context, ln, healthLn net.Listener, tlsCfg
 		}
 		servers = append(servers, healthSrv)
 		go func() { serveErr <- healthSrv.Serve(healthLn) }()
+	}
+
+	if metricsLn != nil {
+		monitor := &http.Server{
+			Handler: metrics, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second,
+			WriteTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, ErrorLog: discardStdLog,
+		}
+		servers = append(servers, monitor)
+		go func() { serveErr <- monitor.Serve(tls.NewListener(metricsLn, tlsCfg)) }()
 	}
 
 	if logger != nil {
@@ -1727,6 +1945,17 @@ func pinAlgorithm(pub crypto.PublicKey) (jose.SignatureAlgorithm, bool) {
 }
 
 func parseTokenVerifier(raw []byte, issuer, audience, defaultKid string) (*tokenVerifier, error) {
+	keys, err := parsePinnedKeys(raw, defaultKid)
+	if err != nil {
+		return nil, err
+	}
+	if issuer == "" || audience == "" {
+		return nil, errors.New("gwauth: invalid JWT verification settings")
+	}
+	return &tokenVerifier{issuer: issuer, audience: audience, keys: keys, raw: slices.Clone(raw)}, nil
+}
+
+func parsePinnedKeys(raw []byte, defaultKid string) ([]pinnedKey, error) {
 	var keys []pinnedKey
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
@@ -1781,10 +2010,10 @@ func parseTokenVerifier(raw []byte, issuer, audience, defaultKid string) (*token
 			keys = append(keys, pinnedKey{kid: k.KeyID, alg: alg, key: k.Key})
 		}
 	}
-	if len(keys) == 0 || issuer == "" || audience == "" {
+	if len(keys) == 0 {
 		return nil, errors.New("gwauth: invalid JWT verification settings")
 	}
-	return &tokenVerifier{issuer: issuer, audience: audience, keys: keys, raw: slices.Clone(raw)}, nil
+	return keys, nil
 }
 
 func bearerToken(h http.Header) string {
@@ -1853,4 +2082,14 @@ func (s *statusRecorder) FlushError() error {
 
 func (s *statusRecorder) Flush() {
 	_ = s.FlushError()
+}
+
+// VerificationRevision gives release tooling the same public identity as the
+// live receiver, including the multi-key PEM overlap rules.
+func VerificationRevision(publicKeys []byte, defaultKid string) (string, error) {
+	keys, err := parsePinnedKeys(publicKeys, defaultKid)
+	if err != nil {
+		return "", err
+	}
+	return keysRevision(keys), nil
 }

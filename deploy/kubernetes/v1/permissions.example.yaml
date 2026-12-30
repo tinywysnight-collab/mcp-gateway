@@ -1,23 +1,28 @@
 # Copy to the managed permissions.yaml. Replace the synthetic names and tenant.
-version: v1
+version: v2
 roles:
   NotesReader: [note.read]
   ProjectsReader: [project.read]
   ProfileReader: [profile.read]
   ReportsReader: [report.read]
+# Remove the receiver metrics.read grants below when those listeners are disabled.
 services:
   gateway:
     - {caller: prometheus.observability.svc.cluster.local, action: metrics.read}
   mcp-notes:
+    - {caller: prometheus.observability.svc.cluster.local, action: metrics.read}
     - {caller: gateway.business.svc.cluster.local, action: catalog.read}
     - {caller: gateway.business.svc.cluster.local, action: note.read}
   mcp-projects:
+    - {caller: prometheus.observability.svc.cluster.local, action: metrics.read}
     - {caller: gateway.business.svc.cluster.local, action: catalog.read}
     - {caller: gateway.business.svc.cluster.local, action: project.read}
   rest-profile:
+    - {caller: prometheus.observability.svc.cluster.local, action: metrics.read}
     - {caller: gateway.business.svc.cluster.local, action: catalog.read}
     - {caller: gateway.business.svc.cluster.local, action: profile.read}
   rest-reports:
+    - {caller: prometheus.observability.svc.cluster.local, action: metrics.read}
     - {caller: gateway.business.svc.cluster.local, action: catalog.read}
     - {caller: gateway.business.svc.cluster.local, action: report.read}
 # Optional for local. The Entra Gateway requires the configured tenant here.

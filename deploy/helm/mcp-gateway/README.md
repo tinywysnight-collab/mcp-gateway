@@ -8,7 +8,7 @@ Unified Helm chart supporting both self-managed Kubernetes / Minikube (`platform
 | --- | --- | --- |
 | Secret sync | No `ExternalSecret` resources (uses direct Kubernetes Secrets) | Generates `ExternalSecret` (`external-secrets.io/v1`) from `aws-secrets-manager` (`ClusterSecretStore`) |
 | Workload mTLS (`/etc/mtls`) | If `k8s.certManager.enabled: true`, issues `Certificate` CRDs (`gateway-tls`, `mcp-notes-tls`, `mcp-projects-tls`, `rest-profile-tls`, `rest-reports-tls`) and mounts each directly. If `false`, expects 3-secret projected layout. | Projects 3 Secrets per enabled service (`<name>-tls-cert`, `<name>-tls-key`, shared `enterprise-ca`) without `subPath` |
-| Prometheus scrape TLS | `cert-manager` `Certificate` `prometheus-scrape-tls` in `observability` (Gateway `:9090` only) | 3 `ExternalSecret`s in `observability`: `enterprise-ca`, `prometheus-scrape-cert`, `prometheus-scrape-key` (when `monitoring.serviceMonitors.enabled=true`) |
+| Prometheus scrape TLS | `cert-manager` `Certificate` `prometheus-scrape-tls` in `observability` (Gateway and opt-in receivers on `:9090`) | 3 `ExternalSecret`s in `observability`: `enterprise-ca`, `prometheus-scrape-cert`, `prometheus-scrape-key` (when `monitoring.serviceMonitors.enabled=true`) |
 
 ## Complete EKS ExternalSecret inventory
 
@@ -75,3 +75,12 @@ helm template mcp-gateway deploy/helm/mcp-gateway \
 ### Optional internal MCP Apps workload (`workloads.a2ui`)
 
 When `workloads.a2ui.enabled=true`, the chart adds an internal-only `a2ui` ClusterIP Service (`:8443`), cert-manager `Certificate` (`a2ui-tls`), `Deployment` mounting `/etc/mtls` and `/etc/permissions` (without `subPath`), `NetworkPolicy` permitting only `gateway` -> `a2ui:8443`, and an anonymous Gateway target (`anonymous: true`, `serverName: a2ui.business.svc.cluster.local`). No separate Ingress is created; `/mcp/a2ui` is served through the existing `/mcp` prefix on `mcp-api`. If `a2ui` is deployed from its own chart/namespace, leave `workloads.a2ui.enabled=false` and register its Service DNS under `workloads.gateway.targets.a2ui` with `anonymous: true`.
+
+## Observe a rollout
+
+The [operator guide](../../../docs/Observability.html#reload-enrollment) covers the certificate layouts, grants, release history, verification and rollback. The chart never installs Prometheus. Use a compatible image before enabling the receiver listener. Manage permissions independently. Give only the monitoring caller `metrics.read` for each enrolled service. In manual mode supply your own monitoring Secrets when `monitoring.serviceMonitors.enabled=false`.
+
+- Use `monitoring.receiverMetrics.enabled=true` to enable the four deployed starter listeners. The chart creates receiver monitors only when ServiceMonitors are enabled.
+- Merge [the label allowlist](../../kubernetes/v1/kube-state-metrics-reload-values.yaml) with the site's kube-prometheus-stack values. Verify the inventory service, job and rule selection labels. Turn on `monitoring.reload.enabled` to reconcile expected pods, including enrolled deployments without a scrape. Set `monitoring.reload.tlsModes.<workload>` to `managed` or `health` for explicit ownership. Configure external readers in `monitoring.reload.externalWorkloads`.
+- Assign each YAML release and rollback a new safe ID. Run `go run ./cmd/reload-intent` from the repository root against approved artifacts. Use a durable private history for the release owner, including after a pipeline restart. Keep target ConfigMaps outside Helm. For External Secrets, publish the target before writing the approved bytes to the external store. Verify the target, provider sync and each reader independently. Direct Secret releases use the same target workflow. Emergency revocation can proceed without monitoring.
+- For a rollback retain the revocation. Disable reload alerts before recording rules. Disable receiver monitoring before rolling back to an incompatible image.

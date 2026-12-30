@@ -55,6 +55,7 @@ type Verification struct {
 
 type Service struct {
 	Server           `yaml:",inline"`
+	MetricsListen    string         `yaml:"metricsListen,omitempty"`
 	HealthListen     string         `yaml:"healthListen,omitempty"`
 	DrainDelay       *time.Duration `yaml:"drainDelay,omitempty"`
 	Issuer, Audience string
@@ -147,6 +148,11 @@ func (c *Service) Validate(dir string) error {
 		}
 		if c.HealthListen == c.Listen || (c.Metrics != "" && c.HealthListen == c.Metrics) {
 			return Invalid("health_listener", "healthListen requires a separate listener")
+		}
+	}
+	if c.MetricsListen != "" {
+		if _, port, err := net.SplitHostPort(c.MetricsListen); err != nil || port == "" || c.MetricsListen == c.Listen || c.MetricsListen == c.HealthListen || c.Metrics != "" {
+			return Invalid("metrics_listener", "metricsListen requires a separate host:port")
 		}
 	}
 	if c.DrainDelay != nil && *c.DrainDelay < 0 {

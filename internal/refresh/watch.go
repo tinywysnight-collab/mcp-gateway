@@ -3,9 +3,7 @@ package refresh
 
 import (
 	"context"
-	"crypto/sha256"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"time"
 
@@ -14,29 +12,39 @@ import (
 
 const settle = 250 * time.Millisecond
 
-func digestPaths(paths []string) ([32]byte, bool) {
-	if len(paths) == 0 {
-		return [32]byte{}, false
+// Watch reports one initial activation and later transitions. Rejections use
+// the loader's decision about the exact bytes seen during its attempt.
+func (t *Tracker) Watch(ctx context.Context, paths []string, poll time.Duration, log *slog.Logger, component string, reload func() (bool, error)) {
+	if log == nil {
+		log = slog.Default()
 	}
-	h := sha256.New()
-	for _, p := range paths {
-		data, err := os.ReadFile(p)
-		if err != nil {
-			_, _ = h.Write([]byte{1})
-		} else {
-			_, _ = h.Write([]byte{0})
-			_, _ = h.Write(data)
+	log = log.With("component", component)
+	loaded := func(s Status) {
+		event := "reload_completed"
+		args := []any{"origin", s.Origin, "revision", s.Revision}
+		switch component {
+		case "policy", "routes", "users":
+			event = component + "_loaded"
+			args = append(args, component+"_version", s.Revision)
 		}
-		_, _ = h.Write([]byte{0xff})
+		log.Info("configuration loaded", append(args, "event", event)...)
 	}
-	var out [32]byte
-	h.Sum(out[:0])
-	return out, true
+	loaded(t.Snapshot())
+	Schedule(ctx, paths, poll, log, func() {
+		before := t.Snapshot()
+		changed, err := reload()
+		after := t.Snapshot()
+		if err != nil && before.Rejections != after.Rejections {
+			log.Error("reload rejected", "event", "reload_rejected", "reason", FailureReason(err), "retained", true, "revision", after.Revision)
+		} else if changed {
+			loaded(after)
+		}
+	})
 }
 
-// Run watches mount directories, including Kubernetes ..data swaps.
+// Schedule watches mount directories, including Kubernetes ..data swaps.
 // No paths means scheduled downloads only.
-func Run(ctx context.Context, paths []string, poll time.Duration, log *slog.Logger, reload func() (bool, error)) {
+func Schedule(ctx context.Context, paths []string, poll time.Duration, log *slog.Logger, check func()) {
 	if poll <= 0 {
 		poll = 30 * time.Second
 	}
@@ -72,8 +80,6 @@ func Run(ctx context.Context, paths []string, poll time.Duration, log *slog.Logg
 		timer.Stop()
 	}
 	defer timer.Stop()
-	var hasRejected bool
-	var lastRejected [32]byte
 	for {
 		select {
 		case <-ctx.Done():
@@ -94,20 +100,6 @@ func Run(ctx context.Context, paths []string, poll time.Duration, log *slog.Logg
 		case <-ticker.C:
 		case <-timer.C:
 		}
-		if changed, err := reload(); err != nil {
-			d, ok := digestPaths(paths)
-			if !ok || !hasRejected || d != lastRejected {
-				log.Error("reload rejected", "event", "reload_rejected", "reason", FailureReason(err), "retained", true)
-				if ok {
-					hasRejected = true
-					lastRejected = d
-				}
-			}
-		} else {
-			hasRejected = false
-			if changed {
-				log.Info("reload complete", "event", "reload_completed")
-			}
-		}
+		check()
 	}
 }

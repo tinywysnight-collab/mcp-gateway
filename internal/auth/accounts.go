@@ -49,6 +49,7 @@ type users struct {
 	raw     []byte
 }
 type Accounts struct {
+	State  refresh.Tracker
 	file   string
 	mu     sync.Mutex
 	active atomic.Pointer[users]
@@ -62,10 +63,15 @@ func NewAccounts(file string) (*Accounts, error) {
 	}
 	return a, nil
 }
-func (a *Accounts) Reload() (bool, error) {
+func (a *Accounts) Reload() (changed bool, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	b, err := os.ReadFile(a.file)
+	defer func() {
+		if !changed {
+			a.State.Checked(err, b)
+		}
+	}()
 	if err != nil {
 		return false, err
 	}
@@ -98,20 +104,11 @@ func (a *Accounts) Reload() (bool, error) {
 		}
 		user.PasswordHash = ""
 	}
-	a.active.Store(u)
+	a.State.PublishVersion(u.Version, func() { a.active.Store(u) })
 	return true, nil
 }
 func (a *Accounts) Watch(ctx context.Context, log *slog.Logger) {
-	log = log.With("component", "users")
-	loaded := func() { log.Info("users loaded", "event", "users_loaded", "users_version", a.active.Load().Version) }
-	loaded()
-	refresh.Run(ctx, []string{a.file}, 30*time.Second, log, func() (bool, error) {
-		changed, err := a.Reload()
-		if changed {
-			loaded()
-		}
-		return false, err
-	})
+	a.State.Watch(ctx, []string{a.file}, 30*time.Second, log, "users", a.Reload)
 }
 
 // CheckPassword always performs one derivation, even for an unknown login.

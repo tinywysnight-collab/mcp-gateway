@@ -50,6 +50,7 @@ type oauthSecrets struct {
 // Microsoft Entra ID. All state is AEAD-sealed so multiple Gateway replicas
 // handle authorize/callback/token without shared storage.
 type OAuthBroker struct {
+	State   refresh.Tracker
 	entra   *Entra
 	cfg     config.EntraOAuth
 	scope   string
@@ -119,14 +120,20 @@ func parseStateKey(raw []byte) ([32]byte, error) {
 	return out, errors.New("state key must be 32 raw bytes, 64 hex chars, or base64-encoded 32 bytes")
 }
 
-func (b *OAuthBroker) Reload() (bool, error) {
+func (b *OAuthBroker) Reload() (changed bool, err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	secRaw, err := os.ReadFile(b.cfg.ClientSecretFile)
+	var secRaw, keyRaw []byte
+	defer func() {
+		if !changed {
+			b.State.Checked(err, secRaw, keyRaw)
+		}
+	}()
+	secRaw, err = os.ReadFile(b.cfg.ClientSecretFile)
 	if err != nil {
 		return false, err
 	}
-	keyRaw, err := os.ReadFile(b.cfg.StateKeyFile)
+	keyRaw, err = os.ReadFile(b.cfg.StateKeyFile)
 	if err != nil {
 		return false, err
 	}
@@ -157,14 +164,13 @@ func (b *OAuthBroker) Reload() (bool, error) {
 		}
 		keys = append(keys, key)
 	}
-	b.active.Store(&oauthSecrets{clientSecret: secret, keys: keys, hash: hash})
+	next := &oauthSecrets{clientSecret: secret, keys: keys, hash: hash}
+	b.State.Publish(refresh.Unavailable, func() { b.active.Store(next) })
 	return true, nil
 }
 
 func (b *OAuthBroker) Watch(ctx context.Context, log *slog.Logger) {
-	refresh.Run(ctx, []string{b.cfg.ClientSecretFile, b.cfg.StateKeyFile}, 30*time.Second, log.With("component", "entra_oauth"), func() (bool, error) {
-		return b.Reload()
-	})
+	b.State.Watch(ctx, []string{b.cfg.ClientSecretFile, b.cfg.StateKeyFile}, 30*time.Second, log, "entra_oauth", b.Reload)
 }
 
 func (b *OAuthBroker) PublicURL() string { return b.cfg.PublicURL }
