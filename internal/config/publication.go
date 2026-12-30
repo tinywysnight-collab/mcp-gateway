@@ -118,16 +118,17 @@ func (c *Gateway) resolvePublication() error {
 	return nil
 }
 
-// ApprovalRevision validates the routing section without loading credential
-// files. The independent release publisher uses this same public identifier.
-func (c *Gateway) ApprovalRevision() (string, error) {
-	if c.Routes != "" || len(c.Targets) == 0 {
-		return "", Invalid("targets", "expected settings-based routing")
+// ApprovalRevision validates the complete settings file, but the public
+// identifier covers only the reviewed target names and their approvals.
+func (c Gateway) ApprovalRevision() (string, error) {
+	if c.Routes != "" || (c.Local == nil && c.Entra == nil) {
+		return "", Invalid("targets", "expected complete settings-based Gateway configuration")
 	}
-	if err := c.resolvePublication(); err != nil {
+	validated, err := c.validateSettings()
+	if err != nil {
 		return "", err
 	}
-	return routes.ApprovalRevision(c.DiscoveryServices()), nil
+	return routes.ApprovalRevision(validated.DiscoveryServices()), nil
 }
 
 // DiscoveryServices contains the endpoints, never service-supplied grants.

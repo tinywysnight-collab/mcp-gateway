@@ -156,13 +156,30 @@ func TestPublicApprovalRevision(t *testing.T) {
 	if changed == rev {
 		t.Fatal("withdrawal invisible to operator")
 	}
-	for _, target := range []string{
-		"protocols: [rest], approvedDigest: invalid",
-		"protocols: [mcp], anonymous: true, audience: private",
-		"protocols: [rest, null]",
+	for _, replacement := range [][2]string{
+		{"discoveryInterval: 1m", "discoveryInterval: -1m"},
+		{"metrics: \":9090\"", "metrics: \":8443\""},
+		{"discoveryInterval: 1m", "resilience: {maxInflightRequests: -1}"},
+		{"protocols: [mcp]", "protocols: [mcp]\n    mcpTimeout: -30s"},
+		{"protocols: [mcp]", "protocols: [mcp]\n    resilience: {maxConcurrentRequests: -1}"},
+		{"protocols: [mcp]", "protocols: [mcp]\n    anonymous: true\n    audience: ignored"},
+		{"users: /etc/accounts/users.yaml", "users: ''"},
 	} {
-		if _, err := o.revision([]byte("targets: {orders: {" + target + "}}")); err == nil {
-			t.Fatalf("invalid approval produced revision: %s", target)
+		bad := strings.Replace(string(b), replacement[0], replacement[1], 1)
+		if bad == string(b) {
+			t.Fatalf("fixture missing %q", replacement[0])
+		}
+		if _, err := o.revision([]byte(bad)); err == nil {
+			t.Errorf("invalid settings produced a revision after %s", replacement[1])
+		}
+	}
+	for _, bad := range []string{
+		strings.Replace(string(b), "approvedDigest: sha256:", "approvedDigest: invalid-", 1),
+		strings.Replace(string(b), "protocols: [rest]", "protocols: [rest, null]", 1),
+		"targets: {orders: {protocols: [rest]}}",
+	} {
+		if _, err := o.revision([]byte(bad)); err == nil {
+			t.Fatal("invalid or incomplete Gateway settings produced a revision")
 		}
 	}
 }

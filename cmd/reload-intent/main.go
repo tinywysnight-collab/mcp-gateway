@@ -77,6 +77,7 @@ func (o options) revision(raw []byte) (string, error) {
 			if dec.Decode(&settings) != nil {
 				return "", errors.New("invalid approval settings")
 			}
+			settings.SettingsFile = o.artifact
 			return settings.ApprovalRevision()
 		}
 		if doc[required] == nil {

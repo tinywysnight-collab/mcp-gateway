@@ -430,7 +430,19 @@ func GatewayArgs(args []string) (Gateway, error) {
 		return c, err
 	}
 	c.SettingsFile = *path
-	dir := filepath.Dir(*path)
+	if c.Mode == "local" {
+		c.Entra = nil
+	} else {
+		c.Local = nil
+	}
+	return c.validateSettings()
+}
+
+// validateSettings checks an already decoded file without opening credential
+// files. Startup selects one active profile. An offline approval review
+// validates every supplied profile without enabling local authentication.
+func (c Gateway) validateSettings() (Gateway, error) {
+	dir := filepath.Dir(c.SettingsFile)
 	if err := c.Server.Validate(dir); err != nil {
 		return c, err
 	}
@@ -511,8 +523,7 @@ func GatewayArgs(args []string) (Gateway, error) {
 			return c, Invalid("targets", "target audience required")
 		}
 	}
-	if c.Mode == "local" {
-		c.Entra = nil
+	if c.Mode == "local" || c.Local != nil {
 		l := c.Local
 		if l == nil || l.Users == "" || l.Audience == "" || !l.Signing.valid() || !l.Verify.Valid() || l.MaxConcurrentLogins < 0 {
 			return c, Invalid("local", "local mode requires users, audience, signing and verification settings")
@@ -524,8 +535,8 @@ func GatewayArgs(args []string) (Gateway, error) {
 		if l.Issuer == c.Internal.Issuer || l.SigningKey == c.Internal.SigningKey || l.SigningKey == c.TLS.Key {
 			return c, Invalid("local_signer", "distinct issuers and signing keys required")
 		}
-	} else {
-		c.Local = nil
+	}
+	if c.Mode == "entra" || c.Entra != nil {
 		e := c.Entra
 		if e == nil || e.Tenant == "" || e.Application == "" || e.Scope == "" || strings.ContainsAny(e.Scope, " \t\r\n") {
 			return c, Invalid("entra", "entra mode requires tenant, application and one delegated scope")
