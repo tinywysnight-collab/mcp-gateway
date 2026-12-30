@@ -160,4 +160,40 @@ services:
 	}
 	test("dual", job, "none", "")
 	test("dual", gateway, good, ModeUser)
+
+	// A separate catalog grant permits discovery, never use of a bearer
+	// identity by the workload. Verify both protocols and audit decisions.
+	write(policy + "    - {caller: job.test, action: catalog.read, mode: workload}\n")
+	if _, changed, err := g.ReloadPermissions(); err != nil || !changed {
+		t.Fatalf("catalog grant: %v", err)
+	}
+	for _, proto := range []string{"REST", "MCP"} {
+		for _, header := range []string{"none", "", good} {
+			logs.Reset()
+			h := rh
+			req := httptest.NewRequest("GET", "https://reports/openapi.json", nil)
+			if proto == "MCP" {
+				h = mh
+				req = httptest.NewRequest("POST", "https://reports/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Accept", "application/json, text/event-stream")
+				req.Header.Set("MCP-Protocol-Version", "2025-11-25")
+			}
+			req.TLS = job
+			if header != "none" {
+				req.Header.Set("Authorization", header)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			permitted := header == "none"
+			if (rec.Code == 200 && !strings.Contains(rec.Body.String(), `"error"`)) != permitted {
+				t.Fatalf("unexpected %s catalog decision", proto)
+			}
+			access := parseGWAuthLogs(t, logs.String(), "access")
+			if len(access) != 1 || access[0]["auth_mode"] != ModeWorkload || access[0]["caller"] != "job.test" ||
+				(access[0]["decision"] == "allow") != permitted || access[0]["user_id"] != "" {
+				t.Fatalf("incorrect %s workload catalog audit", proto)
+			}
+		}
+	}
 }

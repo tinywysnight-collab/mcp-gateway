@@ -627,7 +627,7 @@ func (r *MCPRegistry) Middleware() mcp.Middleware {
 				if method != "notifications/initialized" {
 					return nil, &jsonrpc.Error{Code: jsonrpc.CodeMethodNotFound, Message: "unsupported method"}
 				}
-				if _, _, ok := r.guard.CheckCaller(peer, CatalogReadAction); !ok {
+				if _, _, _, ok := r.guard.catalogCaller(peer, mcpRawHeaders(req)); !ok {
 					return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "catalog access denied"}
 				}
 				return next(ctx, method, req)
@@ -640,7 +640,7 @@ func (r *MCPRegistry) Middleware() mcp.Middleware {
 				spanCtx, span, traceID, spanID := r.guard.StartServerSpan(ctx, mcpVerifiedHeaders(peer, req), method)
 				defer span.End()
 
-				caller, polVer, ok := r.guard.CheckCaller(peer, CatalogReadAction)
+				caller, polVer, mode, ok := r.guard.catalogCaller(peer, mcpRawHeaders(req))
 				if !ok {
 					rpcErr := &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "catalog access denied"}
 					errCode := int(rpcErr.Code)
@@ -650,7 +650,7 @@ func (r *MCPRegistry) Middleware() mcp.Middleware {
 					dur := finishSpan(span, start, "MCP", method, "deny", "denied")
 					r.emitAccess(spanCtx, "request denied", accessRecord{
 						traceID: traceID, spanID: spanID, caller: peerCallerSAN(peer),
-						protocol: "MCP", operation: method, permission: CatalogReadAction, policyVersion: polVer,
+						protocol: "MCP", operation: method, permission: CatalogReadAction, policyVersion: polVer, mode: mode,
 						decision: "deny", outcome: "denied", reason: "caller_denied",
 						httpStatus: http.StatusOK, mcpError: errCode, durationMS: dur,
 					}, !isNotif, !isNotif)
@@ -665,7 +665,7 @@ func (r *MCPRegistry) Middleware() mcp.Middleware {
 				dur := finishSpan(span, start, "MCP", method, "allow", outcome)
 				r.emitAccess(spanCtx, "request completed", accessRecord{
 					traceID: traceID, spanID: spanID, caller: caller,
-					protocol: "MCP", operation: method, permission: CatalogReadAction, policyVersion: polVer,
+					protocol: "MCP", operation: method, permission: CatalogReadAction, policyVersion: polVer, mode: mode,
 					decision: "allow", outcome: outcome, reason: reason,
 					httpStatus: http.StatusOK, mcpError: code, durationMS: dur,
 				}, err != nil && !isNotif, !isNotif)
@@ -1275,13 +1275,13 @@ func (r *MCPRegistry) HTTPHandler(srv *mcp.Server, path string) http.Handler {
 			rawMethod, _ := tracker.notificationMethod.Load().(string)
 			if rawMethod == "notifications/initialized" {
 				spanCtx, span, traceID, spanID := r.guard.StartServerSpan(req.Context(), vHeaders, rawMethod)
-				caller, polVer, ok := r.guard.CheckCaller(req.TLS, CatalogReadAction)
+				caller, polVer, mode, ok := r.guard.catalogCaller(req.TLS, req.Header)
 				if !ok {
 					dur := finishSpan(span, start, "MCP", rawMethod, "deny", "denied")
 					span.End()
 					r.guard.logAccess(spanCtx, "request denied", accessRecord{
 						traceID: traceID, spanID: spanID, caller: peerCallerSAN(req.TLS),
-						protocol: "MCP", operation: rawMethod, permission: CatalogReadAction, policyVersion: polVer,
+						protocol: "MCP", operation: rawMethod, permission: CatalogReadAction, policyVersion: polVer, mode: mode,
 						decision: "deny", outcome: "denied", reason: "caller_denied",
 						httpStatus: http.StatusAccepted, mcpError: 0, durationMS: dur,
 					})
@@ -1291,7 +1291,7 @@ func (r *MCPRegistry) HTTPHandler(srv *mcp.Server, path string) http.Handler {
 				span.End()
 				r.guard.logAccess(spanCtx, "request completed", accessRecord{
 					traceID: traceID, spanID: spanID, caller: caller,
-					protocol: "MCP", operation: rawMethod, permission: CatalogReadAction, policyVersion: polVer,
+					protocol: "MCP", operation: rawMethod, permission: CatalogReadAction, policyVersion: polVer, mode: mode,
 					decision: "allow", outcome: "success",
 					httpStatus: http.StatusAccepted, mcpError: 0, durationMS: dur,
 				})

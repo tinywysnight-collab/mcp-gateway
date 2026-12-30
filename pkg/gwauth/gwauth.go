@@ -1235,15 +1235,29 @@ func (g *Guard) resolveCaller(state *tls.ConnectionState, action string) (caller
 	return
 }
 
+// Workload calls cannot attach a delegated identity, including on discovery
+// requests. An empty Authorization header is still present.
+func containsAuthorization(h http.Header) bool {
+	for name := range h {
+		if strings.EqualFold(name, "Authorization") {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *Guard) catalogCaller(state *tls.ConnectionState, h http.Header) (caller, version, mode string, ok bool) {
+	caller, version, mode, ok = g.resolveCaller(state, CatalogReadAction)
+	return caller, version, mode, ok && (mode != ModeWorkload || !containsAuthorization(h))
+}
+
 func (g *Guard) verifyPrincipal(h http.Header, permission, mode string, modes []string) (User, error) {
 	if !slices.Contains(modes, mode) {
 		return User{}, errors.New("caller mode not allowed")
 	}
 	if mode == ModeWorkload {
-		for key := range h {
-			if strings.EqualFold(key, "Authorization") {
-				return User{}, errors.New("workload cannot present a bearer token")
-			}
+		if containsAuthorization(h) {
+			return User{}, errors.New("workload cannot present a bearer token")
 		}
 		return User{}, nil
 	}
@@ -1583,13 +1597,13 @@ func (g *Guard) CatalogOnly(op string, next http.HandlerFunc) http.Handler {
 		spanCtx, span, traceID, spanID := g.StartServerSpan(r.Context(), verifiedHeaders(r.TLS, r.Header), op)
 		defer span.End()
 
-		caller, polVer, ok := g.CheckCaller(r.TLS, CatalogReadAction)
+		caller, polVer, mode, ok := g.catalogCaller(r.TLS, r.Header)
 		if !ok {
 			WriteProblem(w, traceID, http.StatusForbidden, "ACCESS_DENIED", "Access denied.")
 			dur := finishSpan(span, start, "REST", op, "deny", "denied")
 			g.logAccess(spanCtx, "request denied", accessRecord{
 				traceID: traceID, spanID: spanID, caller: peerCallerSAN(r.TLS),
-				protocol: "REST", operation: op, permission: CatalogReadAction, policyVersion: polVer,
+				protocol: "REST", operation: op, permission: CatalogReadAction, policyVersion: polVer, mode: mode,
 				decision: "deny", outcome: "denied", reason: "caller_denied",
 				httpStatus: http.StatusForbidden, durationMS: dur,
 			})
@@ -1614,7 +1628,7 @@ func (g *Guard) CatalogOnly(op string, next http.HandlerFunc) http.Handler {
 			dur := finishSpan(span, start, "REST", op, "allow", outcome)
 			g.logAccess(reqCtx, "request completed", accessRecord{
 				traceID: traceID, spanID: spanID, caller: caller,
-				protocol: "REST", operation: op, permission: CatalogReadAction, policyVersion: polVer,
+				protocol: "REST", operation: op, permission: CatalogReadAction, policyVersion: polVer, mode: mode,
 				decision: "allow", outcome: outcome, reason: reason, httpStatus: rec.status, durationMS: dur,
 			})
 			if p != nil {

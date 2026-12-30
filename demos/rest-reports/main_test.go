@@ -30,7 +30,11 @@ import (
 	"github.com/go-jose/go-jose/v4/jwt"
 )
 
-func testPKI(t *testing.T) (serverTLS *tls.Config, readerClient, gatewayClient, intruderClient, noCertClient *http.Client) {
+type reportClients struct {
+	reader, gateway, job, intruder, noCert *http.Client
+}
+
+func testPKI(t *testing.T) (*tls.Config, reportClients) {
 	t.Helper()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -76,7 +80,7 @@ func testPKI(t *testing.T) (serverTLS *tls.Config, readerClient, gatewayClient, 
 	}
 
 	srvCert := issue(2, serviceName+".test", true)
-	serverTLS = &tls.Config{
+	serverTLS := &tls.Config{
 		MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{srvCert},
 		ClientCAs: pool, ClientAuth: tls.RequireAndVerifyClientCert,
 	}
@@ -89,10 +93,13 @@ func testPKI(t *testing.T) (serverTLS *tls.Config, readerClient, gatewayClient, 
 	plain := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{
 		MinVersion: tls.VersionTLS12, RootCAs: pool, ServerName: serviceName + ".test",
 	}}}
-	return serverTLS, makeClient(3, "reader.test"), makeClient(4, "gateway.test"), makeClient(5, "intruder.test"), plain
+	return serverTLS, reportClients{
+		reader: makeClient(3, "reader.test"), gateway: makeClient(4, "gateway.test"),
+		intruder: makeClient(5, "intruder.test"), job: makeClient(6, "report-job.test"), noCert: plain,
+	}
 }
 
-func startTestServer(t *testing.T, cfg settings) (string, *gwauth.RESTRegistry, *bytes.Buffer, *http.Client, *http.Client, *http.Client, *http.Client, func(tenant, sub, username string, perms []string) string) {
+func startTestServer(t *testing.T, cfg settings) (string, *gwauth.RESTRegistry, *bytes.Buffer, reportClients, func(tenant, sub, username string, perms []string) string) {
 	t.Helper()
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -109,6 +116,7 @@ func startTestServer(t *testing.T, cfg settings) (string, *gwauth.RESTRegistry, 
 			{Caller: "reader.test", Action: gwauth.CatalogReadAction},
 			{Caller: "gateway.test", Action: gwauth.CatalogReadAction},
 			{Caller: "gateway.test", Action: "report.read"},
+			{Caller: "report-job.test", Action: "report.read", Mode: gwauth.ModeWorkload},
 		},
 		JWTPublicKeyData: pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER}),
 		JWTKeyID:         "k1",
@@ -125,7 +133,7 @@ func startTestServer(t *testing.T, cfg settings) (string, *gwauth.RESTRegistry, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	tlsCfg, reader, gw, intruder, noCert := testPKI(t)
+	tlsCfg, clients := testPKI(t)
 	handler, reg := buildServer(guard, cfg)
 	srv := httptest.NewUnstartedServer(handler)
 	srv.TLS = tlsCfg
@@ -144,7 +152,7 @@ func startTestServer(t *testing.T, cfg settings) (string, *gwauth.RESTRegistry, 
 		}
 		return raw
 	}
-	return srv.URL, reg, &out, reader, gw, intruder, noCert, sign
+	return srv.URL, reg, &out, clients, sign
 }
 
 func doReq(t *testing.T, c *http.Client, method, url, token string, body []byte, wantStatus int) (http.Header, []byte) {
@@ -334,8 +342,8 @@ func checkPublishedRoutes(published map[string]publishedOp, specs []gwauth.RESTR
 }
 
 func TestPermissionMetadata(t *testing.T) {
-	url, reg, _, reader, gw, intruder, noCert, sign := startTestServer(t, settings{})
-	_, rawDoc := doReq(t, reader, "GET", url+"/openapi.json", "", nil, http.StatusOK)
+	url, reg, _, clients, sign := startTestServer(t, settings{})
+	_, rawDoc := doReq(t, clients.reader, "GET", url+"/openapi.json", "", nil, http.StatusOK)
 	published, err := parseOpenAPI(rawDoc)
 	if err != nil {
 		t.Fatal(err)
@@ -374,14 +382,14 @@ func TestPermissionMetadata(t *testing.T) {
 		}
 	}
 
-	if resp, err := noCert.Get(url + "/openapi.json"); err == nil {
+	if resp, err := clients.noCert.Get(url + "/openapi.json"); err == nil {
 		_ = resp.Body.Close()
 		t.Fatalf("request without client certificate succeeded with HTTP %d", resp.StatusCode)
 	}
-	doReq(t, intruder, "GET", url+"/openapi.json", "", nil, http.StatusForbidden)
-	doReq(t, intruder, "GET", url+"/reports", sign("local", "u-17", "alex", []string{"report.read"}), nil, http.StatusForbidden)
-	doReq(t, reader, "GET", url+"/reports", sign("local", "u-17", "alex", []string{"report.read"}), nil, http.StatusForbidden)
-	doReq(t, gw, "POST", url+"/mcp", "", []byte(`{}`), http.StatusNotFound)
+	doReq(t, clients.intruder, "GET", url+"/openapi.json", "", nil, http.StatusForbidden)
+	doReq(t, clients.intruder, "GET", url+"/reports", sign("local", "u-17", "alex", []string{"report.read"}), nil, http.StatusForbidden)
+	doReq(t, clients.reader, "GET", url+"/reports", sign("local", "u-17", "alex", []string{"report.read"}), nil, http.StatusForbidden)
+	doReq(t, clients.gateway, "POST", url+"/mcp", "", []byte(`{}`), http.StatusNotFound)
 }
 
 func assertCleanReportLogs(t *testing.T, rawLogs string, wantReadEvents int, wantUsername string) {
@@ -418,10 +426,10 @@ func assertCleanReportLogs(t *testing.T, rawLogs string, wantReadEvents int, wan
 }
 
 func TestReportsResponseErrorsAndUsernameLog(t *testing.T) {
-	url, _, out, _, gw, _, _, sign := startTestServer(t, settings{})
+	url, _, out, clients, sign := startTestServer(t, settings{})
 	tok := sign("local", "u-17", "alex", []string{"profile.read", "report.read"})
 
-	h, body := doReq(t, gw, "GET", url+"/reports", tok, nil, http.StatusOK)
+	h, body := doReq(t, clients.gateway, "GET", url+"/reports", tok, nil, http.StatusOK)
 	var listEnv struct {
 		Data []report `json:"data"`
 		Meta struct {
@@ -435,7 +443,7 @@ func TestReportsResponseErrorsAndUsernameLog(t *testing.T) {
 		t.Fatalf("unexpected list response: %+v", listEnv)
 	}
 
-	h, body = doReq(t, gw, "GET", url+"/workspaces/ws-eng/reports/RPT-101", tok, nil, http.StatusOK)
+	h, body = doReq(t, clients.gateway, "GET", url+"/workspaces/ws-eng/reports/RPT-101", tok, nil, http.StatusOK)
 	var itemEnv struct {
 		Data report `json:"data"`
 		Meta struct {
@@ -449,7 +457,7 @@ func TestReportsResponseErrorsAndUsernameLog(t *testing.T) {
 		t.Fatalf("unexpected report item: %+v", itemEnv)
 	}
 
-	h403, body403 := doReq(t, gw, "GET", url+"/workspaces/ws-ops/reports/RPT-202", tok, nil, http.StatusForbidden)
+	h403, body403 := doReq(t, clients.gateway, "GET", url+"/workspaces/ws-ops/reports/RPT-202", tok, nil, http.StatusForbidden)
 	var p403 struct {
 		Code    string `json:"code"`
 		TraceID string `json:"traceId"`
@@ -461,7 +469,7 @@ func TestReportsResponseErrorsAndUsernameLog(t *testing.T) {
 		t.Fatalf("unexpected 403 problem: %+v", p403)
 	}
 
-	h404, body404 := doReq(t, gw, "GET", url+"/workspaces/ws-eng/reports/RPT-999", tok, nil, http.StatusNotFound)
+	h404, body404 := doReq(t, clients.gateway, "GET", url+"/workspaces/ws-eng/reports/RPT-999", tok, nil, http.StatusNotFound)
 	var p404 struct {
 		Code    string `json:"code"`
 		Detail  string `json:"detail"`
@@ -474,20 +482,76 @@ func TestReportsResponseErrorsAndUsernameLog(t *testing.T) {
 		t.Fatalf("unexpected 404 problem: %+v", p404)
 	}
 
-	doReq(t, gw, "GET", url+"/reports", sign("local", "u-17", "alex", []string{"profile.read"}), nil, http.StatusForbidden)
+	doReq(t, clients.gateway, "GET", url+"/reports", sign("local", "u-17", "alex", []string{"profile.read"}), nil, http.StatusForbidden)
 
 	assertCleanReportLogs(t, out.String(), 1, "alex")
 }
 
+func TestReportJobScopeAndAudit(t *testing.T) {
+	url, _, out, clients, sign := startTestServer(t, settings{})
+	h, body := doReq(t, clients.job, "GET", url+"/reports?workspaceID=ws-ops", "", nil, http.StatusOK)
+	var result struct {
+		Data map[string]any
+		Meta struct{ TraceID string }
+	}
+	traceID := h.Get("X-Trace-Id")
+	want := map[string]any{"workspaceId": "ws-eng", "reportCount": float64(1)}
+	if json.Unmarshal(body, &result) != nil || !reflect.DeepEqual(result.Data, want) || len(traceID) != 32 || traceID != result.Meta.TraceID {
+		t.Fatal("workload did not receive only its fixed workspace count and trace")
+	}
+	token := sign("local", "u-17", "alex", []string{"report.read"})
+	decisions := map[string]string{traceID: "allow"}
+	for _, denied := range []struct{ path, bearer string }{
+		{"/reports", token},
+		{"/workspaces/ws-eng/reports/RPT-101", ""},
+		{"/openapi.json", ""},
+	} {
+		headers, raw := doReq(t, clients.job, "GET", url+denied.path, denied.bearer, nil, http.StatusForbidden)
+		var problem struct{ Code, TraceID string }
+		if json.Unmarshal(raw, &problem) != nil || problem.Code != "ACCESS_DENIED" || problem.TraceID == "" ||
+			problem.TraceID != headers.Get("X-Trace-Id") || headers.Get("Content-Type") != "application/problem+json" {
+			t.Fatalf("unexpected denial response for %s", denied.path)
+		}
+		decisions[problem.TraceID] = "deny"
+	}
+	if len(decisions) != 4 || strings.Contains(out.String(), token) {
+		t.Fatal("missing unique request trace or token in logs")
+	}
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatal(err)
+		}
+		if record["event"] == "report_list" || record["event"] == "report_read" {
+			t.Fatal("job reached user business logic")
+		}
+		if record["log_type"] != "access" {
+			continue
+		}
+		trace, _ := record["trace_id"].(string)
+		if decisions[trace] == "" || record["decision"] != decisions[trace] || record["caller"] != "report-job.test" ||
+			record["tenant_id"] != "" || record["user_id"] != "" || record["username"] != "" {
+			t.Fatal("missing or incorrect workload audit")
+		}
+		if record["auth_mode"] != "workload" {
+			t.Fatal("report access did not identify the workload")
+		}
+		delete(decisions, trace)
+	}
+	if len(decisions) != 0 {
+		t.Fatalf("missing %d job audit entries", len(decisions))
+	}
+}
+
 func TestPTDelayAndFailure(t *testing.T) {
 	const delay = 25 * time.Millisecond
-	url, _, out, _, gw, _, _, sign := startTestServer(t, settings{ptDelay: delay, ptFailEvery: 2})
+	url, _, out, clients, sign := startTestServer(t, settings{ptDelay: delay, ptFailEvery: 2})
 	tok := sign("local", "u-17", "alex", []string{"report.read"})
-	doReq(t, gw, "GET", url+"/reports", tok, nil, http.StatusOK)
-	doReq(t, gw, "GET", url+"/workspaces/ws-ops/reports/RPT-202", tok, nil, http.StatusForbidden)
+	doReq(t, clients.gateway, "GET", url+"/reports", tok, nil, http.StatusOK)
+	doReq(t, clients.gateway, "GET", url+"/workspaces/ws-ops/reports/RPT-202", tok, nil, http.StatusForbidden)
 	for _, status := range []int{http.StatusOK, http.StatusServiceUnavailable, http.StatusOK} {
 		start := time.Now()
-		doReq(t, gw, "GET", url+"/workspaces/ws-eng/reports/RPT-101", tok, nil, status)
+		doReq(t, clients.gateway, "GET", url+"/workspaces/ws-eng/reports/RPT-101", tok, nil, status)
 		if time.Since(start) < delay {
 			t.Fatalf("missing delay for HTTP %d", status)
 		}
