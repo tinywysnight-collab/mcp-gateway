@@ -57,6 +57,7 @@ type fixture struct {
 }
 
 type fakeOrder struct {
+	server      *mcp.Server
 	keys        *jwtkeys.Verifier
 	rest, calls atomic.Int32
 	status      atomic.Int32
@@ -111,6 +112,7 @@ func (f *fakeOrder) handler(t *testing.T) http.Handler {
 		json.NewEncoder(w).Encode(map[string]any{"data": map[string]string{"id": "42"}, "meta": map[string]string{"traceId": id}})
 	})
 	s := mcp.NewServer(&mcp.Implementation{Name: "fake-order", Version: "1"}, &mcp.ServerOptions{PageSize: 1, Logger: slog.New(slog.DiscardHandler)})
+	f.server = s
 	for _, name := range []string{"get_order", "list_orders", "not_configured"} {
 		s.AddTool(&mcp.Tool{Name: name, Description: "Read an order", InputSchema: map[string]any{"type": "object"}, Meta: mcp.Meta{catalog.MetaKey: "order.read", catalog.RetryKey: retry.Policy{}}}, func(ctx context.Context, r *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			f.calls.Add(1)
@@ -1099,6 +1101,121 @@ func TestRESTMultiParamAndDecoupledTimeout(t *testing.T) {
 	_, body504 := testkit.Request(t, client, "GET", entry.URL+"/workspaces/ws-7/reports/rpt-uuid-42", tok, nil, http.StatusGatewayTimeout)
 	if !strings.Contains(string(body504), `"code":"UPSTREAM_TIMEOUT"`) {
 		t.Fatalf("expected UPSTREAM_TIMEOUT, got %s", body504)
+	}
+}
+
+func TestMCPInputRequiredRoundTrips(t *testing.T) {
+	f := setup(t, "local")
+	const uri = "ui://orders/summary"
+	const reply = "private-confirmation-detail"
+	var tools, reads, confirmations atomic.Int32
+	confirm := mcp.InputRequestMap{"confirm": &mcp.ElicitParams{
+		Mode: "form", Message: "Show order details?",
+		RequestedSchema: map[string]any{"type": "object", "properties": map[string]any{
+			"reason": map[string]any{"type": "string"},
+		}},
+	}}
+	confirmed := func(session *mcp.ServerSession, header http.Header, state string, responses mcp.InputResponseMap) bool {
+		if _, err := auth.VerifyInternal(f.upstream.keys, auth.Bearer(header), "order.read"); err != nil || header.Get("Traceparent") == "" {
+			t.Error("each round needs its own authenticated request and trace")
+		}
+		if caps := session.InitializeParams().Capabilities; caps == nil || caps.Elicitation == nil {
+			t.Error("upstream cannot tell the caller supports confirmation")
+		}
+		resp, _ := responses["confirm"].(*mcp.ElicitResult)
+		return state == "order-step-two" && resp != nil && resp.Action == "accept" && resp.Content["reason"] == reply
+	}
+	f.upstream.server.AddTool(&mcp.Tool{
+		Name: "list_orders", InputSchema: map[string]any{"type": "object"},
+		Meta: mcp.Meta{catalog.MetaKey: "order.read", catalog.RetryKey: retry.Policy{}},
+	}, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		tools.Add(1)
+		if !confirmed(req.Session, req.Extra.Header, req.Params.RequestState, req.Params.InputResponses) {
+			return &mcp.CallToolResult{RequestState: "order-step-two", InputRequests: confirm}, nil
+		}
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "confirmed"}}}, nil
+	})
+	f.upstream.server.AddResource(&mcp.Resource{URI: uri, Name: "Summary", Meta: mcp.Meta{catalog.MetaKey: "order.read"}},
+		func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+			reads.Add(1)
+			if !confirmed(req.Session, req.Extra.Header, req.Params.RequestState, req.Params.InputResponses) {
+				return &mcp.ReadResourceResult{RequestState: "order-step-two", InputRequests: confirm}, nil
+			}
+			return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: uri, Text: "confirmed"}}}, nil
+		})
+	f.refresh(t)
+	token := f.token(t)
+	hc := *f.c
+	hc.Transport = testkit.RoundTrip(func(r *http.Request) (*http.Response, error) {
+		req := r.Clone(r.Context())
+		req.Header.Set("Authorization", "Bearer "+token)
+		return f.c.Transport.RoundTrip(req)
+	})
+	client := mcp.NewClient(&mcp.Implementation{Name: "orders-client", Version: "1"}, &mcp.ClientOptions{
+		Logger: discardLogger,
+		ElicitationHandler: func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+			confirmations.Add(1)
+			return &mcp.ElicitResult{Action: "accept", Content: map[string]any{"reason": reply}}, nil
+		},
+	})
+	session, err := client.Connect(t.Context(), &mcp.StreamableClientTransport{
+		Endpoint: f.url + "/mcp/orders", HTTPClient: &hc, DisableStandaloneSSE: true,
+	}, nil)
+	testkit.Check(t, err)
+	defer session.Close()
+	tool, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_orders"})
+	if err != nil || tool.IsError || len(tool.Content) != 1 || tool.Content[0].(*mcp.TextContent).Text != "confirmed" {
+		t.Errorf("tool continuation failed: %v", err)
+	}
+	resource, err := session.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: uri})
+	if err != nil || len(resource.Contents) != 1 || resource.Contents[0].Text != "confirmed" {
+		t.Errorf("resource continuation failed: %v", err)
+	}
+	if tools.Load() != 2 || reads.Load() != 2 || confirmations.Load() != 2 {
+		t.Fatalf("want two client confirmations and two calls per method, got confirmations=%d tools=%d reads=%d", confirmations.Load(), tools.Load(), reads.Load())
+	}
+	logs := f.out.Text()
+	if !strings.Contains(logs, "request_completed") || strings.Contains(logs, reply) ||
+		strings.Contains(logs, "order-step-two") || strings.Contains(logs, "Show order details?") {
+		t.Error("missing access logs or sensitive continuation data in logs")
+	}
+}
+
+func TestMCPLegacyClientDoesNotReplayStateOnlyResult(t *testing.T) {
+	f := setup(t, "local")
+	var calls, reads atomic.Int32
+	const uri = "ui://orders/status"
+	f.upstream.server.AddTool(&mcp.Tool{
+		Name: "list_orders", InputSchema: map[string]any{"type": "object"},
+		Meta: mcp.Meta{catalog.MetaKey: "order.read", catalog.RetryKey: retry.Policy{}},
+	}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		calls.Add(1)
+		return &mcp.CallToolResult{RequestState: "pending"}, nil
+	})
+	f.upstream.server.AddResource(&mcp.Resource{URI: uri, Name: "Status", Meta: mcp.Meta{catalog.MetaKey: "order.read"}},
+		func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+			reads.Add(1)
+			return &mcp.ReadResourceResult{RequestState: "pending"}, nil
+		})
+	f.refresh(t)
+	token := f.token(t)
+	for _, version := range []string{"2025-11-25", "2025-06-18"} {
+		t.Run(version, func(t *testing.T) {
+			calls.Store(0)
+			reads.Store(0)
+			session := testkit.Session(t, f.c, f.url+"/mcp/orders", token, version)
+			result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_orders"})
+			testkit.Check(t, err)
+			if !result.IsError || len(result.Content) != 1 || !strings.Contains(result.Content[0].(*mcp.TextContent).Text, "2026-07-28") {
+				t.Error("missing tool continuation version error")
+			}
+			if _, err := session.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: uri}); err == nil || !strings.Contains(err.Error(), "2026-07-28") {
+				t.Errorf("missing resource continuation version error: %v", err)
+			}
+			if calls.Load() != 1 || reads.Load() != 1 {
+				t.Fatalf("legacy request replayed: tools=%d reads=%d", calls.Load(), reads.Load())
+			}
+		})
 	}
 }
 

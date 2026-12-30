@@ -401,8 +401,17 @@ func (g *Gateway) buildMCPHandler(group string, view routes.View, pageSize int) 
 				}
 			}
 			result, err := forwardMCP(g, ctx, callCtx.reqCtx, callCtx.access, route.Service, svc, raw, func(callCtx context.Context, session *mcp.ClientSession) (*mcp.CallToolResult, error) {
-				return session.CallTool(callCtx, &mcp.CallToolParams{Name: name, Arguments: args})
+				return session.CallTool(callCtx, &mcp.CallToolParams{
+					Meta:           mcpInputMeta(req.Session),
+					Name:           name,
+					Arguments:      args,
+					RequestState:   req.Params.RequestState,
+					InputResponses: req.Params.InputResponses,
+				})
 			})
+			if result != nil && result.NeedsInput() && !supportsMCPInput(req.Session) {
+				result = &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: inputVersionMessage}}}
+			}
 			return finishToolCall(callCtx.access, result, err)
 		})
 	}
@@ -439,7 +448,12 @@ func (g *Gateway) buildMCPHandler(group string, view routes.View, pageSize int) 
 			res, err := forwardMCP(g, ctx, callCtx.reqCtx, a, svcName, svc, raw, func(callCtx context.Context, session *mcp.ClientSession) (*mcp.ReadResourceResult, error) {
 				var ttl int
 				callCtx = context.WithValue(callCtx, resourceTTLKey{}, &ttl)
-				result, err := session.ReadResource(callCtx, &mcp.ReadResourceParams{URI: req.Params.URI})
+				result, err := session.ReadResource(callCtx, &mcp.ReadResourceParams{
+					Meta:           mcpInputMeta(req.Session),
+					URI:            req.Params.URI,
+					RequestState:   req.Params.RequestState,
+					InputResponses: req.Params.InputResponses,
+				})
 				if result != nil && ttl > 0 {
 					result.TTLMs = ttl
 				}
@@ -451,6 +465,9 @@ func (g *Gateway) buildMCPHandler(group string, view routes.View, pageSize int) 
 			}
 			if err != nil {
 				return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "Resource read failed."}
+			}
+			if res.NeedsInput() && !supportsMCPInput(req.Session) {
+				return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: inputVersionMessage}
 			}
 			return res, nil
 		})
@@ -491,6 +508,36 @@ func (g *Gateway) mcp(w http.ResponseWriter, r *http.Request, a *telemetry.Acces
 		reqCtx: r.Context(),
 	})
 	h.ServeHTTP(w, r.WithContext(ctx))
+}
+
+const inputVersionMessage = "This operation needs a client that supports MCP 2026-07-28 input requests."
+
+// The SDK emulates input requests for older clients by invoking the handler
+// again. A gateway must never replay a sent operation on the caller's behalf.
+func supportsMCPInput(session *mcp.ServerSession) bool {
+	params := session.InitializeParams()
+	return params != nil && params.ProtocolVersion >= "2026-07-28"
+}
+
+// Advertise only the input capabilities of this caller. The shared upstream
+// client owns its own identity, protocol version and other request metadata.
+func mcpInputMeta(session *mcp.ServerSession) mcp.Meta {
+	if !supportsMCPInput(session) {
+		return nil
+	}
+	input := make(map[string]any)
+	if caps := session.InitializeParams().Capabilities; caps != nil {
+		if caps.Elicitation != nil {
+			input["elicitation"] = caps.Elicitation
+		}
+		if caps.Sampling != nil {
+			input["sampling"] = caps.Sampling
+		}
+		if caps.RootsV2 != nil {
+			input["roots"] = caps.RootsV2
+		}
+	}
+	return mcp.Meta{mcp.MetaKeyClientCapabilities: input}
 }
 
 func toolFailure() *mcp.CallToolResult {
@@ -684,7 +731,13 @@ func (g *Gateway) dialMCPSession(ctx context.Context, ep mcpEndpoint, svc routes
 		Transport:     ct,
 		CheckRedirect: base.CheckRedirect,
 	}
-	c := mcp.NewClient(&mcp.Implementation{Name: "gateway", Version: "1"}, &mcp.ClientOptions{Logger: discardLogger})
+	c := mcp.NewClient(&mcp.Implementation{Name: "gateway", Version: "1"}, &mcp.ClientOptions{
+		Logger:       discardLogger,
+		Capabilities: &mcp.ClientCapabilities{},
+		// Only the caller can answer input requests. Each continuation must
+		// return through the gateway's normal authorization and send guard.
+		MultiRoundTrip: &mcp.MultiRoundTripOptions{Disabled: true},
+	})
 	c.AddSendingMiddleware(bypassResourceCache)
 	s, err := c.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:             "https://" + ep.address + ep.path,

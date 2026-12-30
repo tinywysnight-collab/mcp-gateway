@@ -10,7 +10,7 @@
 
 ## 3. Support client continuations
 
-- [ ] 3.1 Fix #5 and test both tool and resource confirmations, authenticated rounds, sensitive input exclusion and single-send errors on both older protocol versions.
+- [x] 3.1 Fix #5 and test both tool and resource confirmations, authenticated rounds, sensitive input exclusion and single-send errors on both older protocol versions.
 
 ## 4. Refresh changed services
 
