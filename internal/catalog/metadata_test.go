@@ -19,7 +19,7 @@ const orderDoc = `{
   "paths":{
     "/orders/{orderID}":{
       "parameters":[{"name":"orderID","in":"path","required":true,"schema":{"type":"string"}}],
-      "get":{"operationId":"get_order","x-permission":"order.read","x-retry":{"allowed":true,"maxRetries":3},"responses":{"200":{"description":"Order"}}}
+      "get":{"operationId":"get_order","x-permission":"order.read","x-retry":{"allowed":true,"maxRetries":3},"x-gateway-expose":true,"x-resource-param":"orderID","x-auth-modes":["user"],"responses":{"200":{"description":"Order"}}}
     },
     "/orders":{"get":{"operationId":"list_orders","x-permission":"order.read","x-retry":{"allowed":true,"maxRetries":3},"responses":{"200":{"description":"Visible orders"}}}},
     "/openapi.json":{"get":{"operationId":"read_openapi","x-permission":"catalog.read","x-retry":{"allowed":false,"maxRetries":0},"responses":{"200":{"description":"API document"}}}}
@@ -34,10 +34,12 @@ func fixture(t *testing.T, doc string, brokenTool bool) (*Bindings, Operations, 
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, doc)
 	}))
-	bind.RESTWithRetry(mux, "GET /orders/{orderID}", "get_order", "order.read", retry.IdempotentGET(3), http.NotFoundHandler())
+	bind.RESTWithPublication(mux, "GET /orders/{orderID}", "get_order", "order.read", retry.IdempotentGET(3),
+		Publication{Expose: true, ResourceParam: "orderID"}, http.NotFoundHandler())
 	bind.RESTWithRetry(mux, "GET /orders", "list_orders", "order.read", retry.IdempotentGET(3), http.NotFoundHandler())
 	srv := mcp.NewServer(&mcp.Implementation{Name: "order", Version: "1.0"}, nil)
-	tool := &mcp.Tool{Name: "get_order", InputSchema: map[string]any{"type": "object"}}
+	tool := &mcp.Tool{Name: "get_order", InputSchema: map[string]any{"type": "object"},
+		Meta: mcp.Meta{GroupsKey: []string{"workspace", "orders"}, ResourceParamKey: "orderID", AuthModesKey: []string{"user"}}}
 	handler := func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		t.Error("discovery must not invoke tools")
 		return nil, nil
@@ -244,7 +246,8 @@ func TestRetryMetadata(t *testing.T) {
 	}
 	b := NewBindings(func(_ context.Context, _ Call) bool { return true })
 	mux := http.NewServeMux()
-	b.RESTWithRetry(mux, "GET /orders/{orderID}", "get_order", "order.read", RetryPolicy{}, http.NotFoundHandler())
+	b.RESTWithPublication(mux, "GET /orders/{orderID}", "get_order", "order.read", RetryPolicy{},
+		Publication{Expose: true, ResourceParam: "orderID"}, http.NotFoundHandler())
 	b.RESTWithRetry(mux, "GET /orders", "list_orders", "order.read", retry.IdempotentGET(3), http.NotFoundHandler())
 	b.REST(mux, "GET /openapi.json", "read_openapi", "catalog.read", http.NotFoundHandler())
 	for name := range overridden {
@@ -548,5 +551,32 @@ func TestResourcePermissionMetadata(t *testing.T) {
 	defer badTS.Close()
 	if _, err := ReadService(t.Context(), badTS.Client(), Endpoint{Address: strings.TrimPrefix(badTS.URL, "https://"), MCP: "/mcp"}); err == nil || !strings.Contains(err.Error(), "ui://orders/bad.html") {
 		t.Fatalf("expected discovery rejection for catalog.read resource, got %v", err)
+	}
+}
+
+func TestRejectPublicationMismatch(t *testing.T) {
+	bind, ops, err := fixture(t, orderDoc, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*Publication)
+	}{
+		{"GET /orders/{orderID}", func(p *Publication) { p.Expose = !p.Expose }},
+		{"GET /orders/{orderID}", func(p *Publication) { p.ResourceParam = "different" }},
+		{"GET /orders/{orderID}", func(p *Publication) { p.Modes = []string{"user", "workload"} }},
+		{"MCP get_order", func(p *Publication) { p.Groups = []string{"different"} }},
+		{"MCP get_order", func(p *Publication) { p.ResourceParam = "different" }},
+		{"MCP get_order", func(p *Publication) { p.Modes = []string{"workload", "user"} }},
+	} {
+		got := ops[tc.name]
+		changed := got
+		tc.change(&changed.Publication)
+		ops[tc.name] = changed
+		if err := bind.Check(ops); err == nil || !strings.Contains(err.Error(), tc.name) {
+			t.Errorf("missed publication mismatch for %s: %v", tc.name, err)
+		}
+		ops[tc.name] = got
 	}
 }

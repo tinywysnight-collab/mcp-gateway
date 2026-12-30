@@ -31,6 +31,13 @@ type Publication struct {
 	Modes         []string `json:"authModes"`
 }
 
+func (p Publication) normalizedCopy() (Publication, error) {
+	p.Modes = slices.Clone(p.Modes)
+	p.Groups = slices.Clone(p.Groups)
+	err := p.normalize()
+	return p, err
+}
+
 func (p *Publication) normalize() error {
 	if p.Modes == nil {
 		p.Modes = []string{"user"}

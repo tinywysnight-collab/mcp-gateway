@@ -36,9 +36,22 @@ func (b *Bindings) REST(mux *http.ServeMux, pattern, id, permission string, h ht
 }
 
 func (b *Bindings) RESTWithRetry(mux *http.ServeMux, pattern, id, permission string, p RetryPolicy, h http.Handler) {
+	b.RESTWithPublication(mux, pattern, id, permission, p, Publication{}, h)
+}
+
+// RESTWithPublication records the route's publication declaration alongside
+// its authorization and retry binding, independently of the OpenAPI document.
+func (b *Bindings) RESTWithPublication(mux *http.ServeMux, pattern, id, permission string, p RetryPolicy, publication Publication, h http.Handler) {
+	pub, err := publication.normalizedCopy()
+	if err != nil || len(pub.Groups) != 0 || pub.Expose && permission == "catalog.read" {
+		panic("invalid REST publication for " + pattern)
+	}
 	if err := b.registered.add(pattern, id, permission, p, nil); err != nil {
 		panic(err)
 	}
+	bound := b.registered[pattern]
+	bound.Publication = pub
+	b.registered[pattern] = bound
 	method, _, _ := strings.Cut(pattern, " ")
 	mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != method || !b.allow(r.Context(), Call{ID: id, Permission: permission, REST: r}) {
@@ -53,9 +66,17 @@ func (b *Bindings) RESTWithRetry(mux *http.ServeMux, pattern, id, permission str
 
 func (b *Bindings) Tool(server *mcp.Server, tool *mcp.Tool, permission string, h mcp.ToolHandler) {
 	p := DefaultRetry("MCP")
-	if err := b.registered.add("MCP "+tool.Name, tool.Name, permission, p, tool); err != nil {
+	pub, err := toolPublication(tool)
+	if err != nil {
 		panic(err)
 	}
+	key := "MCP " + tool.Name
+	if err := b.registered.add(key, tool.Name, permission, p, tool); err != nil {
+		panic(err)
+	}
+	bound := b.registered[key]
+	bound.Publication = pub
+	b.registered[key] = bound
 	if tool.Meta == nil {
 		tool.Meta = mcp.Meta{}
 	}

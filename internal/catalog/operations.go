@@ -117,7 +117,7 @@ func (ops Operations) add(name, id, permission string, policy RetryPolicy, tool 
 	return nil
 }
 
-// Check compares the public metadata to the permissions bound to the handlers.
+// Check compares the public metadata to the contracts bound to the handlers.
 // Missing, extra or mismatched operations are all errors.
 func (ops Operations) Check(handlers Operations) error {
 	if len(handlers) == 0 {
@@ -127,6 +127,15 @@ func (ops Operations) Check(handlers Operations) error {
 		got := ops[name]
 		if want.Permission == "" || got.ID != want.ID || got.Permission != want.Permission || got.Retry != want.Retry {
 			return fmt.Errorf("%s declares %+v, handler requires %+v", name, ops[name], want)
+		}
+		bound, err := want.Publication.normalizedCopy()
+		if err != nil {
+			return fmt.Errorf("%s invalid registration: %w", name, err)
+		}
+		published, err := got.Publication.normalizedCopy()
+		if err != nil || bound.Expose != published.Expose || bound.ResourceParam != published.ResourceParam ||
+			!slices.Equal(bound.Groups, published.Groups) || !slices.Equal(bound.Modes, published.Modes) {
+			return fmt.Errorf("%s publication mismatch: declared %+v, handler requires %+v", name, published, bound)
 		}
 	}
 	for name := range ops {
