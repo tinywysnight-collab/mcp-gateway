@@ -22,4 +22,4 @@
 
 ## 6. Verify integration
 
-- [ ] 6.1 Run strict change validation, independent permission metadata tests, race tests for the reviewed packages and multi-process end-to-end tests. Verify Helm rendering and alert rule tests.
+- [x] 6.1 Run strict change validation, independent permission metadata tests, race tests for the reviewed packages and multi-process end-to-end tests. Verify Helm rendering and alert rule tests.
