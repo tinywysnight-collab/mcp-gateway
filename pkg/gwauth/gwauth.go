@@ -1545,9 +1545,11 @@ func ServeWithDrainHealth(ctx context.Context, ln, healthLn net.Listener, tlsCfg
 		Handler:           wrapped,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      45 * time.Second,
-		IdleTimeout:       90 * time.Second,
-		ErrorLog:          discardStdLog,
+		// Allow the Gateway's maximum five-minute forwarding deadline plus
+		// time to write the reply. Health probes use a separate, shorter limit.
+		WriteTimeout: 5*time.Minute + 10*time.Second,
+		IdleTimeout:  90 * time.Second,
+		ErrorLog:     discardStdLog,
 	}
 	servers := []*http.Server{srv}
 	serveErr := make(chan error, 2)

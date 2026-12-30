@@ -18,7 +18,7 @@
 
 ## 5. Align service deadlines
 
-- [ ] 5.1 Fix #7, assert the business listener covers the maximum forwarding deadline, and verify a 46-second mutual TLS response completes under a 60-second client deadline.
+- [x] 5.1 Fix #7, assert the business listener covers the maximum forwarding deadline, and verify a 46-second mutual TLS response completes under a 60-second client deadline.
 
 ## 6. Verify integration
 

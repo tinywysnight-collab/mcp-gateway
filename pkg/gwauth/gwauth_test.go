@@ -593,7 +593,12 @@ func TestServeWithDrain(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
-		done <- ServeWithDrain(ctx, ln, tlsCfg, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		done <- ServeWithDrain(ctx, ln, tlsCfg, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Inspect the live listener without delaying the suite for five minutes.
+			server := r.Context().Value(http.ServerContextKey).(*http.Server)
+			if server.WriteTimeout <= 5*time.Minute {
+				t.Errorf("service write timeout %s cuts into the supported forwarding deadline", server.WriteTimeout)
+			}
 			w.WriteHeader(http.StatusOK)
 		}), 200*time.Millisecond, 2*time.Second, NewJSONLogger("drain-demo", &logs))
 	}()
