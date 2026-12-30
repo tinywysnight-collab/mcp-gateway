@@ -1135,7 +1135,10 @@ func TestMCPResourcePerResourcePermissionAndCacheIsolation(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: "ui://orders/audit.html", MIMEType: "text/html", Text: "audit:" + u.ID + ":" + u.Name}}}, nil
+		return &mcp.ReadResourceResult{
+			Cacheable: mcp.Cacheable{CacheScope: "private", TTLMs: 60_000},
+			Contents:  []*mcp.ResourceContents{{URI: req.Params.URI, MIMEType: "text/html", Text: "audit:" + u.ID + ":" + u.Name}},
+		}, nil
 	})
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}))
@@ -1218,6 +1221,20 @@ services:
 	testkit.Check(t, err)
 	if len(readRes.Contents) != 1 || readRes.Contents[0].Text != "audit:u-admin:admin@test" {
 		t.Fatalf("unexpected admin resource content: %+v", readRes.Contents)
+	}
+
+	// A private cache hint belongs to the requesting client, even when two
+	// users have identical permissions and share the same upstream session.
+	admin2Tok := provider.Token(t, map[string]any{"oid": "u-admin-2", "preferred_username": "admin2@test", "groups": []string{"admins"}})
+	admin2Sess := testkit.Session(t, client, entry.URL+"/mcp/orders", admin2Tok, "")
+	second, err := admin2Sess.ReadResource(t.Context(), &mcp.ReadResourceParams{URI: "ui://orders/audit.html"})
+	testkit.Check(t, err)
+	if resReads.Load() != 2 || len(second.Contents) != 1 || second.Contents[0].Text != "audit:u-admin-2:admin2@test" {
+		t.Fatalf("private resource was not read for the second user: upstream reads=%d", resReads.Load())
+	}
+	wantCache := mcp.Cacheable{CacheScope: "private", TTLMs: 60_000}
+	if readRes.Cacheable != wantCache || second.Cacheable != wantCache {
+		t.Fatalf("client cache hints changed: first=%+v second=%+v", readRes.Cacheable, second.Cacheable)
 	}
 
 	// Two distinct readers sharing the cached MCP handler receive isolated identities.

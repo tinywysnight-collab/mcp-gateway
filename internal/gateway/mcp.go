@@ -437,7 +437,13 @@ func (g *Gateway) buildMCPHandler(group string, view routes.View, pageSize int) 
 				}
 			}
 			res, err := forwardMCP(g, ctx, callCtx.reqCtx, a, svcName, svc, raw, func(callCtx context.Context, session *mcp.ClientSession) (*mcp.ReadResourceResult, error) {
-				return session.ReadResource(callCtx, &mcp.ReadResourceParams{URI: req.Params.URI})
+				var ttl int
+				callCtx = context.WithValue(callCtx, resourceTTLKey{}, &ttl)
+				result, err := session.ReadResource(callCtx, &mcp.ReadResourceParams{URI: req.Params.URI})
+				if result != nil && ttl > 0 {
+					result.TTLMs = ttl
+				}
+				return result, err
 			})
 			if errors.Is(err, context.Canceled) {
 				a.Outcome, a.Reason = "error", "canceled"
@@ -651,6 +657,24 @@ func (g *Gateway) storeOrCloseStateless(ep mcpEndpoint, s *mcp.ClientSession) (*
 	return s, true, nil
 }
 
+type resourceTTLKey struct{}
+
+// The SDK caches resources by URI before the transport can attach the caller's
+// credentials. Keep the TTL for the requesting client only. The shared session
+// must see zero when ReadResource decides whether to store the result.
+func bypassResourceCache(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		result, err := next(ctx, method, req)
+		if read, ok := result.(*mcp.ReadResourceResult); ok && read != nil && read.TTLMs > 0 {
+			if ttl, _ := ctx.Value(resourceTTLKey{}).(*int); ttl != nil {
+				*ttl = read.TTLMs
+			}
+			read.TTLMs = 0
+		}
+		return result, err
+	}
+}
+
 func (g *Gateway) dialMCPSession(ctx context.Context, ep mcpEndpoint, svc routes.Service) (*mcp.ClientSession, error) {
 	base := g.client(ep.service, svc)
 	// Keep Timeout at 0 on the HTTP client so the 15-second per-call context
@@ -661,6 +685,7 @@ func (g *Gateway) dialMCPSession(ctx context.Context, ep mcpEndpoint, svc routes
 		CheckRedirect: base.CheckRedirect,
 	}
 	c := mcp.NewClient(&mcp.Implementation{Name: "gateway", Version: "1"}, &mcp.ClientOptions{Logger: discardLogger})
+	c.AddSendingMiddleware(bypassResourceCache)
 	s, err := c.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:             "https://" + ep.address + ep.path,
 		HTTPClient:           httpClient,

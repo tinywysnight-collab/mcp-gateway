@@ -2,7 +2,7 @@
 
 ## 1. Protect shared MCP sessions
 
-- [ ] 1.1 Fix #3 and verify two equally authorized users receive their own private resource results, distinct upstream reads and unchanged cache hints.
+- [x] 1.1 Fix #3 and verify two equally authorized users receive their own private resource results, distinct upstream reads and unchanged cache hints.
 
 ## 2. Preserve validated discovery state
 
