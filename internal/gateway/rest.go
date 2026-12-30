@@ -5,25 +5,53 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"mime"
+	"math"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"example.com/mcp-gateway/internal/auth"
-	"example.com/mcp-gateway/sdk/restresponse"
+	"example.com/mcp-gateway/internal/resilience"
+	"example.com/mcp-gateway/internal/restresponse"
 	"example.com/mcp-gateway/internal/retry"
 	"example.com/mcp-gateway/internal/routes"
-	"example.com/mcp-gateway/sdk/telemetry"
+	"example.com/mcp-gateway/internal/telemetry"
 	"go.opentelemetry.io/otel/trace"
 )
 
-// Match a single record variable from the registered route. Its name is the
-// argument key for the paired MCP tool. Collection operations have no key.
+func validResourceID(value string) bool {
+	return strings.TrimSpace(value) != "" &&
+		!strings.ContainsAny(value, "/\\") &&
+		strings.IndexFunc(value, unicode.IsControl) < 0
+}
+
+// Match a single configured resource variable from the route's path placeholder
+// or explicit resourceParam. Collection operations return empty strings.
 func resource(route routes.Route, request *http.Request, args json.RawMessage) (string, string, bool) {
-	var field, value string
+	if request == nil && route.Path == "" {
+		if route.ResourceParam == "" {
+			return "", "", true
+		}
+		var params map[string]json.RawMessage
+		if json.Unmarshal(args, &params) != nil || params == nil {
+			return "", "", false
+		}
+		raw, present := params[route.ResourceParam]
+		if !present {
+			return "", "", false
+		}
+		var value string
+		if json.Unmarshal(raw, &value) != nil || !validResourceID(value) {
+			return "", "", false
+		}
+		return route.ResourceParam, value, true
+	}
+
 	pattern := strings.Split(route.Path, "/")
 	var parts []string
 	if request != nil {
@@ -32,12 +60,30 @@ func resource(route routes.Route, request *http.Request, args json.RawMessage) (
 			return "", "", false
 		}
 	}
+
+	var field, value string
+	placeholderCount := 0
 	for i, part := range pattern {
 		if strings.HasPrefix(part, "{") && strings.HasSuffix(part, "}") {
-			if field != "" {
+			name := part[1 : len(part)-1]
+			if name == "" {
 				return "", "", false
 			}
-			field = part[1 : len(part)-1]
+			placeholderCount++
+			if request != nil && !validResourceID(parts[i]) {
+				return "", "", false
+			}
+			if route.ResourceParam != "" {
+				if name != route.ResourceParam {
+					continue
+				}
+				field = name
+			} else {
+				if placeholderCount > 1 {
+					return "", "", false
+				}
+				field = name
+			}
 			if request != nil {
 				value = parts[i]
 			} else {
@@ -46,32 +92,55 @@ func resource(route routes.Route, request *http.Request, args json.RawMessage) (
 					return "", "", false
 				}
 			}
-			if strings.TrimSpace(value) == "" || strings.ContainsAny(value, "/\\") {
+			if !validResourceID(value) {
 				return "", "", false
 			}
 		} else if request != nil && part != parts[i] {
 			return "", "", false
 		}
 	}
+	if route.ResourceParam != "" && field != route.ResourceParam {
+		return "", "", false
+	}
 	return field, value, true
 }
 
-func (g *Gateway) issue(u auth.User, route routes.Route, id string, a *telemetry.Access, r *http.Request, args json.RawMessage) (string, error) {
+func (g *Gateway) issue(u auth.User, view routes.View, route routes.Route, a *telemetry.Access, r *http.Request, args json.RawMessage) (string, error) {
 	field, value, ok := resource(route, r, args)
 	if !ok {
 		return "", errResource
 	}
 	telemetry.SetResource(a, field, value)
-	return g.internal.Internal(u, g.cfg.Targets[route.Service].Audience, auth.Scope{Action: route.Permission, Operation: id, ResourceID: value})
+	return g.internal.Internal(u, g.cfg.Targets[route.Service].Audience, view.Permissions())
 }
 
 var errResource = errors.New("invalid resource")
+
+func (g *Gateway) restTimeout(target string) time.Duration {
+	return g.cfg.EffectiveRESTTimeout(target)
+}
+
+var allowedOutboundHeaders = []string{
+	"Content-Type",
+	"Accept",
+	"If-None-Match",
+	"If-Modified-Since",
+	"Accept-Encoding",
+	"Content-Encoding",
+	"Accept-Language",
+	"If-Match",
+	"If-Unmodified-Since",
+	"Range",
+	"If-Range",
+	"Idempotency-Key",
+}
 
 func (g *Gateway) rest(w http.ResponseWriter, r *http.Request, a *telemetry.Access, user auth.User, view routes.View) {
 	route, ok := view.HTTP(r, a)
 	if !ok {
 		if a.Reason == "route_not_found" {
 			reject(w, r, a, 404, "NOT_FOUND", "No such endpoint.")
+			a.Reason = "route_not_found"
 		} else {
 			reject(w, r, a, 403, "ACCESS_DENIED", "Access denied.")
 		}
@@ -84,16 +153,32 @@ func (g *Gateway) rest(w http.ResponseWriter, r *http.Request, a *telemetry.Acce
 		a.Reason = "catalog_conflict"
 		return
 	}
-	raw, err := g.issue(user, route, op.ID, a, r, nil)
+	raw, err := g.issue(user, view, route, a, r, nil)
 	if err != nil {
-		if errors.Is(err, errResource) {
+		switch {
+		case errors.Is(err, errResource):
 			reject(w, r, a, 400, "INVALID_REQUEST", "Invalid resource.")
-		} else {
+		case errors.Is(err, auth.ErrTokenExpired):
 			reject(w, r, a, 401, "UNAUTHENTICATED", "User token unavailable.")
+		default:
+			a.Outcome = "error"
+			a.Reason = "token_issue_failed"
+			_ = restresponse.Fail(r.Context(), w, http.StatusInternalServerError, "INTERNAL", "Internal token unavailable.")
 		}
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	releaseTarget, ok := g.targetSemaphore(route.Service).TryAcquire()
+	if !ok {
+		g.Monitor.IncRequestShed("target", route.Service)
+		w.Header().Set("Retry-After", "1")
+		a.Outcome = "error"
+		a.Reason = "overloaded"
+		_ = restresponse.Fail(r.Context(), w, http.StatusServiceUnavailable, "OVERLOADED", "Target concurrency limit reached.")
+		return
+	}
+	defer releaseTarget()
+
+	ctx, cancel := context.WithTimeout(r.Context(), g.restTimeout(route.Service))
 	defer cancel()
 	// Build a fresh request. Never copy caller identity, cookies or forwarding headers.
 	target := url.URL{Scheme: "https", Host: svc.Address, Path: r.URL.Path, RawQuery: r.URL.RawQuery}
@@ -103,103 +188,194 @@ func (g *Gateway) rest(w http.ResponseWriter, r *http.Request, a *telemetry.Acce
 		return
 	}
 	next.ContentLength = r.ContentLength
-	if typ := r.Header.Get("Content-Type"); typ != "" {
-		next.Header.Set("Content-Type", typ)
+	for _, h := range allowedOutboundHeaders {
+		if v := r.Header.Get(h); v != "" {
+			next.Header.Set(h, v)
+		}
 	}
 	next.Header.Set("Authorization", "Bearer "+raw)
 	telemetry.Inject(ctx, next.Header)
-	res, n, err := retry.Do(g.client(route.Service, svc), next, op.Retry)
+
+	fwdClient, cleanupClient := g.acquireForwardClient(route.Service, svc)
+	defer cleanupClient()
+	res, n, err := retry.DoWithOptions(fwdClient, next, op.Retry, retry.Options{
+		Breaker:             g.targetBreaker(route.Service),
+		Budget:              g.targetBudget(route.Service),
+		DeferBodySettlement: true,
+		OnBudgetExhausted:   func() { g.Monitor.IncRetrySuppressed(route.Service) },
+		OnCircuitRejected:   func() { g.Monitor.IncCircuitRejection(route.Service, "REST") },
+	})
 	a.RetryCount = n
 	if err != nil {
-		status := http.StatusBadGateway
-		var timeout interface{ Timeout() bool }
-		if errors.As(err, &timeout) && timeout.Timeout() {
-			status = http.StatusGatewayTimeout
+		var openErr *retry.CircuitOpenError
+		if errors.As(err, &openErr) {
+			secs := max(1, int(math.Ceil(openErr.RetryAfter.Seconds())))
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			a.Outcome = "error"
+			a.Reason = "circuit_open"
+			_ = restresponse.Fail(r.Context(), w, http.StatusServiceUnavailable, "UPSTREAM_UNAVAILABLE", "Target service is temporarily unavailable.")
+			return
 		}
-		failure(ctx, w, status, "")
+		status, code := http.StatusBadGateway, "BAD_GATEWAY"
+		var timeout interface{ Timeout() bool }
+		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &timeout) && timeout.Timeout()) {
+			status, code = http.StatusGatewayTimeout, "UPSTREAM_TIMEOUT"
+		}
+		gatewayError(ctx, w, status, code)
 		return
 	}
 	defer res.Body.Close()
-	forward(ctx, w, res)
+	forwardStream(ctx, r.Context(), w, res, a)
 }
 
-func failure(ctx context.Context, w http.ResponseWriter, status int, code string) {
-	switch status {
-	case 400:
-		code = "INVALID_REQUEST"
-	case 401:
-		code = "UNAUTHENTICATED"
-	case 403:
-		code = "ACCESS_DENIED"
-	case 404:
-		if code != "ORDER_NOT_FOUND" && code != "TICKET_NOT_FOUND" {
-			code = "NOT_FOUND"
-		}
-	case 409:
-		code = "ORDER_CONFLICT"
-	case 422:
-		code = "VALIDATION_FAILED"
-	case 429:
-		code = "RATE_LIMITED"
-	case 500:
-		code = "INTERNAL_ERROR"
-	case 503:
-		code = "SERVICE_UNAVAILABLE"
-	case 504:
-		code = "UPSTREAM_TIMEOUT"
-	default:
-		if status >= 400 && status < 500 && http.StatusText(status) != "" {
-			code = "INVALID_REQUEST"
-		} else {
-			status = 502
+func gatewayError(ctx context.Context, w http.ResponseWriter, status int, code string) {
+	if code == "" {
+		switch status {
+		case http.StatusGatewayTimeout:
+			code = "UPSTREAM_TIMEOUT"
+		default:
+			status = http.StatusBadGateway
 			code = "BAD_GATEWAY"
 		}
 	}
 	_ = restresponse.Fail(ctx, w, status, code, http.StatusText(status)+".")
 }
 
-// Preserve the service envelope and client trace. Never expose an arbitrary
-// error body, redirect, internal location or response header.
-func forward(ctx context.Context, w http.ResponseWriter, res *http.Response) {
-	status := res.StatusCode
-	if status == http.StatusNoContent {
-		_ = restresponse.NoContent(ctx, w)
-		return
+// Hop-by-hop (RFC 9110) and Gateway-owned/security-sensitive response headers
+// that must never be copied from upstream REST services.
+var strippedResponseHeaders = map[string]struct{}{
+	"Connection":                {},
+	"Keep-Alive":                {},
+	"Proxy-Authenticate":        {},
+	"Proxy-Authorization":       {},
+	"Te":                        {},
+	"Trailer":                   {},
+	"Transfer-Encoding":         {},
+	"Upgrade":                   {},
+	"Set-Cookie":                {},
+	"Www-Authenticate":          {},
+	"Server":                    {},
+	"X-Powered-By":              {},
+	"Strict-Transport-Security": {},
+	"X-Trace-Id":                {},
+}
+
+func connectionNominated(h http.Header) map[string]struct{} {
+	vals := h.Values("Connection")
+	if len(vals) == 0 {
+		return nil
 	}
-	const limit = 8 << 20
-	b, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
-	if err != nil || len(b) > limit {
-		failure(ctx, w, 502, "")
-		return
-	}
-	kind, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
-	if status >= 400 {
-		var p restresponse.Problem
-		if kind == "application/problem+json" {
-			_ = json.Unmarshal(b, &p)
+	out := make(map[string]struct{})
+	for _, v := range vals {
+		for _, tok := range strings.Split(v, ",") {
+			if name := strings.TrimSpace(tok); name != "" {
+				out[textproto.CanonicalMIMEHeaderKey(name)] = struct{}{}
+			}
 		}
-		failure(ctx, w, status, p.Code)
+	}
+	return out
+}
+
+func safeRelativeLocation(loc string) bool {
+	return strings.HasPrefix(loc, "/") && !strings.HasPrefix(loc, "//") && !strings.Contains(loc, "\\") && strings.IndexFunc(loc, unicode.IsControl) < 0
+}
+
+// forward streams upstream REST responses as a pure passthrough while stripping
+// hop-by-hop/security-sensitive headers, blocking internal redirects and unsafe
+// Location values, preserving the Gateway's X-Trace-Id, and settling circuit
+// and audit outcomes only after the response body finishes transferring.
+func forward(ctx context.Context, w http.ResponseWriter, res *http.Response) {
+	forwardStream(ctx, ctx, w, res, &telemetry.Access{})
+}
+
+func forwardStream(ctx, callerCtx context.Context, w http.ResponseWriter, res *http.Response, a *telemetry.Access) {
+	status := res.StatusCode
+	if status >= 300 && status < 400 && status != http.StatusNotModified {
+		retry.SettleResponse(res, resilience.OutcomeSuccess)
+		gatewayError(ctx, w, http.StatusBadGateway, "BAD_GATEWAY")
 		return
 	}
-	var body struct {
-		Data json.RawMessage
-		Meta restresponse.Meta
-	}
-	id := trace.SpanContextFromContext(ctx).TraceID().String()
-	if status < 200 || status >= 300 || kind != "application/json" || json.Unmarshal(b, &body) != nil || body.Data == nil || body.Meta.TraceID != id {
-		failure(ctx, w, 502, "")
+	if status < 200 || status >= 600 {
+		retry.SettleResponse(res, resilience.OutcomeFailure)
+		gatewayError(ctx, w, http.StatusBadGateway, "BAD_GATEWAY")
 		return
 	}
-	if status == http.StatusCreated {
-		loc := res.Header.Get("Location")
-		if !strings.HasPrefix(loc, "/") || strings.HasPrefix(loc, "//") || strings.Contains(loc, "\\") {
-			failure(ctx, w, 502, "")
+	if locs := res.Header.Values("Location"); len(locs) > 0 {
+		if len(locs) != 1 || !safeRelativeLocation(locs[0]) {
+			retry.SettleResponse(res, resilience.OutcomeSuccess)
+			gatewayError(ctx, w, http.StatusBadGateway, "BAD_GATEWAY")
 			return
 		}
-		w.Header().Set("Location", loc)
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-Trace-Id", id)
+
+	nominated := connectionNominated(res.Header)
+	dst := w.Header()
+	bodyless := status == http.StatusNoContent || status == http.StatusNotModified
+	for k, vals := range res.Header {
+		ck := textproto.CanonicalMIMEHeaderKey(k)
+		if _, drop := strippedResponseHeaders[ck]; drop {
+			continue
+		}
+		if _, drop := nominated[ck]; drop {
+			continue
+		}
+		if strings.HasPrefix(ck, "Access-Control-") {
+			continue
+		}
+		if bodyless && (ck == "Content-Length" || ck == "Content-Type") {
+			continue
+		}
+		for _, v := range vals {
+			dst.Add(ck, v)
+		}
+	}
+	id := trace.SpanContextFromContext(ctx).TraceID().String()
+	dst.Set("X-Trace-Id", id)
 	w.WriteHeader(status)
-	_, _ = w.Write(b)
+	if bodyless {
+		retry.SettleResponse(res, retry.ClassifyStatusOutcome(status))
+		return
+	}
+
+	var buf [32 << 10]byte
+	for {
+		nr, rerr := res.Body.Read(buf[:])
+		if nr > 0 {
+			nw, werr := w.Write(buf[:nr])
+			if werr != nil || nw != nr {
+				retry.SettleResponse(res, resilience.OutcomeIgnore)
+				a.Outcome = "error"
+				if callerCtx != nil && callerCtx.Err() != nil {
+					a.Reason = "canceled"
+				} else {
+					a.Reason = "client_write_error"
+				}
+				_ = res.Body.Close()
+				panic(http.ErrAbortHandler)
+			}
+		}
+		if errors.Is(rerr, io.EOF) {
+			retry.SettleResponse(res, retry.ClassifyStatusOutcome(status))
+			return
+		}
+		if rerr != nil {
+			if callerCtx != nil && callerCtx.Err() != nil {
+				retry.SettleResponse(res, resilience.OutcomeIgnore)
+				_ = res.Body.Close()
+				a.Outcome = "error"
+				a.Reason = "canceled"
+				panic(http.ErrAbortHandler)
+			}
+			retry.SettleResponse(res, resilience.OutcomeFailure)
+			_ = res.Body.Close()
+			a.Outcome = "error"
+			var timeout interface{ Timeout() bool }
+			if errors.Is(rerr, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) || (errors.As(rerr, &timeout) && timeout.Timeout()) {
+				a.Reason = "upstream_timeout"
+			} else {
+				a.Reason = "upstream_stream_error"
+			}
+			panic(http.ErrAbortHandler)
+		}
+	}
 }

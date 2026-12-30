@@ -99,58 +99,114 @@ spec:
 apiVersion: external-secrets.io/v1
 kind: ExternalSecret
 metadata:
-  name: order-tls-cert
+  name: mcp-notes-tls-cert
   namespace: business
 spec:
   refreshPolicy: Periodic
   refreshInterval: 5m
   secretStoreRef: {kind: ClusterSecretStore, name: aws-secrets-manager}
-  target: {name: order-tls-cert}
+  target: {name: mcp-notes-tls-cert}
   data:
     - secretKey: tls.crt
-      remoteRef: {key: mcp/tls/order/cert}
+      remoteRef: {key: mcp/tls/mcp-notes/cert}
 ---
 apiVersion: external-secrets.io/v1
 kind: ExternalSecret
 metadata:
-  name: order-tls-key
+  name: mcp-notes-tls-key
   namespace: business
 spec:
   refreshPolicy: Periodic
   refreshInterval: 5m
   secretStoreRef: {kind: ClusterSecretStore, name: aws-secrets-manager}
-  target: {name: order-tls-key}
+  target: {name: mcp-notes-tls-key}
   data:
     - secretKey: tls.key
-      remoteRef: {key: mcp/tls/order/key}
+      remoteRef: {key: mcp/tls/mcp-notes/key}
 ---
 apiVersion: external-secrets.io/v1
 kind: ExternalSecret
 metadata:
-  name: support-tls-cert
+  name: mcp-projects-tls-cert
   namespace: business
 spec:
   refreshPolicy: Periodic
   refreshInterval: 5m
   secretStoreRef: {kind: ClusterSecretStore, name: aws-secrets-manager}
-  target: {name: support-tls-cert}
+  target: {name: mcp-projects-tls-cert}
   data:
     - secretKey: tls.crt
-      remoteRef: {key: mcp/tls/support/cert}
+      remoteRef: {key: mcp/tls/mcp-projects/cert}
 ---
 apiVersion: external-secrets.io/v1
 kind: ExternalSecret
 metadata:
-  name: support-tls-key
+  name: mcp-projects-tls-key
   namespace: business
 spec:
   refreshPolicy: Periodic
   refreshInterval: 5m
   secretStoreRef: {kind: ClusterSecretStore, name: aws-secrets-manager}
-  target: {name: support-tls-key}
+  target: {name: mcp-projects-tls-key}
   data:
     - secretKey: tls.key
-      remoteRef: {key: mcp/tls/support/key}
+      remoteRef: {key: mcp/tls/mcp-projects/key}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: rest-profile-tls-cert
+  namespace: business
+spec:
+  refreshPolicy: Periodic
+  refreshInterval: 5m
+  secretStoreRef: {kind: ClusterSecretStore, name: aws-secrets-manager}
+  target: {name: rest-profile-tls-cert}
+  data:
+    - secretKey: tls.crt
+      remoteRef: {key: mcp/tls/rest-profile/cert}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: rest-profile-tls-key
+  namespace: business
+spec:
+  refreshPolicy: Periodic
+  refreshInterval: 5m
+  secretStoreRef: {kind: ClusterSecretStore, name: aws-secrets-manager}
+  target: {name: rest-profile-tls-key}
+  data:
+    - secretKey: tls.key
+      remoteRef: {key: mcp/tls/rest-profile/key}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: rest-reports-tls-cert
+  namespace: business
+spec:
+  refreshPolicy: Periodic
+  refreshInterval: 5m
+  secretStoreRef: {kind: ClusterSecretStore, name: aws-secrets-manager}
+  target: {name: rest-reports-tls-cert}
+  data:
+    - secretKey: tls.crt
+      remoteRef: {key: mcp/tls/rest-reports/cert}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: rest-reports-tls-key
+  namespace: business
+spec:
+  refreshPolicy: Periodic
+  refreshInterval: 5m
+  secretStoreRef: {kind: ClusterSecretStore, name: aws-secrets-manager}
+  target: {name: rest-reports-tls-key}
+  data:
+    - secretKey: tls.key
+      remoteRef: {key: mcp/tls/rest-reports/key}
 ---
 apiVersion: external-secrets.io/v1
 kind: ExternalSecret

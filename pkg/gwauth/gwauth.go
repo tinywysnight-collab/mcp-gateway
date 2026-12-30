@@ -1,0 +1,1793 @@
+// Package gwauth provides a thin, copy-pasteable Go middleware and decorator
+// layer for services behind MCP Gateway. It has zero dependency on Gateway
+// internal packages: REST services only need this single file (gwauth.go),
+// while MCP services add mcp.go alongside it.
+//
+// Responsibilities:
+//   - mTLS caller authorization against hot-reloaded permissions.yaml
+//   - Hot-reloading server mTLS certificate, private key, and client CA bundle
+//   - Internal JWT verification (ES256, EdDSA, RS256; strict exp; permissions array)
+//   - OpenTelemetry W3C traceparent continuation and Server child spans (OTLP HTTP)
+//   - Standardized single-line UTC JSON access logs and REST response helpers
+package gwauth
+
+import (
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode"
+
+	jose "github.com/go-jose/go-jose/v4"
+	"github.com/go-jose/go-jose/v4/jwt"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/sdk/resource"
+	tracesdk "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace"
+	"go.yaml.in/yaml/v3"
+)
+
+const (
+	// DefaultMetaPrefix is the reverse-DNS prefix for MCP metadata keys.
+	// Replace with your organization's domain before onboarding production services.
+	DefaultMetaPrefix = "com.example"
+
+	// CatalogReadAction is the mTLS action required to read OpenAPI or list MCP tools.
+	CatalogReadAction = "catalog.read"
+)
+
+// User holds the verified caller identity extracted from a Gateway internal JWT.
+// Always use (Tenant, ID) as the canonical ownership key; Username is display-only.
+type User struct {
+	Tenant      string
+	ID          string
+	Username    string
+	Permissions []string
+}
+
+// CallerRule maps an mTLS client certificate DNS SAN to an allowed action.
+type CallerRule struct {
+	Caller string `yaml:"caller"`
+	Action string `yaml:"action"`
+}
+
+// MTLSFiles specifies the mounted server certificate, private key, trusted
+// client CA bundle files, and optional expected DNS Subject Alternative Names
+// hot-reloaded by Guard.Watch.
+type MTLSFiles struct {
+	CertFile    string
+	KeyFile     string
+	CAFile      string
+	ExpectedDNS []string
+}
+
+// RetryPolicy describes operation-level retry metadata for OpenAPI / MCP discovery.
+type RetryPolicy struct {
+	Allowed    bool `json:"allowed"`
+	MaxRetries int  `json:"maxRetries"`
+}
+
+// IdempotentGETRetry returns explicit opt-in retry metadata for strictly
+// idempotent, bodyless REST GET operations (maxRetries clamped to 1..3).
+func IdempotentGETRetry(maxRetries int) RetryPolicy {
+	if maxRetries <= 0 {
+		return RetryPolicy{}
+	}
+	if maxRetries > 3 {
+		maxRetries = 3
+	}
+	return RetryPolicy{Allowed: true, MaxRetries: maxRetries}
+}
+
+// NoRetry returns the default non-retryable metadata for REST ops and MCP tools.
+func NoRetry() RetryPolicy { return RetryPolicy{Allowed: false, MaxRetries: 0} }
+
+// Options configures a Guard without taking over process startup, flags, or routing.
+type Options struct {
+	ServiceName      string
+	PermissionsFile  string
+	StaticRules      []CallerRule // Optional in-memory rules (useful in tests)
+	JWTPublicKeyFile string       // PEM public key or JWKS JSON file (hot-reloaded by Watch)
+	JWTPublicKeyData []byte       // Optional in-memory PEM/JWKS (useful in tests)
+	JWTKeyID         string       // Default kid for a single PEM key
+	MTLS             *MTLSFiles   // Optional server mTLS files hot-reloaded by Watch
+	Issuer           string
+	Audience         string
+	MetaPrefix       string        // Defaults to DefaultMetaPrefix ("com.example")
+	WatchInterval    time.Duration // Defaults to 250ms
+	Tracer           trace.Tracer  // Optional; defaults to OTel TracerProvider with OTLP HTTP when configured
+	Logger           *slog.Logger  // Optional; defaults to UTC JSON stdout logger
+}
+
+type rejectedState struct {
+	active bool
+	digest [32]byte
+}
+
+type tlsSnapshot struct {
+	pair    tls.Certificate
+	roots   *x509.CertPool
+	expires time.Time
+	certRaw []byte
+	keyRaw  []byte
+	caRaw   []byte
+}
+
+// Guard enforces mTLS caller rules, verifies internal JWTs, manages hot-reloaded
+// mTLS server credentials, creates OpenTelemetry server child spans, and emits
+// structured JSON access logs.
+type Guard struct {
+	serviceName   string
+	metaPrefix    string
+	issuer        string
+	audience      string
+	defaultKid    string
+	permFile      string
+	pubKeyFile    string
+	mtlsFiles     *MTLSFiles
+	watchInterval time.Duration
+	logger        *slog.Logger
+	tracer        trace.Tracer
+	ownedTP       *tracesdk.TracerProvider
+
+	reloadMu     sync.Mutex
+	rejectedPerm rejectedState
+	rejectedKeys rejectedState
+	rejectedTLS  rejectedState
+
+	policy   atomic.Pointer[policySnapshot]
+	verifier atomic.Pointer[tokenVerifier]
+	tlsSnap  atomic.Pointer[tlsSnapshot]
+}
+
+type policySnapshot struct {
+	version string
+	rules   []CallerRule
+	raw     []byte
+}
+
+type pinnedKey struct {
+	kid string
+	alg jose.SignatureAlgorithm
+	key crypto.PublicKey
+}
+
+type tokenVerifier struct {
+	issuer   string
+	audience string
+	keys     []pinnedKey
+	raw      []byte
+}
+
+type (
+	userCtxKey       struct{}
+	traceIDCtxKey    struct{}
+	spanIDCtxKey     struct{}
+	resourceIDCtxKey struct{}
+	tokenCtxKey      struct{}
+)
+
+// UserFromContext returns the verified User placed by Guard middleware.
+func UserFromContext(ctx context.Context) (User, bool) {
+	u, ok := ctx.Value(userCtxKey{}).(User)
+	return u, ok
+}
+
+// TraceIDFromContext returns the active 32-hex W3C trace ID from context.
+func TraceIDFromContext(ctx context.Context) string {
+	s, _ := ctx.Value(traceIDCtxKey{}).(string)
+	return s
+}
+
+// SpanIDFromContext returns the active 16-hex OpenTelemetry span ID from context.
+func SpanIDFromContext(ctx context.Context) string {
+	s, _ := ctx.Value(spanIDCtxKey{}).(string)
+	return s
+}
+
+// ResourceIDFromContext returns the extracted resource parameter value, if any.
+func ResourceIDFromContext(ctx context.Context) string {
+	s, _ := ctx.Value(resourceIDCtxKey{}).(string)
+	return s
+}
+
+// InjectTrace writes the active W3C traceparent header onto an outbound HTTP
+// request header (for example, Service A calling Service B).
+func InjectTrace(ctx context.Context, h http.Header) {
+	propagation.TraceContext{}.Inject(ctx, propagation.HeaderCarrier(h))
+}
+
+// InjectForwardAuth writes the verified short-lived internal bearer JWT and
+// W3C traceparent header onto an outbound HTTP request header for multi-hop
+// calls (Service A -> Service B within a shared audience domain), without
+// exposing the raw token string for logging.
+func InjectForwardAuth(ctx context.Context, h http.Header) bool {
+	InjectTrace(ctx, h)
+	raw, ok := ctx.Value(tokenCtxKey{}).(string)
+	if !ok || raw == "" {
+		return false
+	}
+	h.Set("Authorization", "Bearer "+raw)
+	return true
+}
+
+func validPolicyName(s string) bool {
+	return s != "" && !strings.Contains(s, "*") && strings.IndexFunc(s, unicode.IsSpace) < 0
+}
+
+func validPolicyGroup(s string) bool {
+	return strings.TrimSpace(s) != "" && !strings.Contains(s, "*") && strings.IndexFunc(s, unicode.IsControl) < 0
+}
+
+func isReservedRolePermission(s string) bool {
+	return s == CatalogReadAction || s == "metrics.read" || s == "auth.login"
+}
+
+func validBusinessPermission(s string) bool {
+	return validPolicyName(s) && !isReservedRolePermission(s)
+}
+
+func validExpectedDNS(name string) bool {
+	return name != "" && !strings.Contains(name, "*") && strings.IndexFunc(name, unicode.IsSpace) < 0
+}
+
+func validResourceID(value string) bool {
+	return strings.TrimSpace(value) != "" &&
+		!strings.ContainsAny(value, "/\\") &&
+		strings.IndexFunc(value, unicode.IsControl) < 0
+}
+
+var (
+	safeLogResourceType = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+	safeLogResourceID   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+)
+
+func sanitizeLogResource(field, value string) (string, string) {
+	if field == "" || value == "" || strings.Contains(value, "..") {
+		return "", ""
+	}
+	kind := field
+	if stripped, ok := strings.CutSuffix(kind, "ID"); ok && stripped != "" {
+		kind = stripped
+	} else if stripped, ok := strings.CutSuffix(kind, "Id"); ok && stripped != "" {
+		kind = stripped
+	}
+	kind = strings.ToLower(kind)
+	if !safeLogResourceType.MatchString(kind) || !safeLogResourceID.MatchString(value) {
+		return "", ""
+	}
+	return kind, value
+}
+
+// New initializes a Guard from Options. Call Watch(ctx) in a goroutine to enable
+// permissions.yaml, JWT public key, and server mTLS hot-reload, and defer Close(ctx) on exit.
+func New(ctx context.Context, opts Options) (*Guard, error) {
+	if !validPolicyName(strings.TrimSpace(opts.ServiceName)) || strings.TrimSpace(opts.ServiceName) != opts.ServiceName {
+		return nil, errors.New("gwauth: valid ServiceName is required")
+	}
+	if opts.Issuer == "" || opts.Audience == "" {
+		return nil, errors.New("gwauth: Issuer and Audience are required")
+	}
+	prefix := strings.TrimSpace(opts.MetaPrefix)
+	if prefix == "" {
+		prefix = DefaultMetaPrefix
+	}
+	interval := opts.WatchInterval
+	if interval <= 0 {
+		interval = 250 * time.Millisecond
+	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = NewJSONLogger(opts.ServiceName, os.Stdout)
+	}
+	g := &Guard{
+		serviceName:   opts.ServiceName,
+		metaPrefix:    prefix,
+		issuer:        opts.Issuer,
+		audience:      opts.Audience,
+		defaultKid:    opts.JWTKeyID,
+		permFile:      opts.PermissionsFile,
+		pubKeyFile:    opts.JWTPublicKeyFile,
+		watchInterval: interval,
+		logger:        logger,
+		tracer:        opts.Tracer,
+	}
+	if opts.MTLS != nil {
+		for _, dns := range opts.MTLS.ExpectedDNS {
+			if !validExpectedDNS(dns) {
+				return nil, fmt.Errorf("gwauth: invalid ExpectedDNS entry %q", dns)
+			}
+		}
+		cp := *opts.MTLS
+		cp.ExpectedDNS = slices.Clone(opts.MTLS.ExpectedDNS)
+		g.mtlsFiles = &cp
+	}
+
+	if opts.PermissionsFile != "" {
+		if _, _, err := g.ReloadPermissions(); err != nil {
+			return nil, err
+		}
+	} else {
+		for _, r := range opts.StaticRules {
+			if !validPolicyName(r.Caller) || !validPolicyName(r.Action) {
+				return nil, errors.New("gwauth: invalid StaticRules entry")
+			}
+		}
+		g.policy.Store(&policySnapshot{version: "v1", rules: slices.Clone(opts.StaticRules)})
+	}
+
+	switch {
+	case opts.JWTPublicKeyFile != "":
+		if _, err := g.ReloadKeys(); err != nil {
+			return nil, err
+		}
+	case len(opts.JWTPublicKeyData) > 0:
+		v, err := parseTokenVerifier(opts.JWTPublicKeyData, g.issuer, g.audience, g.defaultKid)
+		if err != nil {
+			return nil, err
+		}
+		g.verifier.Store(v)
+	default:
+		return nil, errors.New("gwauth: JWTPublicKeyFile or JWTPublicKeyData is required")
+	}
+
+	if g.mtlsFiles != nil {
+		if _, err := g.ReloadTLS(); err != nil {
+			return nil, err
+		}
+	}
+
+	if g.tracer == nil {
+		tp, err := newTracerProvider(ctx, opts.ServiceName)
+		if err != nil {
+			return nil, err
+		}
+		g.ownedTP = tp
+		g.tracer = tp.Tracer(opts.ServiceName)
+	}
+	return g, nil
+}
+
+// Close flushes and shuts down the OpenTelemetry TracerProvider created by New.
+func (g *Guard) Close(ctx context.Context) error {
+	if g.ownedTP != nil {
+		return g.ownedTP.Shutdown(ctx)
+	}
+	return nil
+}
+
+// Logger returns the structured JSON logger configured on the Guard.
+func (g *Guard) Logger() *slog.Logger { return g.logger }
+
+// ServiceName returns the configured service name.
+func (g *Guard) ServiceName() string { return g.serviceName }
+
+// PermissionMetaKey returns "<MetaPrefix>/permission".
+func (g *Guard) PermissionMetaKey() string { return g.metaPrefix + "/permission" }
+
+// RetryMetaKey returns "<MetaPrefix>/retry".
+func (g *Guard) RetryMetaKey() string { return g.metaPrefix + "/retry" }
+
+type reloadFailure struct {
+	err    error
+	digest [32]byte
+}
+
+func (e *reloadFailure) Error() string { return e.err.Error() }
+func (e *reloadFailure) Unwrap() error { return e.err }
+
+func hashInputs(parts ...[]byte) [32]byte {
+	h := sha256.New()
+	for _, p := range parts {
+		var lenBuf [8]byte
+		n := uint64(len(p))
+		for i := range 8 {
+			lenBuf[i] = byte(n >> (8 * i))
+		}
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write(p)
+	}
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+func (g *Guard) shouldLogRejection(slot *rejectedState, err error) bool {
+	var rf *reloadFailure
+	digest := hashInputs([]byte(err.Error()))
+	if errors.As(err, &rf) {
+		digest = rf.digest
+	}
+	g.reloadMu.Lock()
+	defer g.reloadMu.Unlock()
+	if slot.active && slot.digest == digest {
+		return false
+	}
+	slot.active = true
+	slot.digest = digest
+	return true
+}
+
+func (g *Guard) clearRejection(slot *rejectedState) {
+	g.reloadMu.Lock()
+	slot.active = false
+	slot.digest = [32]byte{}
+	g.reloadMu.Unlock()
+}
+
+// Watch polls mounted permissions.yaml, JWT verification key, and mTLS files
+// until ctx is canceled, keeping the last valid snapshot whenever a reload fails
+// and deduplicating repeated reload_rejected logs on unchanged invalid files.
+func (g *Guard) Watch(ctx context.Context) {
+	if snap := g.policy.Load(); snap != nil && g.permFile != "" {
+		g.logger.Info("policy loaded", "log_type", "event", "event", "policy_loaded", "component", "policy", "policy_version", snap.version)
+	}
+	if snap := g.tlsSnap.Load(); snap != nil && g.mtlsFiles != nil {
+		g.logger.Info("tls loaded", "log_type", "event", "event", "tls_loaded", "component", "tls")
+	}
+	ticker := time.NewTicker(g.watchInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if g.permFile != "" {
+				ver, changed, err := g.ReloadPermissions()
+				if err != nil {
+					if g.shouldLogRejection(&g.rejectedPerm, err) {
+						g.logger.Error("reload rejected", "log_type", "event", "event", "reload_rejected", "component", "policy")
+					}
+				} else {
+					g.clearRejection(&g.rejectedPerm)
+					if changed {
+						g.logger.Info("policy loaded", "log_type", "event", "event", "policy_loaded", "component", "policy", "policy_version", ver)
+					}
+				}
+			}
+			if g.pubKeyFile != "" {
+				changed, err := g.ReloadKeys()
+				if err != nil {
+					if g.shouldLogRejection(&g.rejectedKeys, err) {
+						g.logger.Error("reload rejected", "log_type", "event", "event", "reload_rejected", "component", "jwtkeys")
+					}
+				} else {
+					g.clearRejection(&g.rejectedKeys)
+					if changed {
+						g.logger.Info("jwt keys loaded", "log_type", "event", "event", "jwt_keys_loaded", "component", "jwtkeys")
+					}
+				}
+			}
+			if g.mtlsFiles != nil {
+				changed, err := g.ReloadTLS()
+				if err != nil {
+					if g.shouldLogRejection(&g.rejectedTLS, err) {
+						g.logger.Error("reload rejected", "log_type", "event", "event", "reload_rejected", "component", "tls")
+					}
+				} else {
+					g.clearRejection(&g.rejectedTLS)
+					if changed {
+						g.logger.Info("tls loaded", "log_type", "event", "event", "tls_loaded", "component", "tls")
+					}
+				}
+			}
+		}
+	}
+}
+
+// ReloadPermissions reads and strictly validates PermissionsFile (matching
+// Gateway policy.Reload rules), atomically publishing the new snapshot on
+// success or preserving the prior snapshot on error.
+func (g *Guard) ReloadPermissions() (version string, changed bool, err error) {
+	if g.permFile == "" {
+		return "", false, errors.New("gwauth: PermissionsFile is not configured")
+	}
+	g.reloadMu.Lock()
+	defer g.reloadMu.Unlock()
+
+	raw, err := os.ReadFile(g.permFile)
+	if err != nil {
+		return "", false, &reloadFailure{err: errors.New("gwauth: permissions file unreadable"), digest: hashInputs([]byte("io-err"))}
+	}
+	if prev := g.policy.Load(); prev != nil && bytes.Equal(prev.raw, raw) {
+		return prev.version, false, nil
+	}
+	fail := func(msg string) (string, bool, error) {
+		return "", false, &reloadFailure{err: errors.New(msg), digest: hashInputs(raw)}
+	}
+
+	var doc struct {
+		Version         string                         `yaml:"version"`
+		Roles           map[string][]string            `yaml:"roles"`
+		Services        map[string][]CallerRule        `yaml:"services"`
+		EntraGroupRoles map[string]map[string][]string `yaml:"entraGroupRoles"`
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if dec.Decode(&doc) != nil || dec.Decode(new(any)) != io.EOF {
+		return fail("gwauth: expected one valid YAML permissions document")
+	}
+	if strings.TrimSpace(doc.Version) == "" || doc.Services == nil {
+		return fail("gwauth: expected version and services map")
+	}
+	for name, rules := range doc.Services {
+		if !validPolicyName(name) || rules == nil {
+			return fail("gwauth: each service needs a valid name and rule list")
+		}
+		for _, r := range rules {
+			if !validPolicyName(r.Caller) || !validPolicyName(r.Action) {
+				return fail("gwauth: each rule needs an exact non-empty caller and action")
+			}
+		}
+	}
+	for role, actions := range doc.Roles {
+		if !validPolicyName(role) || actions == nil {
+			return fail("gwauth: each role needs a valid name and permission list")
+		}
+		for _, a := range actions {
+			if !validPolicyName(a) || isReservedRolePermission(a) {
+				return fail("gwauth: invalid or reserved permission in role")
+			}
+		}
+	}
+	for tenant, groups := range doc.EntraGroupRoles {
+		if !validPolicyGroup(tenant) || groups == nil {
+			return fail("gwauth: invalid tenant group map")
+		}
+		for grp, roles := range groups {
+			if !validPolicyGroup(grp) || len(roles) == 0 {
+				return fail("gwauth: invalid group or missing mapped roles")
+			}
+			for _, role := range roles {
+				if _, ok := doc.Roles[role]; !ok {
+					return fail("gwauth: unknown role in entraGroupRoles")
+				}
+			}
+		}
+	}
+
+	g.policy.Store(&policySnapshot{version: doc.Version, rules: slices.Clone(doc.Services[g.serviceName]), raw: slices.Clone(raw)})
+	return doc.Version, true, nil
+}
+
+// ReloadKeys reads and validates JWTPublicKeyFile (PEM or JWKS), atomically
+// swapping the active verifier only when the updated key set is valid.
+func (g *Guard) ReloadKeys() (changed bool, err error) {
+	if g.pubKeyFile == "" {
+		return false, errors.New("gwauth: JWTPublicKeyFile is not configured")
+	}
+	g.reloadMu.Lock()
+	defer g.reloadMu.Unlock()
+
+	raw, err := os.ReadFile(g.pubKeyFile)
+	if err != nil {
+		return false, &reloadFailure{err: errors.New("gwauth: JWT key file unreadable"), digest: hashInputs([]byte("io-err"))}
+	}
+	if prev := g.verifier.Load(); prev != nil && bytes.Equal(prev.raw, raw) {
+		return false, nil
+	}
+	v, err := parseTokenVerifier(raw, g.issuer, g.audience, g.defaultKid)
+	if err != nil {
+		return false, &reloadFailure{err: err, digest: hashInputs(raw)}
+	}
+	g.verifier.Store(v)
+	return true, nil
+}
+
+// ReloadTLS reads and validates Options.MTLS (server certificate, private key,
+// and client CA bundle), verifying serverAuth EKU, chain trust, and expiry
+// before atomically activating the new TLS snapshot.
+func (g *Guard) ReloadTLS() (changed bool, err error) {
+	if g.mtlsFiles == nil {
+		return false, errors.New("gwauth: MTLS files are not configured")
+	}
+	g.reloadMu.Lock()
+	defer g.reloadMu.Unlock()
+
+	certRaw, err1 := os.ReadFile(g.mtlsFiles.CertFile)
+	keyRaw, err2 := os.ReadFile(g.mtlsFiles.KeyFile)
+	caRaw, err3 := os.ReadFile(g.mtlsFiles.CAFile)
+	if err1 != nil || err2 != nil || err3 != nil {
+		tag := []byte{boolByte(err1 != nil), boolByte(err2 != nil), boolByte(err3 != nil)}
+		return false, &reloadFailure{err: errors.New("gwauth: mTLS file unreadable"), digest: hashInputs(tag, certRaw, keyRaw, caRaw)}
+	}
+	if prev := g.tlsSnap.Load(); prev != nil &&
+		bytes.Equal(prev.certRaw, certRaw) &&
+		bytes.Equal(prev.keyRaw, keyRaw) &&
+		bytes.Equal(prev.caRaw, caRaw) {
+		return false, nil
+	}
+	snap, err := parseTLSSnapshot(certRaw, keyRaw, caRaw, g.mtlsFiles.ExpectedDNS, time.Now())
+	if err != nil {
+		return false, &reloadFailure{err: err, digest: hashInputs(certRaw, keyRaw, caRaw)}
+	}
+	g.tlsSnap.Store(snap)
+	return true, nil
+}
+
+func boolByte(v bool) byte {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+func decodeStrictPEMBlocks(raw []byte, expectedTypes ...string) ([]*pem.Block, error) {
+	rest := bytes.TrimSpace(raw)
+	if len(rest) == 0 {
+		return nil, errors.New("gwauth: empty PEM bundle")
+	}
+	var blocks []*pem.Block
+	for len(rest) > 0 {
+		if !bytes.HasPrefix(rest, []byte("-----BEGIN ")) {
+			return nil, errors.New("gwauth: unexpected non-PEM content")
+		}
+		nl := bytes.IndexByte(rest, '\n')
+		if nl < 0 {
+			return nil, errors.New("gwauth: malformed PEM header")
+		}
+		hdr := bytes.TrimSuffix(rest[:nl], []byte("\r"))
+		if len(hdr) <= len("-----BEGIN -----") || !bytes.HasSuffix(hdr, []byte("-----")) {
+			return nil, errors.New("gwauth: malformed PEM header")
+		}
+		label := string(hdr[len("-----BEGIN ") : len(hdr)-len("-----")])
+		if strings.Contains(label, "-----") || (len(expectedTypes) > 0 && !slices.Contains(expectedTypes, label)) {
+			return nil, errors.New("gwauth: unexpected PEM block type")
+		}
+		endMarker := []byte("\n-----END " + label + "-----")
+		endRel := bytes.Index(rest[nl:], endMarker)
+		if endRel < 0 || bytes.Contains(rest[nl:nl+endRel], []byte("-----BEGIN ")) {
+			return nil, errors.New("gwauth: malformed or nested PEM block")
+		}
+		markerEnd := nl + endRel + len(endMarker)
+		nextPos := markerEnd
+		if nextPos < len(rest) {
+			if rest[nextPos] == '\r' {
+				nextPos++
+			}
+			if nextPos < len(rest) {
+				if rest[nextPos] != '\n' {
+					return nil, errors.New("gwauth: malformed PEM footer")
+				}
+				nextPos++
+			}
+		}
+		block, rem := pem.Decode(rest[:markerEnd])
+		if block == nil || block.Type != label || len(bytes.TrimSpace(rem)) != 0 {
+			return nil, errors.New("gwauth: corrupted PEM block")
+		}
+		blocks = append(blocks, block)
+		rest = bytes.TrimSpace(rest[nextPos:])
+	}
+	return blocks, nil
+}
+
+func parseTLSSnapshot(certRaw, keyRaw, caRaw []byte, expectedDNS []string, now time.Time) (*tlsSnapshot, error) {
+	if _, err := decodeStrictPEMBlocks(certRaw, "CERTIFICATE"); err != nil {
+		return nil, errors.New("gwauth: invalid certificate chain PEM")
+	}
+	if keyBlocks, err := decodeStrictPEMBlocks(keyRaw, "PRIVATE KEY", "EC PRIVATE KEY", "RSA PRIVATE KEY"); err != nil || len(keyBlocks) != 1 {
+		return nil, errors.New("gwauth: invalid private key PEM")
+	}
+	pair, err := tls.X509KeyPair(certRaw, keyRaw)
+	if err != nil || len(pair.Certificate) == 0 {
+		return nil, errors.New("gwauth: invalid certificate or private key")
+	}
+	intermediates := x509.NewCertPool()
+	var leaf *x509.Certificate
+	var expires time.Time
+	for i, der := range pair.Certificate {
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			return nil, errors.New("gwauth: malformed certificate in chain")
+		}
+		if now.Before(cert.NotBefore) || !now.Before(cert.NotAfter) {
+			return nil, errors.New("gwauth: certificate expired or not yet valid")
+		}
+		if expires.IsZero() || cert.NotAfter.Before(expires) {
+			expires = cert.NotAfter
+		}
+		if i == 0 {
+			leaf = cert
+		} else {
+			intermediates.AddCert(cert)
+		}
+	}
+	if !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageServerAuth) {
+		return nil, errors.New("gwauth: server certificate lacks serverAuth extended key usage")
+	}
+	for _, wantDNS := range expectedDNS {
+		if !validExpectedDNS(wantDNS) || !slices.ContainsFunc(leaf.DNSNames, func(s string) bool { return strings.EqualFold(s, wantDNS) }) {
+			return nil, fmt.Errorf("gwauth: server certificate lacks expected DNS SAN %q", wantDNS)
+		}
+	}
+	pair.Leaf = leaf
+
+	caBlocks, err := decodeStrictPEMBlocks(caRaw, "CERTIFICATE")
+	if err != nil {
+		return nil, errors.New("gwauth: invalid CA bundle PEM")
+	}
+	roots := x509.NewCertPool()
+	for _, block := range caBlocks {
+		caCert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil || !caCert.IsCA {
+			return nil, errors.New("gwauth: invalid CA certificate")
+		}
+		if now.Before(caCert.NotBefore) || !now.Before(caCert.NotAfter) {
+			return nil, errors.New("gwauth: CA certificate expired or not yet valid")
+		}
+		roots.AddCert(caCert)
+	}
+
+	chains, err := leaf.Verify(x509.VerifyOptions{
+		Roots:         roots,
+		Intermediates: intermediates,
+		CurrentTime:   now,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	})
+	if err != nil || len(chains) == 0 {
+		return nil, errors.New("gwauth: server certificate does not chain to CA bundle")
+	}
+	for _, cert := range chains[0] {
+		if cert.NotAfter.Before(expires) {
+			expires = cert.NotAfter
+		}
+	}
+	return &tlsSnapshot{
+		pair:    pair,
+		roots:   roots,
+		expires: expires,
+		certRaw: slices.Clone(certRaw),
+		keyRaw:  slices.Clone(keyRaw),
+		caRaw:   slices.Clone(caRaw),
+	}, nil
+}
+
+// TLSConfig returns a dynamic server *tls.Config backed by Options.MTLS that
+// serves the latest validated certificate and verifies client certificates
+// against the latest CA pool on every handshake with TLS session tickets disabled.
+func (g *Guard) TLSConfig() *tls.Config {
+	if g.mtlsFiles == nil && g.tlsSnap.Load() == nil {
+		return nil
+	}
+	return &tls.Config{
+		MinVersion:             tls.VersionTLS12,
+		ClientAuth:             tls.RequireAndVerifyClientCert,
+		SessionTicketsDisabled: true,
+		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			snap := g.tlsSnap.Load()
+			if snap == nil || !time.Now().Before(snap.expires) {
+				return nil, errors.New("gwauth: server TLS identity unavailable or expired")
+			}
+			return &tls.Config{
+				MinVersion:             tls.VersionTLS12,
+				Certificates:           []tls.Certificate{snap.pair},
+				ClientCAs:              snap.roots,
+				ClientAuth:             tls.RequireAndVerifyClientCert,
+				SessionTicketsDisabled: true,
+			}, nil
+		},
+	}
+}
+
+func (g *Guard) policyVersion() string {
+	if snap := g.policy.Load(); snap != nil {
+		return snap.version
+	}
+	return ""
+}
+
+// CheckCaller checks whether the verified mTLS client certificate DNS SAN has an
+// active rule granting action for this service.
+func (g *Guard) CheckCaller(state *tls.ConnectionState, action string) (caller, version string, ok bool) {
+	snap := g.policy.Load()
+	if snap == nil {
+		return "", "", false
+	}
+	if state == nil || len(state.VerifiedChains) == 0 {
+		return "", snap.version, false
+	}
+	cert := state.VerifiedChains[0][0]
+	for _, r := range snap.rules {
+		if r.Action != action {
+			continue
+		}
+		for _, dns := range cert.DNSNames {
+			if strings.EqualFold(dns, r.Caller) {
+				return dns, snap.version, true
+			}
+		}
+	}
+	return "", snap.version, false
+}
+
+func verifiedHeaders(state *tls.ConnectionState, hdr http.Header) http.Header {
+	if state != nil && len(state.VerifiedChains) > 0 {
+		return hdr
+	}
+	return nil
+}
+
+func peerCallerSAN(state *tls.ConnectionState) string {
+	if state != nil && len(state.VerifiedChains) > 0 && len(state.VerifiedChains[0][0].DNSNames) > 0 {
+		return state.VerifiedChains[0][0].DNSNames[0]
+	}
+	return ""
+}
+
+type accessRecord struct {
+	traceID       string
+	spanID        string
+	caller        string
+	protocol      string
+	operation     string
+	permission    string
+	policyVersion string
+	resourceType  string
+	resourceID    string
+	tenantID      string
+	userID        string
+	username      string
+	decision      string
+	outcome       string
+	reason        string
+	httpStatus    int
+	mcpError      int
+	durationMS    float64
+}
+
+func (g *Guard) logAccess(ctx context.Context, msg string, rec accessRecord) {
+	attrs := []any{
+		"log_type", "access", "event", "request_completed",
+		"trace_id", rec.traceID, "span_id", rec.spanID,
+		"caller", rec.caller, "target_service", "none", "target", "",
+		"protocol", rec.protocol, "operation", rec.operation,
+		"resource_type", rec.resourceType, "resource_id", rec.resourceID,
+		"permission", rec.permission, "policy_version", rec.policyVersion,
+		"tenant_id", rec.tenantID, "user_id", rec.userID, "username", rec.username,
+		"decision", rec.decision, "outcome", rec.outcome,
+	}
+	if rec.reason != "" {
+		attrs = append(attrs, "reason", rec.reason)
+	}
+	attrs = append(attrs, "http_status", rec.httpStatus)
+	if rec.protocol == "MCP" {
+		attrs = append(attrs, "mcp_error", rec.mcpError)
+	}
+	attrs = append(attrs, "retry_count", 0, "duration_ms", rec.durationMS)
+	g.logger.InfoContext(ctx, msg, attrs...)
+}
+
+func finishSpan(span trace.Span, start time.Time, protocol, op, decision, outcome string) float64 {
+	span.SetAttributes(
+		attribute.String("protocol", protocol),
+		attribute.String("operation", op),
+		attribute.String("decision", decision),
+		attribute.String("outcome", outcome),
+	)
+	if outcome == "error" {
+		span.SetStatus(codes.Error, "request failed")
+	}
+	return float64(time.Since(start).Microseconds()) / 1000
+}
+
+// VerifyToken verifies the Authorization Bearer internal JWT against the pinned
+// asymmetric keys, issuer, sole audience, strict exp (zero leeway, <=30s clock
+// skew only on iat/nbf), required tid/sub, and permissions array membership.
+func (g *Guard) VerifyToken(h http.Header, requiredPermission string) (User, error) {
+	v := g.verifier.Load()
+	if v == nil {
+		return User{}, errors.New("no verification keys loaded")
+	}
+	raw := bearerToken(h)
+	if raw == "" || requiredPermission == "" {
+		return User{}, errors.New("missing token")
+	}
+	tok, err := jwt.ParseSigned(raw, []jose.SignatureAlgorithm{jose.ES256, jose.EdDSA, jose.RS256})
+	if err != nil || len(tok.Headers) != 1 {
+		return User{}, errors.New("invalid token")
+	}
+	hdr := tok.Headers[0]
+	var std jwt.Claims
+	var custom struct {
+		Tenant      string   `json:"tid"`
+		Username    string   `json:"preferred_username"`
+		Permissions []string `json:"permissions"`
+	}
+	verified := false
+	for _, k := range v.keys {
+		if string(k.alg) != hdr.Algorithm {
+			continue
+		}
+		if k.kid != "" && k.kid != hdr.KeyID {
+			continue
+		}
+		if tok.Claims(k.key, &std, &custom) == nil {
+			verified = true
+			break
+		}
+	}
+	if !verified {
+		return User{}, errors.New("signature verification failed")
+	}
+	now := time.Now()
+	if std.Issuer != v.issuer || len(std.Audience) != 1 || std.Audience[0] != v.audience || std.Subject == "" || custom.Tenant == "" {
+		return User{}, errors.New("invalid required claims")
+	}
+	// Always reject at or after exp; allow <= 30s clock skew only on future iat/nbf.
+	if std.IssuedAt == nil || std.Expiry == nil || !now.Before(std.Expiry.Time()) || std.IssuedAt.Time().After(now.Add(30*time.Second)) {
+		return User{}, errors.New("token expired or invalid issue time")
+	}
+	if std.NotBefore != nil && std.NotBefore.Time().After(now.Add(30*time.Second)) {
+		return User{}, errors.New("token not yet valid")
+	}
+	if !slices.Contains(custom.Permissions, requiredPermission) {
+		return User{}, errors.New("permission not granted")
+	}
+	return User{
+		Tenant:      custom.Tenant,
+		ID:          std.Subject,
+		Username:    custom.Username,
+		Permissions: slices.Clone(custom.Permissions),
+	}, nil
+}
+
+func extractPatternPlaceholders(pattern string) []string {
+	idx := strings.IndexByte(pattern, '/')
+	if idx < 0 {
+		return nil
+	}
+	var out []string
+	for _, seg := range strings.Split(pattern[idx:], "/") {
+		if len(seg) > 2 && seg[0] == '{' && seg[len(seg)-1] == '}' {
+			name := strings.TrimSuffix(seg[1:len(seg)-1], "...")
+			if name == "" || name == "$" || strings.ContainsAny(name, " /{}\t\n\r*") {
+				continue
+			}
+			if !slices.Contains(out, name) {
+				out = append(out, name)
+			}
+		}
+	}
+	return out
+}
+
+// Require decorates any standard http.Handler with mTLS caller authorization,
+// internal JWT permissions verification, OpenTelemetry W3C child-span tracing
+// (continued only after mTLS verification), and structured JSON access logging.
+func (g *Guard) Require(op, permission, resourceParam string, next http.Handler) http.Handler {
+	placeholders := extractPatternPlaceholders(op)
+	if resourceParam != "" && !slices.Contains(placeholders, resourceParam) {
+		placeholders = append(placeholders, resourceParam)
+	}
+	return g.requireWithPlaceholders(op, permission, resourceParam, placeholders, next)
+}
+
+func (g *Guard) requireWithPlaceholders(op, permission, resourceParam string, placeholders []string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		spanCtx, span, traceID, spanID := g.StartServerSpan(r.Context(), verifiedHeaders(r.TLS, r.Header), op)
+		defer span.End()
+
+		caller, polVer, ok := g.CheckCaller(r.TLS, permission)
+		if !ok {
+			WriteProblem(w, traceID, http.StatusForbidden, "ACCESS_DENIED", "Access denied.")
+			dur := finishSpan(span, start, "REST", op, "deny", "denied")
+			g.logAccess(spanCtx, "request denied", accessRecord{
+				traceID: traceID, spanID: spanID, caller: peerCallerSAN(r.TLS),
+				protocol: "REST", operation: op, permission: permission, policyVersion: polVer,
+				decision: "deny", outcome: "denied", reason: "caller_denied",
+				httpStatus: http.StatusForbidden, durationMS: dur,
+			})
+			return
+		}
+
+		user, err := g.VerifyToken(r.Header, permission)
+		if err != nil {
+			WriteProblem(w, traceID, http.StatusForbidden, "ACCESS_DENIED", "Access denied.")
+			dur := finishSpan(span, start, "REST", op, "deny", "denied")
+			g.logAccess(spanCtx, "request denied", accessRecord{
+				traceID: traceID, spanID: spanID, caller: caller,
+				protocol: "REST", operation: op, permission: permission, policyVersion: polVer,
+				decision: "deny", outcome: "denied", reason: "invalid_scope",
+				httpStatus: http.StatusForbidden, durationMS: dur,
+			})
+			return
+		}
+
+		checkNames := placeholders
+		if r.Pattern != "" {
+			for _, p := range extractPatternPlaceholders(r.Pattern) {
+				if !slices.Contains(checkNames, p) {
+					checkNames = append(slices.Clone(checkNames), p)
+				}
+			}
+		}
+		for _, name := range checkNames {
+			if !validResourceID(r.PathValue(name)) {
+				WriteProblem(w, traceID, http.StatusBadRequest, "INVALID_REQUEST", "Invalid resource.")
+				dur := finishSpan(span, start, "REST", op, "deny", "denied")
+				g.logAccess(spanCtx, "request denied", accessRecord{
+					traceID: traceID, spanID: spanID, caller: caller,
+					protocol: "REST", operation: op, permission: permission, policyVersion: polVer,
+					tenantID: user.Tenant, userID: user.ID, username: user.Username,
+					decision: "deny", outcome: "denied", reason: "invalid_resource",
+					httpStatus: http.StatusBadRequest, durationMS: dur,
+				})
+				return
+			}
+		}
+
+		var resourceID, logResType, logResID string
+		if resourceParam != "" {
+			cand := r.PathValue(resourceParam)
+			if !validResourceID(cand) {
+				WriteProblem(w, traceID, http.StatusBadRequest, "INVALID_REQUEST", "Invalid resource.")
+				dur := finishSpan(span, start, "REST", op, "deny", "denied")
+				g.logAccess(spanCtx, "request denied", accessRecord{
+					traceID: traceID, spanID: spanID, caller: caller,
+					protocol: "REST", operation: op, permission: permission, policyVersion: polVer,
+					tenantID: user.Tenant, userID: user.ID, username: user.Username,
+					decision: "deny", outcome: "denied", reason: "invalid_resource",
+					httpStatus: http.StatusBadRequest, durationMS: dur,
+				})
+				return
+			}
+			resourceID = cand
+			logResType, logResID = sanitizeLogResource(resourceParam, resourceID)
+		}
+
+		w.Header().Set("X-Trace-Id", traceID)
+		reqCtx := context.WithValue(spanCtx, userCtxKey{}, user)
+		reqCtx = context.WithValue(reqCtx, traceIDCtxKey{}, traceID)
+		reqCtx = context.WithValue(reqCtx, spanIDCtxKey{}, spanID)
+		if rawTok := bearerToken(r.Header); rawTok != "" {
+			reqCtx = context.WithValue(reqCtx, tokenCtxKey{}, rawTok)
+		}
+		if resourceID != "" {
+			reqCtx = context.WithValue(reqCtx, resourceIDCtxKey{}, resourceID)
+		}
+
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		defer func() {
+			if p := recover(); p != nil {
+				if p == http.ErrAbortHandler {
+					dur := finishSpan(span, start, "REST", op, "allow", "error")
+					g.logAccess(reqCtx, "request completed", accessRecord{
+						traceID: traceID, spanID: spanID, caller: caller,
+						protocol: "REST", operation: op, permission: permission, policyVersion: polVer,
+						resourceType: logResType, resourceID: logResID,
+						tenantID: user.Tenant, userID: user.ID, username: user.Username,
+						decision: "allow", outcome: "error", reason: "aborted",
+						httpStatus: rec.status, durationMS: dur,
+					})
+					panic(http.ErrAbortHandler)
+				}
+				alreadyCommitted := rec.wroteHeader
+				if !alreadyCommitted {
+					WriteProblem(rec, traceID, http.StatusInternalServerError, "INTERNAL", "Internal server error.")
+				}
+				dur := finishSpan(span, start, "REST", op, "allow", "error")
+				g.logAccess(reqCtx, "request completed", accessRecord{
+					traceID: traceID, spanID: spanID, caller: caller,
+					protocol: "REST", operation: op, permission: permission, policyVersion: polVer,
+					resourceType: logResType, resourceID: logResID,
+					tenantID: user.Tenant, userID: user.ID, username: user.Username,
+					decision: "allow", outcome: "error", reason: "handler_panic",
+					httpStatus: rec.status, durationMS: dur,
+				})
+				if alreadyCommitted {
+					panic(http.ErrAbortHandler)
+				}
+				return
+			}
+			decision, outcome := "allow", "success"
+			if rec.status == http.StatusForbidden {
+				decision, outcome = "deny", "denied"
+			} else if rec.status >= 400 {
+				outcome = "error"
+			}
+			dur := finishSpan(span, start, "REST", op, decision, outcome)
+			g.logAccess(reqCtx, "request completed", accessRecord{
+				traceID: traceID, spanID: spanID, caller: caller,
+				protocol: "REST", operation: op, permission: permission, policyVersion: polVer,
+				resourceType: logResType, resourceID: logResID,
+				tenantID: user.Tenant, userID: user.ID, username: user.Username,
+				decision: decision, outcome: outcome, httpStatus: rec.status, durationMS: dur,
+			})
+		}()
+
+		next.ServeHTTP(rec, r.WithContext(reqCtx))
+	})
+}
+
+// RequireFunc is a convenience wrapper around Require for http.HandlerFunc.
+func (g *Guard) RequireFunc(op, permission, resourceParam string, next http.HandlerFunc) http.Handler {
+	return g.Require(op, permission, resourceParam, next)
+}
+
+// CatalogOnly wraps discovery endpoints such as GET /openapi.json with mTLS
+// catalog.read verification, post-mTLS W3C traceparent continuation, and access logging.
+func (g *Guard) CatalogOnly(op string, next http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		spanCtx, span, traceID, spanID := g.StartServerSpan(r.Context(), verifiedHeaders(r.TLS, r.Header), op)
+		defer span.End()
+
+		caller, polVer, ok := g.CheckCaller(r.TLS, CatalogReadAction)
+		if !ok {
+			WriteProblem(w, traceID, http.StatusForbidden, "ACCESS_DENIED", "Access denied.")
+			dur := finishSpan(span, start, "REST", op, "deny", "denied")
+			g.logAccess(spanCtx, "request denied", accessRecord{
+				traceID: traceID, spanID: spanID, caller: peerCallerSAN(r.TLS),
+				protocol: "REST", operation: op, permission: CatalogReadAction, policyVersion: polVer,
+				decision: "deny", outcome: "denied", reason: "caller_denied",
+				httpStatus: http.StatusForbidden, durationMS: dur,
+			})
+			return
+		}
+		w.Header().Set("X-Trace-Id", traceID)
+		reqCtx := context.WithValue(spanCtx, traceIDCtxKey{}, traceID)
+		reqCtx = context.WithValue(reqCtx, spanIDCtxKey{}, spanID)
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next(rec, r.WithContext(reqCtx))
+
+		outcome := "success"
+		if rec.status >= 400 {
+			outcome = "error"
+		}
+		dur := finishSpan(span, start, "REST", op, "allow", outcome)
+		g.logAccess(reqCtx, "request completed", accessRecord{
+			traceID: traceID, spanID: spanID, caller: caller,
+			protocol: "REST", operation: op, permission: CatalogReadAction, policyVersion: polVer,
+			decision: "allow", outcome: outcome, httpStatus: rec.status, durationMS: dur,
+		})
+	})
+}
+
+// RESTRoute describes a single REST operation registered via RESTRegistry.
+type RESTRoute struct {
+	Method        string
+	Path          string
+	ID            string
+	Permission    string
+	ResourceParam string
+	Retry         RetryPolicy
+}
+
+// RESTRegistry binds REST handlers, Guard.Require middleware, and OpenAPI 3.1
+// metadata from a single source of truth so TestPermissionMetadata can verify
+// live registrations against GET /openapi.json.
+type RESTRegistry struct {
+	guard      *Guard
+	apiVersion string
+	mux        *http.ServeMux
+	mu         sync.RWMutex
+	routes     []RESTRoute
+	seenOps    map[string]bool
+	seenIDs    map[string]string
+}
+
+// NewRESTRegistry creates a single-source-of-truth REST route and OpenAPI registry.
+func (g *Guard) NewRESTRegistry(apiVersion string) *RESTRegistry {
+	if apiVersion == "" {
+		apiVersion = "1.0.0"
+	}
+	return &RESTRegistry{
+		guard:      g,
+		apiVersion: apiVersion,
+		mux:        http.NewServeMux(),
+		seenOps:    make(map[string]bool),
+		seenIDs:    make(map[string]string),
+	}
+}
+
+type registeredRESTHandler struct {
+	method string
+	http.Handler
+}
+
+func validRESTMethod(m string) bool {
+	switch m {
+	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete,
+		http.MethodPatch, http.MethodHead, http.MethodOptions, http.MethodTrace, "QUERY":
+		return true
+	default:
+		return false
+	}
+}
+
+func validRESTRetry(method string, p RetryPolicy) bool {
+	if !p.Allowed {
+		return p.MaxRetries == 0
+	}
+	return method == http.MethodGet && p.MaxRetries >= 1 && p.MaxRetries <= 3
+}
+
+func parseRESTPlaceholders(p string) ([]string, bool) {
+	var out []string
+	seen := make(map[string]bool)
+	for _, seg := range strings.Split(p, "/") {
+		if strings.HasPrefix(seg, "{") || strings.HasSuffix(seg, "}") {
+			if !strings.HasPrefix(seg, "{") || !strings.HasSuffix(seg, "}") {
+				return nil, false
+			}
+			name := seg[1 : len(seg)-1]
+			if name == "" || strings.ContainsAny(name, " /{}\t\n\r*") || seen[name] {
+				return nil, false
+			}
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	return out, true
+}
+
+// Handle registers a canonical REST route, wraps handler with Guard.Require, and
+// publishes its x-permission and x-retry metadata in GET /openapi.json.
+// Panics at startup if the route declaration violates canonical path, method,
+// permission, operationId, retry, or resourceParam invariants.
+func (r *RESTRegistry) Handle(route RESTRoute, handler http.HandlerFunc) {
+	op := route.Method + " " + route.Path
+	if handler == nil {
+		panic(fmt.Sprintf("gwauth: nil handler for %s", op))
+	}
+	if !validRESTMethod(route.Method) {
+		panic(fmt.Sprintf("gwauth: invalid HTTP method %q for %s", route.Method, route.Path))
+	}
+	if !isCanonicalRESTPath(route.Path) || route.Path == "/openapi.json" || route.Path == "/healthz" || route.Path == "/readyz" {
+		panic(fmt.Sprintf("gwauth: non-canonical or reserved REST path %q for %s", route.Path, op))
+	}
+	placeholders, ok := parseRESTPlaceholders(route.Path)
+	if !ok {
+		panic(fmt.Sprintf("gwauth: invalid path placeholder in %s", op))
+	}
+	if !validPolicyName(route.ID) || route.ID == "read_openapi" {
+		panic(fmt.Sprintf("gwauth: invalid or reserved operationId %q for %s", route.ID, op))
+	}
+	if !validBusinessPermission(route.Permission) {
+		panic(fmt.Sprintf("gwauth: invalid or reserved permission %q for %s", route.Permission, op))
+	}
+	if !validRESTRetry(route.Method, route.Retry) {
+		panic(fmt.Sprintf("gwauth: invalid retry policy %+v for %s", route.Retry, op))
+	}
+	if route.ResourceParam != "" && !slices.Contains(placeholders, route.ResourceParam) {
+		panic(fmt.Sprintf("gwauth: resourceParam %q not present in path %s", route.ResourceParam, op))
+	}
+
+	muxPattern := op
+	if route.Path == "/" {
+		muxPattern = route.Method + " /{$}"
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.seenOps[op] {
+		panic(fmt.Sprintf("gwauth: duplicate REST route %s", op))
+	}
+	if prev, dup := r.seenIDs[route.ID]; dup {
+		panic(fmt.Sprintf("gwauth: duplicate operationId %q across %s and %s", route.ID, prev, op))
+	}
+	r.mux.Handle(muxPattern, registeredRESTHandler{
+		method:  route.Method,
+		Handler: r.guard.requireWithPlaceholders(op, route.Permission, route.ResourceParam, placeholders, handler),
+	})
+	r.seenOps[op] = true
+	r.seenIDs[route.ID] = op
+	r.routes = append(r.routes, route)
+}
+
+// Routes returns a snapshot of all registered REST business routes.
+func (r *RESTRegistry) Routes() []RESTRoute {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return slices.Clone(r.routes)
+}
+
+// OpenAPI renders the resolved OpenAPI 3.1 JSON document for registered routes.
+func (r *RESTRegistry) OpenAPI() []byte {
+	routes := r.Routes()
+	paths := map[string]map[string]any{
+		"/openapi.json": {
+			"get": map[string]any{
+				"operationId":  "read_openapi",
+				"x-permission": CatalogReadAction,
+				"x-retry":      NoRetry(),
+				"responses":    map[string]any{"200": map[string]string{"description": "OpenAPI document"}},
+			},
+		},
+	}
+	for _, s := range routes {
+		if paths[s.Path] == nil {
+			paths[s.Path] = map[string]any{}
+		}
+		op := map[string]any{
+			"operationId":  s.ID,
+			"x-permission": s.Permission,
+			"x-retry":      s.Retry,
+			"responses": map[string]any{
+				"200": map[string]string{"description": "Successful response"},
+				"403": map[string]string{"description": "Access denied"},
+			},
+		}
+		var params []map[string]any
+		for _, part := range strings.Split(s.Path, "/") {
+			if strings.HasPrefix(part, "{") && strings.HasSuffix(part, "}") {
+				params = append(params, map[string]any{
+					"name": part[1 : len(part)-1], "in": "path", "required": true,
+					"schema": map[string]string{"type": "string"},
+				})
+			}
+		}
+		if len(params) > 0 {
+			op["parameters"] = params
+		}
+		paths[s.Path][strings.ToLower(s.Method)] = op
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"openapi": "3.1.0",
+		"info":    map[string]string{"title": r.guard.serviceName, "version": r.apiVersion},
+		"paths":   paths,
+	})
+	return raw
+}
+
+func isCanonicalRESTPath(p string) bool {
+	return p != "" && p[0] == '/' && path.Clean(p) == p
+}
+
+// Handler returns an http.Handler serving GET /openapi.json and all registered
+// routes while requiring a verified mTLS peer, rejecting non-canonical paths
+// without issuing unauthenticated 301/307 redirects, and logging every denial.
+func (r *RESTRegistry) Handler() http.Handler {
+	openapi := r.guard.CatalogOnly("GET /openapi.json", func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Trace-Id", TraceIDFromContext(req.Context()))
+		_, _ = w.Write(r.OpenAPI())
+	})
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.TLS == nil || len(req.TLS.VerifiedChains) == 0 {
+			start := time.Now()
+			spanCtx, span, traceID, spanID := r.guard.StartServerSpan(req.Context(), nil, "unverified")
+			defer span.End()
+			WriteProblem(w, traceID, http.StatusForbidden, "ACCESS_DENIED", "A verified peer is required.")
+			dur := finishSpan(span, start, "REST", "unverified", "deny", "denied")
+			r.guard.logAccess(spanCtx, "request denied", accessRecord{
+				traceID: traceID, spanID: spanID,
+				protocol: "REST", operation: "unverified", policyVersion: r.guard.policyVersion(),
+				decision: "deny", outcome: "denied", reason: "unverified_peer",
+				httpStatus: http.StatusForbidden, durationMS: dur,
+			})
+			return
+		}
+		if !isCanonicalRESTPath(req.URL.Path) {
+			start := time.Now()
+			spanCtx, span, traceID, spanID := r.guard.StartServerSpan(req.Context(), verifiedHeaders(req.TLS, req.Header), "unmatched")
+			defer span.End()
+			WriteProblem(w, traceID, http.StatusNotFound, "NOT_FOUND", "No such endpoint.")
+			dur := finishSpan(span, start, "REST", "unmatched", "deny", "denied")
+			r.guard.logAccess(spanCtx, "request denied", accessRecord{
+				traceID: traceID, spanID: spanID, caller: peerCallerSAN(req.TLS),
+				protocol: "REST", operation: "unmatched", policyVersion: r.guard.policyVersion(),
+				decision: "deny", outcome: "denied", reason: "route_not_found",
+				httpStatus: http.StatusNotFound, durationMS: dur,
+			})
+			return
+		}
+		if req.Method == http.MethodGet && req.URL.Path == "/openapi.json" {
+			openapi.ServeHTTP(w, req)
+			return
+		}
+		h, pattern := r.mux.Handler(req)
+		regH, exact := h.(registeredRESTHandler)
+		if pattern == "" || !exact || regH.method != req.Method {
+			start := time.Now()
+			spanCtx, span, traceID, spanID := r.guard.StartServerSpan(req.Context(), verifiedHeaders(req.TLS, req.Header), "unmatched")
+			defer span.End()
+			WriteProblem(w, traceID, http.StatusNotFound, "NOT_FOUND", "No such endpoint.")
+			dur := finishSpan(span, start, "REST", "unmatched", "deny", "denied")
+			r.guard.logAccess(spanCtx, "request denied", accessRecord{
+				traceID: traceID, spanID: spanID, caller: peerCallerSAN(req.TLS),
+				protocol: "REST", operation: "unmatched", policyVersion: r.guard.policyVersion(),
+				decision: "deny", outcome: "denied", reason: "route_not_found",
+				httpStatus: http.StatusNotFound, durationMS: dur,
+			})
+			return
+		}
+		r.mux.ServeHTTP(w, req)
+	})
+}
+
+// WriteOK writes a standard docs/API-Responses.html JSON success envelope.
+func WriteOK(w http.ResponseWriter, traceID string, data any) {
+	body, err := json.Marshal(map[string]any{
+		"data": data,
+		"meta": map[string]string{"traceId": traceID},
+	})
+	if err != nil {
+		WriteProblem(w, traceID, http.StatusInternalServerError, "INTERNAL", "Response serialization failed.")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Trace-Id", traceID)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+}
+
+// WriteProblem writes an RFC 9457 application/problem+json response with X-Trace-Id.
+func WriteProblem(w http.ResponseWriter, traceID string, status int, code, detail string) {
+	body, _ := json.Marshal(map[string]any{
+		"type":    "urn:mcp-gateway:problem:" + strings.ToLower(strings.ReplaceAll(code, "_", "-")),
+		"title":   http.StatusText(status),
+		"status":  status,
+		"code":    code,
+		"detail":  detail,
+		"traceId": traceID,
+	})
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.Header().Set("X-Trace-Id", traceID)
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+// LoadMTLS loads a static mTLS server TLS config requiring verified client
+// certificates with TLS session tickets disabled. Prefer Options.MTLS +
+// Guard.TLSConfig() in long-running services so rotated certificates hot-reload.
+func LoadMTLS(certFile, keyFile, caFile string) (*tls.Config, error) {
+	certPEM, err := os.ReadFile(certFile)
+	if err != nil {
+		return nil, err
+	}
+	keyPEM, err := os.ReadFile(keyFile)
+	if err != nil {
+		return nil, err
+	}
+	caPEM, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, err
+	}
+	snap, err := parseTLSSnapshot(certPEM, keyPEM, caPEM, nil, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	return &tls.Config{
+		MinVersion:             tls.VersionTLS12,
+		Certificates:           []tls.Certificate{snap.pair},
+		ClientCAs:              snap.roots,
+		ClientAuth:             tls.RequireAndVerifyClientCert,
+		SessionTicketsDisabled: true,
+	}, nil
+}
+
+// ServeWithDrain serves handler over mTLS on ln while exposing GET /healthz and
+// GET /readyz. When ctx is canceled, /readyz immediately returns 503 while
+// ServeWithDrain keeps serving requests for drainDelay before calling
+// http.Server.Shutdown with shutdownTimeout.
+func ServeWithDrain(ctx context.Context, ln net.Listener, tlsCfg *tls.Config, handler http.Handler, drainDelay, shutdownTimeout time.Duration, logger *slog.Logger) error {
+	return ServeWithDrainHealth(ctx, ln, nil, tlsCfg, handler, drainDelay, shutdownTimeout, logger)
+}
+
+// ServeWithDrainHealth behaves like ServeWithDrain and additionally serves
+// plain-HTTP GET /healthz and GET /readyz (404 on all other paths, 405 on
+// non-GET methods) on healthLn when healthLn is non-nil so Kubernetes kubelet
+// httpGet readiness probes can observe 503 during drainDelay without client certs.
+func ServeWithDrainHealth(ctx context.Context, ln, healthLn net.Listener, tlsCfg *tls.Config, handler http.Handler, drainDelay, shutdownTimeout time.Duration, logger *slog.Logger) error {
+	if ln == nil || tlsCfg == nil {
+		return errors.New("gwauth: listener and server TLS configuration are required")
+	}
+	if shutdownTimeout <= 0 {
+		shutdownTimeout = 5 * time.Second
+	}
+	var ready atomic.Bool
+	ready.Store(true)
+
+	serveHealthPath := func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.URL.Path {
+		case "/healthz":
+			if r.Method != http.MethodGet {
+				w.Header().Set("Allow", http.MethodGet)
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return true
+			}
+			w.WriteHeader(http.StatusOK)
+			return true
+		case "/readyz":
+			if r.Method != http.MethodGet {
+				w.Header().Set("Allow", http.MethodGet)
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return true
+			}
+			if !ready.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return true
+			}
+			w.WriteHeader(http.StatusOK)
+			return true
+		}
+		return false
+	}
+
+	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveHealthPath(w, r) {
+			return
+		}
+		handler.ServeHTTP(w, r)
+	})
+
+	discardStdLog := log.New(io.Discard, "", 0)
+	srv := &http.Server{
+		Handler:           wrapped,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      45 * time.Second,
+		IdleTimeout:       90 * time.Second,
+		ErrorLog:          discardStdLog,
+	}
+	servers := []*http.Server{srv}
+	serveErr := make(chan error, 2)
+	go func() { serveErr <- srv.Serve(tls.NewListener(ln, tlsCfg)) }()
+
+	if healthLn != nil {
+		healthSrv := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if serveHealthPath(w, r) {
+					return
+				}
+				http.NotFound(w, r)
+			}),
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       10 * time.Second,
+			WriteTimeout:      10 * time.Second,
+			IdleTimeout:       60 * time.Second,
+			ErrorLog:          discardStdLog,
+		}
+		servers = append(servers, healthSrv)
+		go func() { serveErr <- healthSrv.Serve(healthLn) }()
+	}
+
+	if logger != nil {
+		logger.Info("listeners ready", "log_type", "event", "event", "started")
+	}
+
+	var err error
+	ctxShutdown := false
+	select {
+	case <-ctx.Done():
+		ctxShutdown = true
+		ready.Store(false)
+		if drainDelay > 0 {
+			if logger != nil {
+				logger.Info("draining traffic", "log_type", "event", "event", "draining", "drain_delay_ms", drainDelay.Milliseconds())
+			}
+			timer := time.NewTimer(drainDelay)
+			select {
+			case <-timer.C:
+			case err = <-serveErr:
+				ctxShutdown = false
+				timer.Stop()
+			}
+		}
+	case err = <-serveErr:
+	}
+
+	shutCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	timedOut := false
+	for _, s := range servers {
+		if shutErr := s.Shutdown(shutCtx); shutErr != nil {
+			_ = s.Close()
+			if ctxShutdown {
+				timedOut = true
+			} else {
+				err = errors.Join(err, shutErr)
+			}
+		}
+	}
+	if errors.Is(err, http.ErrServerClosed) {
+		err = nil
+	}
+	if timedOut && logger != nil {
+		logger.Warn("graceful shutdown timed out", "log_type", "event", "event", "shutdown_timeout", "shutdown_timeout_ms", shutdownTimeout.Milliseconds())
+	}
+	if logger != nil {
+		logger.Info("listeners stopped", "log_type", "event", "event", "stopped")
+	}
+	return err
+}
+
+// NewJSONLogger returns a single-line UTC JSON slog.Logger tagged with service.
+func NewJSONLogger(serviceName string, out io.Writer) *slog.Logger {
+	if out == nil {
+		out = os.Stdout
+	}
+	return slog.New(slog.NewJSONHandler(out, &slog.HandlerOptions{
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			if a.Key == slog.TimeKey && a.Value.Kind() == slog.KindTime {
+				return slog.Time(slog.TimeKey, a.Value.Time().UTC())
+			}
+			return a
+		},
+	})).With("service", serviceName)
+}
+
+// StartServerSpan extracts any incoming W3C traceparent header and starts an
+// OpenTelemetry SpanKindServer child span, returning its context, span, traceID,
+// and spanID. Callers accepting untrusted network connections must pass nil hdr
+// until mutual TLS client certificates are verified.
+func (g *Guard) StartServerSpan(ctx context.Context, hdr http.Header, op string) (context.Context, trace.Span, string, string) {
+	opts := []trace.SpanStartOption{trace.WithSpanKind(trace.SpanKindServer)}
+	if hdr != nil {
+		ctx = propagation.TraceContext{}.Extract(ctx, propagation.HeaderCarrier(hdr))
+	} else {
+		opts = append(opts, trace.WithNewRoot())
+	}
+	ctx, span := g.tracer.Start(ctx, op, opts...)
+	sc := span.SpanContext()
+	return ctx, span, sc.TraceID().String(), sc.SpanID().String()
+}
+
+func newTracerProvider(ctx context.Context, serviceName string) (*tracesdk.TracerProvider, error) {
+	opts := []tracesdk.TracerProviderOption{
+		tracesdk.WithResource(resource.NewSchemaless(attribute.String("service.name", serviceName))),
+	}
+	if os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") != "" || os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") != "" {
+		exp, err := otlptracehttp.New(ctx)
+		if err != nil {
+			return nil, err
+		}
+		opts = append(opts, tracesdk.WithBatcher(exp))
+	}
+	return tracesdk.NewTracerProvider(opts...), nil
+}
+
+func pinAlgorithm(pub crypto.PublicKey) (jose.SignatureAlgorithm, bool) {
+	switch k := pub.(type) {
+	case *ecdsa.PublicKey:
+		if k.Curve == elliptic.P256() {
+			return jose.ES256, true
+		}
+	case ed25519.PublicKey:
+		if len(k) == ed25519.PublicKeySize {
+			return jose.EdDSA, true
+		}
+	case *rsa.PublicKey:
+		if k.N.BitLen() >= 2048 {
+			return jose.RS256, true
+		}
+	}
+	return "", false
+}
+
+func parseTokenVerifier(raw []byte, issuer, audience, defaultKid string) (*tokenVerifier, error) {
+	var keys []pinnedKey
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, errors.New("gwauth: invalid JWT verification settings")
+	}
+	if trimmed[0] != '{' {
+		blocks, err := decodeStrictPEMBlocks(trimmed, "PUBLIC KEY")
+		if err != nil {
+			return nil, errors.New("gwauth: expected only valid PUBLIC KEY PEM blocks")
+		}
+		for _, block := range blocks {
+			pub, err := x509.ParsePKIXPublicKey(block.Bytes)
+			if err != nil {
+				return nil, err
+			}
+			alg, ok := pinAlgorithm(pub)
+			if !ok {
+				return nil, errors.New("gwauth: unsupported public key")
+			}
+			keys = append(keys, pinnedKey{kid: defaultKid, alg: alg, key: pub})
+		}
+		if len(keys) > 1 {
+			for i := range keys {
+				keys[i].kid = ""
+			}
+		}
+	} else {
+		var set struct {
+			Keys []json.RawMessage `json:"keys"`
+		}
+		if err := json.Unmarshal(raw, &set); err != nil || len(set.Keys) == 0 {
+			return nil, errors.New("gwauth: invalid or empty JWKS")
+		}
+		seenKids := make(map[string]bool, len(set.Keys))
+		for _, item := range set.Keys {
+			var k jose.JSONWebKey
+			var meta struct {
+				Ops []string `json:"key_ops"`
+			}
+			if json.Unmarshal(item, &k) != nil || json.Unmarshal(item, &meta) != nil || !k.IsPublic() || !k.Valid() {
+				return nil, errors.New("gwauth: invalid verification key in JWKS")
+			}
+			alg, ok := pinAlgorithm(k.Key)
+			if !ok || (k.Algorithm != "" && k.Algorithm != string(alg)) || (k.Use != "" && k.Use != "sig") ||
+				(meta.Ops != nil && (len(meta.Ops) != 1 || meta.Ops[0] != "verify")) {
+				return nil, errors.New("gwauth: invalid verification key in JWKS")
+			}
+			if !validPolicyName(k.KeyID) || seenKids[k.KeyID] {
+				return nil, errors.New("gwauth: missing or duplicate JWKS kid")
+			}
+			seenKids[k.KeyID] = true
+			keys = append(keys, pinnedKey{kid: k.KeyID, alg: alg, key: k.Key})
+		}
+	}
+	if len(keys) == 0 || issuer == "" || audience == "" {
+		return nil, errors.New("gwauth: invalid JWT verification settings")
+	}
+	return &tokenVerifier{issuer: issuer, audience: audience, keys: keys, raw: slices.Clone(raw)}, nil
+}
+
+func bearerToken(h http.Header) string {
+	if h == nil || len(h.Values("Authorization")) != 1 {
+		return ""
+	}
+	scheme, tok, ok := strings.Cut(h.Get("Authorization"), " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") || tok == "" || strings.ContainsAny(tok, " \n\r\t,") {
+		return ""
+	}
+	return tok
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+}
+
+func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
+func (s *statusRecorder) WriteHeader(code int) {
+	if !s.wroteHeader {
+		s.status = code
+		s.wroteHeader = true
+	}
+	s.ResponseWriter.WriteHeader(code)
+}
+
+func (s *statusRecorder) Write(b []byte) (int, error) {
+	if !s.wroteHeader {
+		s.wroteHeader = true
+	}
+	return s.ResponseWriter.Write(b)
+}
+
+func (s *statusRecorder) FlushError() error {
+	err := http.NewResponseController(s.ResponseWriter).Flush()
+	if err == nil && !s.wroteHeader {
+		s.status = http.StatusOK
+		s.wroteHeader = true
+	}
+	return err
+}
+
+func (s *statusRecorder) Flush() {
+	_ = s.FlushError()
+}

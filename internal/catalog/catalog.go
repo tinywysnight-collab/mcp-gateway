@@ -4,46 +4,144 @@ package catalog
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"net"
 	"net/http"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"example.com/mcp-gateway/internal/retry"
 	"example.com/mcp-gateway/internal/routes"
-	sdkcatalog "example.com/mcp-gateway/sdk/catalog"
-	"example.com/mcp-gateway/sdk/mtls"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 const (
-	MetaKey  = sdkcatalog.MetaKey
-	RetryKey = sdkcatalog.RetryKey
+	discoveryConcurrency   = 4
+	defaultCatalogMaxStale = 10 * time.Minute
 )
 
-type (
-	Operation      = sdkcatalog.Operation
-	Operations     = sdkcatalog.Operations
-	ServiceCatalog = sdkcatalog.ServiceCatalog
-)
-
-func Read(ctx context.Context, c *http.Client, s routes.Service) (Operations, error) {
-	return sdkcatalog.Read(ctx, c, sdkcatalog.Endpoint{Address: s.Address, OpenAPI: s.OpenAPI, MCP: s.MCP})
+// Metrics receives catalog quarantine and upstream MCP session state updates.
+type Metrics interface {
+	SetCatalogQuarantined(target string, count int)
+	SetMCPUpstreamStateful(target string, stateful bool)
 }
 
 // Catalog is local to a Gateway replica. No grants, routes or Secrets are written.
 type Catalog struct {
-	mu       sync.RWMutex
-	services map[string]ServiceCatalog
-	sources  map[string]routes.Service
+	mu           sync.RWMutex
+	gen          uint64
+	maxStale     time.Duration
+	now          func() time.Time
+	metrics      Metrics
+	services     map[string]ServiceCatalog
+	sources      map[string]routes.Service
+	updated      map[string]time.Time
+	staleUntil   map[string]time.Time
+	nextExpiry   time.Time
+	fingerprints map[string][32]byte
+	quarantined  map[string]map[string]string
+	stateful     map[string]bool
+}
+
+func (c *Catalog) SetMaxStale(d time.Duration) {
+	c.mu.Lock()
+	c.maxStale = d
+	c.mu.Unlock()
+}
+
+func (c *Catalog) SetMetrics(m Metrics) {
+	c.mu.Lock()
+	c.metrics = m
+	c.mu.Unlock()
+}
+
+func (c *Catalog) staleTTL() time.Duration {
+	if c.maxStale > 0 {
+		return c.maxStale
+	}
+	return defaultCatalogMaxStale
+}
+
+func (c *Catalog) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func computeNextExpiry(staleUntil map[string]time.Time) time.Time {
+	var earliest time.Time
+	for _, ts := range staleUntil {
+		if ts.IsZero() {
+			continue
+		}
+		if earliest.IsZero() || ts.Before(earliest) {
+			earliest = ts
+		}
+	}
+	return earliest
+}
+
+func (c *Catalog) evictExpired(now time.Time) {
+	var metrics Metrics
+	var evicted []string
+	c.mu.Lock()
+	if !c.nextExpiry.IsZero() && !now.Before(c.nextExpiry) {
+		for name, deadline := range c.staleUntil {
+			if !now.Before(deadline) {
+				delete(c.staleUntil, name)
+				delete(c.services, name)
+				delete(c.sources, name)
+				delete(c.updated, name)
+				delete(c.fingerprints, name)
+				delete(c.quarantined, name)
+				delete(c.stateful, name)
+				evicted = append(evicted, name)
+			}
+		}
+		c.nextExpiry = computeNextExpiry(c.staleUntil)
+		if len(evicted) > 0 {
+			c.gen++
+			metrics = c.metrics
+		}
+	}
+	c.mu.Unlock()
+	if metrics != nil {
+		for _, name := range evicted {
+			metrics.SetCatalogQuarantined(name, 0)
+			metrics.SetMCPUpstreamStateful(name, false)
+		}
+	}
+}
+
+func (c *Catalog) rlockFresh() {
+	for {
+		now := c.clock()
+		c.mu.RLock()
+		if c.nextExpiry.IsZero() || now.Before(c.nextExpiry) {
+			return
+		}
+		c.mu.RUnlock()
+		c.evictExpired(now)
+	}
+}
+
+func (c *Catalog) Generation() uint64 {
+	c.rlockFresh()
+	defer c.mu.RUnlock()
+	return c.gen
 }
 
 func (c *Catalog) ForService(name string) Operations {
-	c.mu.RLock()
+	c.rlockFresh()
 	defer c.mu.RUnlock()
 	return maps.Clone(c.services[name].Operations)
 }
@@ -51,7 +149,7 @@ func (c *Catalog) ForService(name string) Operations {
 // Service returns the discovered operations, resources and instructions for
 // name when the cached catalog still matches source.
 func (c *Catalog) Service(name string, source routes.Service) (ServiceCatalog, bool) {
-	c.mu.RLock()
+	c.rlockFresh()
 	defer c.mu.RUnlock()
 	if known, ok := c.sources[name]; !ok || known != source {
 		return ServiceCatalog{}, false
@@ -67,9 +165,24 @@ func (c *Catalog) Service(name string, source routes.Service) (ServiceCatalog, b
 	}, true
 }
 
+// ServiceMeta returns the discovered instructions and resources for name
+// without cloning its operations map.
+func (c *Catalog) ServiceMeta(name string, source routes.Service) (string, []*mcp.Resource, bool) {
+	c.rlockFresh()
+	defer c.mu.RUnlock()
+	if known, ok := c.sources[name]; !ok || known != source {
+		return "", nil, false
+	}
+	sc, ok := c.services[name]
+	if !ok {
+		return "", nil, false
+	}
+	return sc.Instructions, slices.Clone(sc.Resources), true
+}
+
 // Lookup never applies an old catalog to a newly configured service address.
 func (c *Catalog) Lookup(name string, source routes.Service, operation string) (Operation, bool) {
-	c.mu.RLock()
+	c.rlockFresh()
 	defer c.mu.RUnlock()
 	if known, ok := c.sources[name]; !ok || known != source {
 		return Operation{}, false
@@ -82,7 +195,7 @@ type ClientFor func(name string, svc routes.Service) *http.Client
 
 // Keep addresses, request data and upstream error messages out of the event log.
 func discoveryFailure(err error) (reason string, transient bool) {
-	var status sdkcatalog.OpenAPIStatus
+	var status OpenAPIStatus
 	var dns *net.DNSError
 	var op *net.OpError
 	switch {
@@ -99,64 +212,272 @@ func discoveryFailure(err error) (reason string, transient bool) {
 	}
 }
 
+func serviceFingerprint(source routes.Service, sc ServiceCatalog) [32]byte {
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "%s\x00%s\x00%s\x00%t\x00%s\x00", source.Address, source.OpenAPI, source.MCP, source.Anonymous, sc.Instructions)
+	for _, opKey := range slices.Sorted(maps.Keys(sc.Operations)) {
+		_, _ = io.WriteString(h, opKey)
+		_, _ = h.Write([]byte{0})
+		b, _ := json.Marshal(sc.Operations[opKey])
+		_, _ = h.Write(b)
+		_, _ = h.Write([]byte{0})
+	}
+	for _, res := range sc.Resources {
+		b, _ := json.Marshal(res)
+		_, _ = h.Write(b)
+		_, _ = h.Write([]byte{0})
+	}
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
+type fetchOutcome struct {
+	catalog        ServiceCatalog
+	quarantined    []Quarantine
+	stateful       bool
+	invalidRetries []string
+	failReason     string
+	transient      bool
+	attempted      bool
+	ok             bool
+}
+
 func (c *Catalog) Refresh(ctx context.Context, services map[string]routes.Service, clientFor ClientFor, log *slog.Logger) {
-	c.discover(ctx, services, clientFor, log, false)
+	c.discoverPass(ctx, services, clientFor, false, log, false)
 }
 
 func (c *Catalog) discover(ctx context.Context, services map[string]routes.Service, clientFor ClientFor, log *slog.Logger, startup bool) {
-	next := map[string]ServiceCatalog{}
-	fetch := func(ctx context.Context, name string, s routes.Service) (transient bool) {
+	c.discoverPass(ctx, services, clientFor, false, log, startup)
+}
+
+func (c *Catalog) discoverPass(ctx context.Context, services map[string]routes.Service, clientFor ClientFor, closeClient bool, log *slog.Logger, startup bool) {
+	if ctx.Err() != nil {
+		return
+	}
+	if log == nil {
+		log = slog.Default()
+	}
+	names := slices.Sorted(maps.Keys(services))
+	next := make(map[string]ServiceCatalog, len(names))
+	nextUpdated := make(map[string]time.Time, len(names))
+	nextQuarantined := make(map[string][]Quarantine, len(names))
+	nextStateful := make(map[string]bool, len(names))
+	failed := make(map[string]fetchOutcome, len(names))
+
+	fetchOne := func(batchCtx context.Context, name string, s routes.Service) fetchOutcome {
 		client := clientFor(name, s)
-		defer client.CloseIdleConnections()
-		readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		if closeClient {
+			defer client.CloseIdleConnections()
+		}
+		readCtx, cancel := context.WithTimeout(batchCtx, 10*time.Second)
 		defer cancel()
-		sc, err := sdkcatalog.ReadServiceWithWarn(readCtx, client, sdkcatalog.Endpoint{Address: s.Address, OpenAPI: s.OpenAPI, MCP: s.MCP}, func(operation string) {
-			log.Warn("retry disabled", "event", "invalid_retry", "component", "catalog", "target", name, "operation", operation)
+		var invalid []string
+		sc, quarantined, stateful, err := ReadServiceRuntime(readCtx, client, Endpoint{Address: s.Address, OpenAPI: s.OpenAPI, MCP: s.MCP}, s.Anonymous, func(operation string) {
+			invalid = append(invalid, operation)
 		})
 		if err != nil {
 			reason, again := discoveryFailure(err)
-			log.Warn("catalog unavailable", "event", "catalog_unavailable", "component", "catalog", "target", name, "reason", reason)
-			return again
+			return fetchOutcome{invalidRetries: invalid, failReason: reason, transient: again, stateful: stateful, attempted: true}
 		}
-		next[name] = sc
-		return false
+		return fetchOutcome{catalog: sc, quarantined: quarantined, stateful: stateful, invalidRetries: invalid, attempted: true, ok: true}
 	}
 
-	var pending []string
-	for name, s := range services {
+	runBatch := func(batchCtx context.Context, targets []string, collectPending bool) (pending []string) {
+		outcomes := make([]fetchOutcome, len(targets))
+		if len(targets) > 0 && batchCtx.Err() == nil {
+			workers := min(discoveryConcurrency, len(targets))
+			var cursor atomic.Int64
+			var wg sync.WaitGroup
+			for range workers {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for {
+						if batchCtx.Err() != nil {
+							return
+						}
+						i := int(cursor.Add(1) - 1)
+						if i >= len(targets) || batchCtx.Err() != nil {
+							return
+						}
+						name := targets[i]
+						outcomes[i] = fetchOne(batchCtx, name, services[name])
+					}
+				}()
+			}
+			wg.Wait()
+		}
 		if ctx.Err() != nil {
-			return
+			return nil
 		}
-		if fetch(ctx, name, s) && startup {
-			pending = append(pending, name)
+		now := c.clock()
+		for i, name := range targets {
+			out := outcomes[i]
+			if !out.attempted {
+				continue
+			}
+			for _, op := range out.invalidRetries {
+				log.Warn("retry disabled", "event", "invalid_retry", "component", "catalog", "target", name, "operation", op)
+			}
+			if !out.ok {
+				failed[name] = out
+				if collectPending && out.transient {
+					pending = append(pending, name)
+				}
+				continue
+			}
+			delete(failed, name)
+			next[name] = out.catalog
+			nextUpdated[name] = now
+			nextQuarantined[name] = out.quarantined
+			nextStateful[name] = out.stateful
 		}
+		return pending
+	}
+
+	pending := runBatch(ctx, names, startup)
+	if ctx.Err() != nil {
+		return
 	}
 	// A new pod can start before its DNS or service networking is ready.
 	// Give just those targets one more metadata pass with a shared time limit.
 	if len(pending) > 0 {
 		grace, cancel := context.WithTimeout(ctx, 3*time.Second)
-		defer cancel()
+		timer := time.NewTimer(time.Second)
 		select {
 		case <-grace.Done():
-		case <-time.After(time.Second):
-			for _, name := range pending {
-				if grace.Err() != nil {
-					break
-				}
-				fetch(grace, name, services[name])
-			}
+			timer.Stop()
+		case <-timer.C:
+			runBatch(grace, pending, false)
+		}
+		cancel()
+		if ctx.Err() != nil {
+			return
 		}
 	}
-	var available []string
+
+	type failureLog struct {
+		target   string
+		reason   string
+		retained bool
+	}
+	type quarantineLog struct {
+		target    string
+		operation string
+		reason    string
+	}
+	var (
+		available       []string
+		failures        []failureLog
+		newQuarantines  []quarantineLog
+		newlyStateful   []string
+		quarantineCount = make(map[string]int, len(names))
+		statefulReport  = make(map[string]bool, len(names))
+	)
+
 	c.mu.Lock()
-	for name := range next {
-		if _, exists := c.services[name]; !exists || c.sources[name] != services[name] {
-			available = append(available, name)
+	now := c.clock()
+	ttl := c.staleTTL()
+	metrics := c.metrics
+	nextFingerprints := make(map[string][32]byte, len(names))
+	nextQState := make(map[string]map[string]string, len(names))
+	nextStatefulState := make(map[string]bool, len(names))
+	nextStaleUntil := make(map[string]time.Time)
+
+	for _, name := range names {
+		if sc, ok := next[name]; ok {
+			if _, exists := c.services[name]; !exists || c.sources[name] != services[name] {
+				available = append(available, name)
+			}
+			nextFingerprints[name] = serviceFingerprint(services[name], sc)
+			prevQ := c.quarantined[name]
+			curQ := make(map[string]string, len(nextQuarantined[name]))
+			for _, q := range nextQuarantined[name] {
+				curQ[q.Operation] = q.Reason
+				if prevQ[q.Operation] != q.Reason {
+					newQuarantines = append(newQuarantines, quarantineLog{target: name, operation: q.Operation, reason: q.Reason})
+				}
+			}
+			nextQState[name] = curQ
+			quarantineCount[name] = len(curQ)
+
+			isStateful := nextStateful[name]
+			nextStatefulState[name] = isStateful
+			statefulReport[name] = isStateful
+			if isStateful && !c.stateful[name] {
+				newlyStateful = append(newlyStateful, name)
+			}
+			continue
+		}
+		out, hadFailure := failed[name]
+		if !hadFailure {
+			continue
+		}
+		retained := false
+		if !startup && out.transient {
+			if prev, exists := c.services[name]; exists && c.sources[name] == services[name] {
+				if ts, hasTS := c.updated[name]; hasTS && now.Sub(ts) < ttl {
+					next[name] = prev
+					nextUpdated[name] = ts
+					nextFingerprints[name] = c.fingerprints[name]
+					if prevQ := c.quarantined[name]; prevQ != nil {
+						nextQState[name] = prevQ
+						quarantineCount[name] = len(prevQ)
+					}
+					nextStatefulState[name] = c.stateful[name]
+					statefulReport[name] = c.stateful[name]
+					nextStaleUntil[name] = ts.Add(ttl)
+					retained = true
+				}
+			}
+		}
+		if !retained {
+			quarantineCount[name] = 0
+			statefulReport[name] = false
+		}
+		failures = append(failures, failureLog{target: name, reason: out.failReason, retained: retained})
+	}
+
+	changed := len(nextFingerprints) != len(c.fingerprints)
+	if !changed {
+		for name, fp := range nextFingerprints {
+			if prevFP, ok := c.fingerprints[name]; !ok || prevFP != fp {
+				changed = true
+				break
+			}
 		}
 	}
 	c.services = next
 	c.sources = maps.Clone(services)
+	c.updated = nextUpdated
+	c.staleUntil = nextStaleUntil
+	c.nextExpiry = computeNextExpiry(nextStaleUntil)
+	c.fingerprints = nextFingerprints
+	c.quarantined = nextQState
+	c.stateful = nextStatefulState
+	if changed || c.gen == 0 {
+		c.gen++
+	}
 	c.mu.Unlock()
+
+	if metrics != nil {
+		for name, count := range quarantineCount {
+			metrics.SetCatalogQuarantined(name, count)
+		}
+		for name, st := range statefulReport {
+			metrics.SetMCPUpstreamStateful(name, st)
+		}
+	}
+	for _, f := range failures {
+		log.Warn("catalog unavailable", "event", "catalog_unavailable", "component", "catalog", "target", f.target, "reason", f.reason, "retained", f.retained)
+	}
+	for _, q := range newQuarantines {
+		log.Warn("operation quarantined", "event", "operation_quarantined", "component", "catalog", "target", q.target, "operation", q.operation, "reason", q.reason)
+	}
+	for _, name := range newlyStateful {
+		log.Warn("stateful upstream MCP session", "event", "mcp_upstream_stateful", "component", "catalog", "target", name)
+	}
 	for _, name := range available {
 		log.Info("catalog available", "event", "catalog_loaded", "component", "catalog", "target", name)
 	}
@@ -165,11 +486,11 @@ func (c *Catalog) discover(ctx context.Context, services map[string]routes.Servi
 // Start finishes the initial discovery pass before the Gateway announces
 // readiness. A missing target does not keep healthy services offline.
 func (c *Catalog) Start(ctx context.Context, g *routes.Gateway, clientFor ClientFor, interval time.Duration, log *slog.Logger) {
-	c.discover(ctx, g.Services(), clientFor, log, true)
-	go c.watch(ctx, g, clientFor, interval, log)
+	c.discoverPass(ctx, g.Services(), clientFor, false, log, true)
+	go c.watch(ctx, g, clientFor, false, interval, log)
 }
 
-func (c *Catalog) watch(ctx context.Context, g *routes.Gateway, clientFor ClientFor, interval time.Duration, log *slog.Logger) {
+func (c *Catalog) watch(ctx context.Context, g *routes.Gateway, clientFor ClientFor, closeClient bool, interval time.Duration, log *slog.Logger) {
 	if interval <= 0 {
 		interval = time.Minute
 	}
@@ -180,23 +501,15 @@ func (c *Catalog) watch(ctx context.Context, g *routes.Gateway, clientFor Client
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			c.Refresh(ctx, g.Services(), clientFor, log)
+			c.discoverPass(ctx, g.Services(), clientFor, closeClient, log, false)
 		}
 	}
-}
-
-func (c *Catalog) Run(ctx context.Context, g *routes.Gateway, id *mtls.Manager, interval time.Duration) {
-	clientFor := func(_ string, s routes.Service) *http.Client {
-		return &http.Client{Transport: id.Transport(s.Address), Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	}
-	c.discover(ctx, g.Services(), clientFor, slog.Default(), true)
-	c.watch(ctx, g, clientFor, interval, slog.Default())
 }
 
 // RetryFor is consulted only after the Gateway has authorized the REST route.
 // Missing or inconsistent metadata cannot enable retries.
 func (c *Catalog) RetryFor(service string, route routes.Route) retry.Policy {
-	c.mu.RLock()
+	c.rlockFresh()
 	defer c.mu.RUnlock()
 	op, ok := c.services[service].Operations[route.Method+" "+route.Path]
 	if !ok || op.Permission != route.Permission || route.Tool != "" && op.ID != route.Tool || !op.Retry.Valid(route.Method) {

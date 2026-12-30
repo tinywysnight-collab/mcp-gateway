@@ -1,0 +1,14 @@
+listen: ":8443"
+healthListen: ":8081"
+permissions: /etc/permissions/permissions.yaml
+tls:
+  cert: /etc/mtls/tls.crt
+  key: /etc/mtls/tls.key
+  ca: /etc/mtls/ca.crt
+  dns: mcp-notes.business.svc.cluster.local
+  companyDNS: mcp-notes.internal.company.com
+issuer: https://gateway.example.com/internal
+audience: mcp-notes-api
+verify:
+  publicKey: /etc/jwt/internal.pem
+  kid: internal-1

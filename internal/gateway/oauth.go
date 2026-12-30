@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"html/template"
 	"io"
@@ -11,7 +13,7 @@ import (
 
 	"example.com/mcp-gateway/internal/auth"
 	"example.com/mcp-gateway/internal/retry"
-	"example.com/mcp-gateway/sdk/telemetry"
+	"example.com/mcp-gateway/internal/telemetry"
 )
 
 func writeOAuthJSON(w http.ResponseWriter, status int, body any) {
@@ -49,9 +51,9 @@ const groupMeta = resourceMeta + "/mcp/{group}"
 const serverMeta = "/.well-known/oauth-authorization-server"
 
 var oauthOperations = []oauthOperation{
-	{"GET", resourceMeta, "resourceMetadata", "oauth.metadata.read", retry.Default("GET"), (*Gateway).metadata},
-	{"GET", groupMeta, "groupMetadata", "oauth.metadata.read", retry.Default("GET"), (*Gateway).metadata},
-	{"GET", serverMeta, "authorizationMetadata", "oauth.metadata.read", retry.Default("GET"), (*Gateway).metadata},
+	{"GET", resourceMeta, "resourceMetadata", "oauth.metadata.read", retry.IdempotentGET(3), (*Gateway).metadata},
+	{"GET", groupMeta, "groupMetadata", "oauth.metadata.read", retry.IdempotentGET(3), (*Gateway).metadata},
+	{"GET", serverMeta, "authorizationMetadata", "oauth.metadata.read", retry.IdempotentGET(3), (*Gateway).metadata},
 	{"POST", "/oauth/register", "register", "oauth.client.register", retry.Policy{}, (*Gateway).register},
 	{"GET", "/oauth/authorize", "authorize", "oauth.authorize", retry.Policy{}, (*Gateway).authorize},
 	{"POST", "/oauth/authorize", "consent", "oauth.consent", retry.Policy{}, (*Gateway).consent},
@@ -148,8 +150,16 @@ func (g *Gateway) register(w http.ResponseWriter, r *http.Request, a *telemetry.
 	writeOAuthJSON(w, 201, res)
 }
 
-const consentCookie = "__Host-mcp-consent"
-const stateCookie = "__Host-mcp-state"
+const consentCookiePrefix = "__Host-mcp-consent-"
+const stateCookiePrefix = "__Host-mcp-state-"
+
+func flowCookieName(prefix, token string) (string, bool) {
+	if strings.TrimSpace(token) == "" {
+		return "", false
+	}
+	sum := sha256.Sum256([]byte(token))
+	return prefix + hex.EncodeToString(sum[:8]), true
+}
 
 func setFlowCookie(w http.ResponseWriter, name, value string) {
 	age := 300
@@ -212,7 +222,8 @@ func (g *Gateway) authorize(w http.ResponseWriter, r *http.Request, a *telemetry
 			writeOAuthError(w, a, 400, err.Error())
 			return
 		}
-		setFlowCookie(w, stateCookie, state)
+		cookieName, _ := flowCookieName(stateCookiePrefix, state)
+		setFlowCookie(w, cookieName, state)
 		a.Decision = "allow"
 		w.Header().Set("Location", target)
 		w.WriteHeader(http.StatusFound)
@@ -224,7 +235,8 @@ func (g *Gateway) authorize(w http.ResponseWriter, r *http.Request, a *telemetry
 		return
 	}
 	a.Decision = "allow"
-	setFlowCookie(w, consentCookie, c.Nonce)
+	cookieName, _ := flowCookieName(consentCookiePrefix, c.Ticket)
+	setFlowCookie(w, cookieName, c.Nonce)
 	// A no-referrer policy makes browsers send Origin: null on form POST.
 	// Keep the origin check without leaking the authorization query.
 	w.Header().Set("Referrer-Policy", "strict-origin")
@@ -235,24 +247,35 @@ func (g *Gateway) authorize(w http.ResponseWriter, r *http.Request, a *telemetry
 
 func (g *Gateway) consent(w http.ResponseWriter, r *http.Request, a *telemetry.Access) {
 	form, ok := params(w, r)
-	cookie, err := r.Cookie(consentCookie)
-	if !ok || err != nil || r.Header.Get("Origin") != g.oauth.IssuerURL() {
+	if !ok || r.Header.Get("Origin") != g.oauth.IssuerURL() {
 		writeOAuthError(w, a, 400, "invalid_request")
 		return
 	}
-	setFlowCookie(w, consentCookie, "")
+	ticket := form.Get("ticket")
+	cookieName, ok := flowCookieName(consentCookiePrefix, ticket)
+	if !ok {
+		writeOAuthError(w, a, 400, "invalid_request")
+		return
+	}
+	cookie, err := r.Cookie(cookieName)
+	if err != nil {
+		writeOAuthError(w, a, 400, "invalid_request")
+		return
+	}
+	setFlowCookie(w, cookieName, "")
 	decision := form.Get("decision")
 	if decision != "allow" && decision != "deny" {
 		writeOAuthError(w, a, 400, "invalid_request")
 		return
 	}
-	target, state, err := g.oauth.Decide(form.Get("ticket"), cookie.Value, decision == "allow")
+	target, state, err := g.oauth.Decide(ticket, cookie.Value, decision == "allow")
 	if err != nil {
 		writeOAuthError(w, a, 400, err.Error())
 		return
 	}
 	if decision == "allow" {
-		setFlowCookie(w, stateCookie, state)
+		stateName, _ := flowCookieName(stateCookiePrefix, state)
+		setFlowCookie(w, stateName, state)
 		a.Decision = "allow"
 	} else {
 		a.Decision, a.Reason = "deny", "access_denied"
@@ -263,17 +286,26 @@ func (g *Gateway) consent(w http.ResponseWriter, r *http.Request, a *telemetry.A
 
 func (g *Gateway) callback(w http.ResponseWriter, r *http.Request, a *telemetry.Access) {
 	q, ok := params(w, r)
-	cookie, err := r.Cookie(stateCookie)
-	if !ok || err != nil {
+	if !ok {
 		writeOAuthError(w, a, 400, "invalid_state")
 		return
 	}
+	cookieName, ok := flowCookieName(stateCookiePrefix, q.Get("state"))
+	if !ok {
+		writeOAuthError(w, a, 400, "invalid_state")
+		return
+	}
+	cookie, err := r.Cookie(cookieName)
+	if err != nil {
+		writeOAuthError(w, a, 400, "invalid_state")
+		return
+	}
+	setFlowCookie(w, cookieName, "")
 	target, err := g.oauth.Callback(q, cookie.Value)
 	if err != nil {
 		writeOAuthError(w, a, 400, err.Error())
 		return
 	}
-	setFlowCookie(w, stateCookie, "")
 	a.Decision = "allow"
 	if q.Get("error") != "" || q.Get("code") == "" {
 		a.Decision, a.Reason = "deny", "access_denied"

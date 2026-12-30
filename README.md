@@ -1,24 +1,38 @@
 # MCP Gateway 内部参考实现
 
-仓库提供三个可独立运行的 Go 程序。Gateway 负责登录、鉴权、目录发现和转发，Orders 与 Support 分别提供订单和工单的 REST、MCP 接口。模块名、域名、命名空间、角色和 Secret 路径均为示例。
+仓库提供五个可独立运行的 Go 程序。Gateway 负责登录、鉴权、目录发现和转发；四个零 SDK 单协议示例服务（`demos/mcp-notes`、`demos/mcp-projects`、`demos/rest-profile`、`demos/rest-reports`）分别演示纯 MCP HTTP 与纯 REST API 的独立接入（零引用 Gateway 内部代码，使用官方 OpenTelemetry 生成子 Span）。模块名、域名、命名空间、角色和 Secret 路径均为示例。
 
-先看 [首版规格](SPEC.md) 和 [Roadmap](ROADMAP.md)。Phase 1 包含重试和单行 JSON 结构化日志。限流在 Phase 2。
+先看 [首版规格](SPEC.md) 和 [Roadmap](ROADMAP.md)。Phase 1 包含重试、单行 JSON 结构化日志与官方 OpenTelemetry 链路追踪。限流在 Phase 2。
 
 ## 快速验证
 
-在仓库根目录使用 Go 1.25 或更高版本。以下测试会生成临时证书和两份随机口令，在本地启动三个进程，分别验证本地登录和使用测试签发方的 Entra 模式。测试无需访问真实租户、Prometheus 或 Kubernetes。
+在仓库根目录使用 Go 1.26 或更高版本（推荐 `toolchain go1.27.5`）。以下测试会生成临时证书和两份随机口令，在本地启动五个进程，分别验证本地登录和使用测试签发方的 Entra 模式。测试无需访问真实租户、Prometheus 或 Kubernetes。
 
 ```sh
-go test -count=1 -v ./demos/integration
+go test -race -count=1 -v ./e2e
 go test -race -count=1 ./...
 ```
 
+## 仓库目录结构
+
+| 目录 | 职责说明 |
+| --- | --- |
+| `cmd/` | 生产与工具入口：`cmd/gateway`（Gateway 主程序）、`cmd/demo-init`（本地证书/密钥/示例配置初始化）、`cmd/loadtest`（REST/MCP 压测工具）。 |
+| `internal/` | Gateway 自身私有实现（路由、目录发现、认证/OAuth、转发、策略、热更新、遥测与 mTLS），不对外暴露给业务仓库。 |
+| `pkg/gwauth/` | 面向 Go 业务服务的零内部依赖轻量中间件/装饰器：`gwauth.go`（纯 REST 仅需拷这 1 个文件）与 `mcp.go`（挂在官方 `go-sdk/mcp` 上）。 |
+| `demos/` | 4 个纯业务代码开发模板（不含任何 JWT 解析、OTel Trace 或 `permissions.yaml` 样板代码）：纯 MCP（`mcp-notes`、`mcp-projects`）与纯 REST（`rest-profile`、`rest-reports`）。 |
+| `e2e/` | 多进程端到端集成测试：真正编译并拉起 Gateway + 4 个服务进程，校验 local/Entra 双模式、mTLS、热更新、子 Span 关联、E11 故障摘除与 MCP Apps。 |
+| `review/` | 默认示例配置模板（`routes.yaml`、`permissions.yaml`、`users.example.yaml` 与登录/OAuth OpenAPI 契约）。 |
+| `deploy/` | 容器镜像构建（`Dockerfile`）、统一 Helm Chart（`deploy/helm/mcp-gateway/`）与 Kustomize/Minikube/EKS 清单。 |
+| `docs/` | 中英文双语 HTML 项目文档（入口见 [docs/index.html](docs/index.html)）。 |
+| `openspec/` | OpenSpec 正式规格与变更记录（纯英文 Markdown）。 |
+
 - [文档总索引（中英双语 HTML）](docs/index.html)
-- [手动启动与登录](docs/Local-Demo.html)包含两个 MCP 地址、分页调用、订单归属验证和三个独立的指标抓取示例。
+- [手动启动与登录](docs/Local-Demo.html)包含三个 MCP 分组地址、分页调用、两个 REST API、子 Span 日志关联和 Gateway 指标抓取示例。
 - [Minikube 双入口与 Entra 登录](docs/Minikube-OAuth.html)包含两张入口证书、独立控制器、真实租户配置、A2UI 接入和本地回滚。
-- [Kubernetes 中文部署手册](deploy/kubernetes/v1/README.zh-CN.md)包含两种认证模式、ServiceMonitor、Collector、Tempo 写入 S3 和恢复验证。另有[中文版 PDF](output/pdf/mcp-gateway-v1-deployment-zh-CN.pdf) 和[英文版](deploy/kubernetes/v1/README.md)。
+- [Kubernetes 中文部署手册](deploy/kubernetes/v1/README.zh-CN.md)包含两种认证模式、ServiceMonitor、Collector、Tempo 写入 S3 和恢复验证；另有[英文部署手册](deploy/kubernetes/v1/README.md)。
 - [验收记录](docs/Verification.html)区分本地测试、隔离集群测试和真实 Entra 租户验收。
-- [后端服务接入规范](docs/Service-Onboarding.html)提供语言无关的 mTLS、元数据与 Kubernetes 接入需求。
+- [后端服务接入规范](docs/Service-Onboarding.html)提供语言无关的无 SDK 线协议规范（含 Go / Java 验签与 OpenTelemetry 子 Span 示例）、mTLS、元数据与 Kubernetes 接入需求。
 
 ## 首版认证方式
 
@@ -26,30 +40,29 @@ go test -race -count=1 ./...
 
 | 启动参数 | 用户如何登录 | Gateway 如何确定角色 |
 | --- | --- | --- |
-| `--auth-mode=local` | 通过 HTTPS 调用 `POST /auth/login`，获取本地令牌。无需 Entra。 | 每次请求按稳定账号 ID 查询 `users.yaml` 中的当前状态与角色。 |
+| `--auth-mode=local` | 仅限开发/演示（需同时设置环境变量 `MCP_GATEWAY_LOCAL_AUTH=development`，Helm 生产 `eks` 平台拒绝渲染）。通过 HTTPS 调用 `POST /auth/login` 获取本地令牌。 | 每次请求按稳定账号 ID 查询 `users.yaml` 中的当前状态与角色。 |
 | `--auth-mode=entra` | 通过 Microsoft Entra ID 登录，向 Gateway 提交签发给本 API 的用户访问令牌。 | 验签后，用租户和令牌中的 Active Directory（AD）组值匹配 `permissions.yaml` 的 `entraGroupRoles`。不读取本地账号。 |
 
-两种模式都按本地角色检查权限，再校验路由和工具分组。认证失败不会切换方式。业务服务只接收 Gateway 单独签发、限定操作和资源的内部令牌。
+两种模式都按本地角色检查权限，再校验路由和工具分组。认证失败不会切换方式。业务服务只接收 Gateway 单独签发、最长 60 秒有效的内部 JWT（携带已验证的 `tid`、`sub`、可选 `preferred_username` 与用户权限数组 `permissions`），不含入口令牌、角色名或 AD 组名。
 
 例如，已验证的 `CORP\OrderReaders` 组可映射到 `OrderReader` 角色，再取得 `order.read` 权限。组值必须与令牌一致。首版假设令牌包含组信息。缺失或超限时先拒绝依赖这些组的访问，后续再接 AD 补查。明确的空列表不触发查询。详见 [认证与映射示例](SPEC.md#1-select-one-authentication-mode)。
 
 ## 配置和开发规则
 
 - `AGENTS.md` 规定每个业务方法如何声明权限、怎样单独验证。
-- `review/` 提供首版本地演示配置，Entra 映射扩展示例见 `SPEC.md`。`deploy/gateway/routes.yaml` 是已有模块的订单流程示例，指定可发现的服务地址和允许公开的路由。Order 同时提供 REST 和 MCP。Inventory 和 Logistics 只提供给内部调用。
-- `deploy/gateway/permissions.yaml` 定义角色权限和服务间授权。Gateway 根据所选模式解析本地角色。接收服务按直连客户端证书上的 DNS SAN 和当前操作检查规则。
+- `review/` 提供首版五进程本地演示配置，Entra 映射扩展示例见 `SPEC.md`。`deploy/gateway/routes.yaml` 与 `deploy/gateway/permissions.yaml` 是独立保留的多跳订单流程评审夹具（供 `SPEC.md` 与 `internal/routes` 单测校验），实际五进程集群部署请统一使用 `deploy/helm/mcp-gateway/` 或 `deploy/kubernetes/v1/`。
 
-`docs/Architecture.html` 包含中英文架构说明与 Mermaid 图。追踪、指标、事件日志和访问审计配置见 `docs/Observability.html`。公共 SDK 计划见 `ROADMAP.md`。
+`docs/Architecture.html` 包含中英文架构说明与 Mermaid 图。追踪、指标、事件日志和访问审计配置见 `docs/Observability.html`。本仓库不对外提供或强绑任何语言 SDK：多语言零依赖接入契约（含 Go / Java Spring Security 验签示例）见 `docs/Service-Onboarding.html`，4 个零依赖单协议开发模板见 `demos/mcp-notes`、`demos/mcp-projects`、`demos/rest-profile`、`demos/rest-reports`。
 
 REST 业务响应见 `docs/API-Responses.html`。MCP 保持官方响应格式。日志以单行 JSON 输出到 stdout。集群部署通过 OpenTelemetry Collector 将追踪发送到 Tempo，Tempo 把数据块写入 Amazon S3。Grafana 通过 Tempo 查询，见[追踪部署示例](deploy/kubernetes/v1/README.md#trace-storage-and-collection)。
 
 ## Prometheus 监控
 
-Gateway 和各业务服务在进程内使用 `prometheus/client_golang` 和 `promhttp`，通过独立内网端口提供 `GET /metrics`。Prometheus 主动拉取各副本的请求量、耗时、拒绝、错误和 Gateway 重试次数。应用无需配置 Prometheus 地址，也无需部署独立 Exporter。
+Gateway 在进程内使用 `prometheus/client_golang` 和 `promhttp`，通过独立内网端口提供 `GET /metrics`。Prometheus 主动拉取各副本的请求量、耗时、拒绝、错误和 Gateway 重试次数。应用无需配置 Prometheus 地址，也无需部署独立 Exporter。接入的业务服务可按各自语言栈自行暴露指标，不强绑 Gateway 包。
 
-- 集群使用 Prometheus Operator。每个工作负载使用一个 ServiceMonitor，按 Service 标签和名为 `metrics` 的端口发现各副本。示例使用 9090 端口。
+- 集群可选接入 Prometheus Operator：Gateway 使用单个 ServiceMonitor，按 Service 标签和名为 `metrics` 的端口（9090）发现各就绪副本。若集群未部署 Prometheus Operator，Gateway 也不会报错（Helm 传入 `--set monitoring.serviceMonitors.enabled=false --set monitoring.grafanaDashboard.enabled=false` 即可）。
 - 监控端口仅允许 Prometheus 访问。使用双向 TLS（mTLS）认证，逐次检查 `metrics.read`。业务入口不暴露指标。示例配置与验收见[监控指南](docs/Observability.html#kubernetes-discovery)。
-- 只有追踪数据经 OTLP 发送到 OpenTelemetry Collector。未设置追踪端点时仍生成 trace ID、访问日志和本地指标。首版三个 ServiceMonitor 见 [monitors.yaml](deploy/kubernetes/v1/base/monitors.yaml)。
+- 只有追踪数据经 OTLP 发送到 OpenTelemetry Collector。未设置追踪端点时仍生成真实 `trace_id` / 子 `span_id`、访问日志和本地指标。首版 ServiceMonitor 见 [monitors.yaml](deploy/kubernetes/v1/base/monitors.yaml)。
 
 ## 自动发现
 
@@ -81,67 +94,24 @@ paths:
 
 ## MCP 工具分组
 
-在 `routes.yaml` 的 `toolGroups` 中配置组和工具名。示例把 `get_order` 放进 orders 和 support 两组，`list_orders` 只放进 orders。客户端分别连接 `/mcp/orders` 或 `/mcp/support`。适配器根据请求路径取组名，通过 `g.ListTools(group, roles)` 筛选工具定义，再按 MCP 格式返回。每次 `tools/call` 都要用 `g.Tool` 再查分组和角色，分组本身不授予权限。示例提供筛选与授权逻辑，实际对外 MCP 端点由宿主应用接入。
+在 `routes.yaml` 的 `toolGroups` 中配置组和工具名。示例配置 `notes`（`get_note`、`list_notes`）、`projects`（`get_project`、`list_projects`）与聚合分组 `workspace`（合并两个 MCP 服务的四个工具）。客户端分别连接 `/mcp/notes`、`/mcp/projects` 或 `/mcp/workspace`。Gateway 根据请求路径取组名并按当前用户权限筛选工具，每次 `tools/call` 均重新校验分组和角色，分组本身不授予权限。
 
-## 重试
+## 重试与上游韧性
 
-REST GET 默认最多重试 3 次，首次调用不计入。注册时可用 `RESTWithRetry` 减少次数或关闭重试。其他 HTTP 方法与 MCP 工具不重试。OpenAPI 和工具列表要公开完整策略。API 接收方本地测试会对比文档和真实注册值。调用示例见 `docs/Observability.html`。
+所有操作（包括 REST GET 与 MCP 工具）默认不重试（`allowed: false, maxRetries: 0`），防止误伤非幂等后端。仅严格幂等的无 Body REST GET 可在 OpenAPI `x-retry` 中显式开启重试（`allowed: true`，`maxRetries` 1–3），且只在请求字节发出前的连接失败或 HTTP 502/503 时按全抖动退避、单目标重试预算与 `Retry-After` 重试；绝不重试读超时、HTTP 504、发出后断连或任何 4xx（含 429）。Gateway 同时提供按目标熔断器、全局与单目标并发过载保护、`/healthz` 与 `/readyz` 探针及 SIGTERM 优雅摘流。详见 `docs/Architecture.html` 与 `docs/Observability.html`。
 
-## 模块接入
+## 业务服务接入（线协议优先 + Go 两文件薄中间件）
 
-需要 Go 1.25 或更新版本。运行 `go test -race ./...`。接入现有项目时替换 go.mod 和内部导入路径中的 `example.com/mcp-gateway`。下面是宿主进程的初始化片段，各 New 调用失败时应停止启动。
+Gateway 自身全部内部包位于 `internal/`，不强绑任何重型框架 SDK。多语言业务服务（Go / Java / Python / Node.js）统一按 [后端服务接入规范](docs/Service-Onboarding.html) 实现线协议（mTLS、`permissions.yaml` 规则、标准 JOSE 内部 JWT `permissions` 验签、OpenTelemetry 子 Span 追踪、OpenAPI / MCP 元数据与本地 `TestPermissionMetadata`）。
 
-```go
-// Gateway
-monitor, err := telemetry.New(ctx, "gateway", nil)
-if err != nil { return err }
-slog.SetDefault(monitor.Events())
-p, err := policy.New("/etc/permissions/permissions.yaml", "gateway")
-if err != nil { return err }
-g, err := routes.New("/etc/routes/routes.yaml", p)
-if err != nil { return err }
-go p.Watch(ctx, nil)
-go g.Watch(ctx, nil)
-var directory catalog.Catalog
-go directory.Run(ctx, g, gatewayTLS, time.Minute)
-```
+针对 Go 服务，仓库提供**零 Gateway 内部依赖的两文件轻量中间件/装饰器** [`pkg/gwauth/`](pkg/gwauth/)（既可直接拷贝 1–2 个文件到业务仓库，也可直接作为薄 SDK 引入，不接管 `main()` 或 Web 框架）：
 
-使用 `directory.ForService("order")` 查看目录。传给 `g.HTTP(request, roles, &access)` 或 `g.Tool(group, name, roles, &access)` 的角色来自当前本地账号或已验证的 Entra 组映射。不得直接信任客户端提供的角色或将令牌的 `roles` 当成本地角色。匹配失败即拒绝。转发时使用返回的目标地址和 `gatewayTLS.Transport(route.Target)`。Gateway 向业务服务发送受当前用户权限和订单范围限制的短期内部令牌。
-
-```go
-// Order
-monitor, err := telemetry.New(ctx, "order", nil)
-if err != nil { return err }
-slog.SetDefault(monitor.Events())
-id, err := mtls.New(mtls.Files{
-    Certificate: "/etc/mtls/tls.crt", PrivateKey: "/etc/mtls/tls.key",
-    TrustBundle: "/etc/mtls/ca.crt",
-}, "order.internal.company.com", "order.business.svc.cluster.local")
-if err != nil { return err }
-rules, err := policy.New("/etc/permissions/permissions.yaml", "order")
-if err != nil { return err }
-keys, err := jwtkeys.New(ctx, jwtkeys.Config{
-    File: "/etc/jwt/public.pem", PEMKeyID: "gateway-v1",
-    Issuer: "https://gateway.internal.company.com",
-    Audience: "order-fulfillment-api", Algorithm: "RS256",
-})
-if err != nil { return err }
-go id.Watch(ctx, 30*time.Second, nil)
-go rules.Watch(ctx, nil)
-go keys.Watch(ctx, nil)
-server.TLSConfig = id.ServerTLS(rules.Admit)
-```
-
-- 使用 `rules.Check(r.TLS, action)` 检查每次请求，包括复用连接的请求。返回规则版本和是否放行。动作名由服务端注册。将请求的已验证身份传给 `catalog.NewBindings` 的鉴权函数。元数据测试须用生产注册入口。
-- 使用 `keys.Verify(rawJWT)` 校验签名、签发者、受众和过期时间。验签后检查用户、授权动作和资源范围。示例中 Order、Inventory、Logistics 属于同一受众，传递同一枚令牌。本地用户用 `local` 和账号 ID，Entra 用户用租户 ID 和用户对象 ID。用户名仅作展示。库存快照有专用任务证书和独立接口。
-- JWT 公钥首发从文件加载。切换为 HTTPS 时删除 File，设置 HTTPSURL，例如 `https://gateway.internal.company.com/keys`。两种来源都接受单个 PEM 公钥或 JWKS。单个 PEM 的 PEMKeyID 要与令牌 kid 匹配。HTTPS 默认每 5 分钟刷新。连续 30 分钟未成功加载公钥时拒绝验签。
-- 每个服务和独立任务各有自己的证书和私钥。示例证书要求企业 DNS 和 Kubernetes DNS 两个 SAN，以及 clientAuth 和 serverAuth。mTLS 示例使用 HTTP/1.1。证书更新作用于新连接。Gateway 使用独立的本地签名密钥和内部签名密钥。业务服务只需要内部验签公钥。签名私钥更换需要滚动重启。
+- **纯 REST 服务**：仅需 `pkg/gwauth/gwauth.go`（1 个文件，零 MCP 依赖），提供 `guard.Require(...)` 通用 `http.Handler` 装饰器、`NewRESTRegistry` 单源 OpenAPI 注册、JWT/权限文件热更新与 OTel 子 Span。示例见 `demos/rest-profile`、`demos/rest-reports`。
+- **纯 MCP 服务**：拷贝 `pkg/gwauth/gwauth.go` + `pkg/gwauth/mcp.go`（2 个文件），直接挂在官方 `github.com/modelcontextprotocol/go-sdk/mcp` 上，通过 `reg.Middleware()` + `reg.AddTool(...)` / `reg.AddResource(...)` 自动完成鉴权、元数据声明与 OTel 子 Span。示例见 `demos/mcp-notes`、`demos/mcp-projects`。
 
 ## 在 EKS 中挂载
 
-首版三进程部署使用 [v1 配置](deploy/kubernetes/v1/README.md)，按认证模式选择 [ExternalSecret 清单](deploy/kubernetes/v1/README.md#mount-list)。下表描述已有 Order、Inventory、Logistics 工作负载的挂载补丁。
-
-`deploy/kubernetes/external-secrets.yaml` 假设已配置名为 `aws-secrets-manager` 的 ClusterSecretStore，AWS Secrets Manager 的每一项保存一个文件的完整文本。根据实际环境调整名称、命名空间、路径和组 ID。`*.patch.yaml` 是合并到已有 Deployment 的 strategic merge patch，容器名要与现有容器一致。
+首版部署推荐使用统一 [Helm Chart](deploy/helm/mcp-gateway/)（支持 AWS ALB Ingress `trustedProxyHops: 1` + `gatewayIngressCIDRs` 及无 Prometheus 模式）或 [Kubernetes v1 清单](deploy/kubernetes/v1/README.md)，按认证模式选择 [ExternalSecret 清单](deploy/kubernetes/v1/README.md#mount-list)。下表描述接入工作负载的标准只读目录挂载（注：`deploy/kubernetes/` 顶层的 `external-secrets.yaml` 与 `*.patch.yaml` 仅作为向已有第三方单容器 Deployment 合并挂载的最小示例片段，并非完整部署清单）：
 
 | 文件 | 来源 | 挂载范围 |
 | --- | --- | --- |

@@ -1,21 +1,29 @@
 # Copy to the managed permissions.yaml. Replace the synthetic names and tenant.
 version: v1
 roles:
-  OrderReader: [order.read]
-  SupportReader: [ticket.read]
+  NotesReader: [note.read]
+  ProjectsReader: [project.read]
+  ProfileReader: [profile.read]
+  ReportsReader: [report.read]
 services:
   gateway:
     - {caller: prometheus.observability.svc.cluster.local, action: metrics.read}
-  order:
+  mcp-notes:
     - {caller: gateway.business.svc.cluster.local, action: catalog.read}
-    - {caller: gateway.business.svc.cluster.local, action: order.read}
-    - {caller: prometheus.observability.svc.cluster.local, action: metrics.read}
-  support:
+    - {caller: gateway.business.svc.cluster.local, action: note.read}
+  mcp-projects:
     - {caller: gateway.business.svc.cluster.local, action: catalog.read}
-    - {caller: gateway.business.svc.cluster.local, action: ticket.read}
-    - {caller: prometheus.observability.svc.cluster.local, action: metrics.read}
+    - {caller: gateway.business.svc.cluster.local, action: project.read}
+  rest-profile:
+    - {caller: gateway.business.svc.cluster.local, action: catalog.read}
+    - {caller: gateway.business.svc.cluster.local, action: profile.read}
+  rest-reports:
+    - {caller: gateway.business.svc.cluster.local, action: catalog.read}
+    - {caller: gateway.business.svc.cluster.local, action: report.read}
 # Optional for local. The Entra Gateway requires the configured tenant here.
 entraGroupRoles:
   "11111111-1111-4111-8111-111111111111":
-    'CORP\OrderReaders': [OrderReader]
-    'CORP\SupportReaders': [SupportReader]
+    'CORP\NotesReaders': [NotesReader]
+    'CORP\ProjectsReaders': [ProjectsReader]
+    'CORP\ProfileReaders': [ProfileReader]
+    'CORP\ReportsReaders': [ReportsReader]

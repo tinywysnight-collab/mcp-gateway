@@ -6,35 +6,35 @@ Give reviewers a repeatable local example with two independent services, two use
 
 ## Requirements
 
-### Requirement: Run three independent processes
-The Gateway, Orders and Support SHALL run as separate processes with separate working directories, certificates and loopback ports for the local demo. Orders SHALL live under `demos/orders/` and Support under `demos/support/`. Demo records and business logic SHALL stay outside the Gateway.
+### Requirement: Keep starter demo identities and records separate
+The four starter demos SHALL use synthetic records keyed by verified `(tid, sub)` and different locally generated passwords for Alex and Sam, with only salted hashes in the Gateway account file and no plaintext credentials in source control, manifests, pods, or logs.
 
-#### Scenario: E11 Stop one demo
-- **WHEN** all three processes run and Orders stops
-- **THEN** Support continues to serve permitted ticket requests through the running Gateway
-- **AND** after the failed refresh the support group still lists both ticket tools for Alex without the shared order tool
+#### Scenario: Compare sample users across starter demos
+- **GIVEN** Alex is `local/u-17` with `NotesReader`, `ProjectsReader`, `ProfileReader`, and `ReportsReader` roles and Sam is `local/u-23` with `ProjectsReader`, `ProfileReader`, and `ReportsReader`
+- **WHEN** each user accesses notes, projects, profiles, and reports through the Gateway
+- **THEN** Alex can read only Alex's owned notes (`N-101`), projects (`PRJ-01`), and reports (`ws-eng` / `RPT-101`), while Sam can read only Sam's owned projects (`PRJ-02`) and reports (`ws-ops` / `RPT-202`) and is denied access to `mcp-notes` (`N-202`)
 
-### Requirement: Match the demo interfaces
-Each demo SHALL serve its own OpenAPI document, MCP endpoint and matching REST GET routes. It SHALL use the shared `sdk/` authentication, catalog and telemetry modules for discovery and business calls.
+### Requirement: Provide two standalone MCP HTTP server guides
+The repository SHALL include two zero-SDK MCP-only HTTP servers (`demos/mcp-notes` and `demos/mcp-projects`) wired into Gateway routes, permissions, and demo setup. Each server SHALL import zero Gateway packages, verify mTLS and internal JWT `permissions`, continue W3C traces as OpenTelemetry child spans, and include standalone metadata tests.
 
-#### Scenario: Read the Orders catalog
-- **WHEN** the Gateway reads Orders over mTLS
-- **THEN** it finds `get_order` with string `orderID` and `list_orders` with empty arguments, paired with `GET /orders/{orderID}` and `GET /orders` under `order.read`
+#### Scenario: Aggregate and filter tools across two standalone MCP HTTP servers
+- **WHEN** an authenticated user connects to the Gateway's `notes`, `projects`, and aggregated `workspace` MCP tool groups
+- **THEN** the Gateway discovers each MCP-only server over mTLS, lists only tools permitted for the user's roles, and forwards `tools/call` with generic `resourceParam` validation, W3C `traceparent` propagation, and verified internal JWT claims (`tid`, `sub`, `preferred_username`, and `permissions`)
+- **AND** each MCP server creates a distinct OpenTelemetry server child span under the Gateway trace, logs `trace_id`, `span_id`, and `duration_ms`, hot-reloads `permissions.yaml`, and rejects REST paths with HTTP 404 without running any handler
 
-#### Scenario: Read the Support catalog
-- **WHEN** the Gateway reads Support over mTLS
-- **THEN** it finds `get_ticket` with string `ticketID` and `list_tickets` with empty arguments, paired with `GET /tickets/{ticketID}` and `GET /tickets` under `ticket.read`
+#### Scenario: Verify metadata and user identity on each standalone MCP server
+- **WHEN** local independent metadata tests run for `mcp-notes` and `mcp-projects`
+- **THEN** each server's published `tools/list` matches its registered handlers, permissions, and retry policies in both directions, rejects `catalog.read`-only callers from `tools/call`, rejects expired tokens (zero `exp` leeway) or tokens lacking the tool's permission, and enforces per-user ownership using verified `(tid, sub)`
 
-### Requirement: Keep demo identities and records separate
-The demo SHALL use synthetic data and different locally generated passwords for Alex and Sam. Only salted hashes SHALL enter the Gateway account file. Plaintext credentials SHALL stay out of source control, manifests, service pods and logs.
+### Requirement: Provide two standalone REST API server guides
+The repository SHALL include two zero-SDK REST-only API servers (`demos/rest-profile` and `demos/rest-reports`) wired into Gateway routes, permissions, and demo setup. Each server SHALL import zero Gateway packages, verify mTLS and internal JWT `permissions`, continue traces as OpenTelemetry child spans, follow `docs/API-Responses.html`, output the verified login username, and include standalone metadata tests.
 
-#### Scenario: Compare sample users
-- **GIVEN** Alex is `local/u-17` with both reader roles and Sam is `local/u-23` with only SupportReader
-- **WHEN** each user lists tickets and calls the detail tool on both tickets
-- **THEN** Alex can read only T8 and Sam can read only T9
-- **AND** the sample order owners are Alex for 42 and Sam for 77, with Sam still lacking order permission
+#### Scenario: Return and log verified login username through both REST API servers
+- **WHEN** an authenticated user calls `GET /profile` on `rest-profile` and `GET /reports` or `GET /workspaces/{workspaceID}/reports/{reportID}` on `rest-reports` through the Gateway in local or Entra mode
+- **THEN** both servers extract the verified `preferred_username` claim from the internal JWT, create an OpenTelemetry child span sharing the Gateway `trace_id` with a distinct `span_id`, return verified `username` inside a valid `data` and `meta.traceId` JSON response with matching `X-Trace-Id`, and write `trace_id`, `span_id`, `duration_ms`, and verified `username` to their structured JSON stdout logs
+- **AND** the nested multi-parameter route `GET /workspaces/{workspaceID}/reports/{reportID}` validates `reportID` via `resourceParam: reportID` and succeeds end-to-end, while calling `/mcp` on either REST-only server returns HTTP 404
 
-#### Scenario: Derive deterministic Entra demo records when enabled
-- **WHEN** `autoDemoRecords` is enabled for the configured Entra tenant and an authorized user without a fixed `demoOwners` entry lists and reads records
-- **THEN** Orders derives one stable 18-digit order ID and Support derives one stable `T`-prefixed 18-digit ticket ID from the service name, verified tenant ID and user object ID across restarts and login-name changes
-- **AND** fixed `demoOwners` entries retain priority, while another user cannot list or read that derived record over REST or MCP
+#### Scenario: Forward service-defined Problem Details errors through Gateway passthrough
+- **WHEN** an authorized user requests a nonexistent report from `rest-reports` through the Gateway
+- **THEN** `rest-reports` returns HTTP 404 `application/problem+json` with its own code `REPORT_NOT_FOUND` and safe `detail`, and the Gateway passes that response through unmodified with matching `X-Trace-Id`
+- **AND** independent local metadata tests verify each REST server's published OpenAPI document matches its registered handlers, permissions, and retry policies in both directions

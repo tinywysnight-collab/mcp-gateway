@@ -17,7 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"example.com/mcp-gateway/sdk/refresh"
+	"example.com/mcp-gateway/internal/refresh"
 	"go.yaml.in/yaml/v3"
 	"golang.org/x/crypto/argon2"
 )

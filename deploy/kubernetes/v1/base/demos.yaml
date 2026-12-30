@@ -1,0 +1,319 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mcp-notes
+  namespace: business
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mcp-notes
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mcp-notes
+        app.kubernetes.io/part-of: mcp-gateway
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: mcp-notes
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: mcp-notes
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: mcp-notes
+          image: example.invalid/mcp/mcp-notes:v1
+          args: ["--config=/etc/settings/settings.yaml"]
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          ports:
+            - {name: https, containerPort: 8443}
+            - {name: health, containerPort: 8081}
+          readinessProbe:
+            httpGet: {path: /readyz, port: health, scheme: HTTP}
+            periodSeconds: 3
+            timeoutSeconds: 2
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: {path: /healthz, port: health, scheme: HTTP}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 5
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: settings, mountPath: /etc/settings, readOnly: true}
+            - {name: mtls, mountPath: /etc/mtls, readOnly: true}
+            - {name: jwt, mountPath: /etc/jwt, readOnly: true}
+            - {name: permissions, mountPath: /etc/permissions, readOnly: true}
+      volumes:
+        - name: settings
+          configMap: {name: mcp-notes-settings}
+        - name: mtls
+          projected:
+            defaultMode: 0440
+            sources:
+              - secret: {name: mcp-notes-tls-cert, items: [{key: tls.crt, path: tls.crt}]}
+              - secret: {name: mcp-notes-tls-key, items: [{key: tls.key, path: tls.key}]}
+              - secret: {name: enterprise-ca, items: [{key: ca.crt, path: ca.crt}]}
+        - name: jwt
+          secret: {secretName: internal-jwt-public, defaultMode: 0440}
+        - name: permissions
+          secret: {secretName: gateway-permissions, defaultMode: 0440}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mcp-projects
+  namespace: business
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mcp-projects
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mcp-projects
+        app.kubernetes.io/part-of: mcp-gateway
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: mcp-projects
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: mcp-projects
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: mcp-projects
+          image: example.invalid/mcp/mcp-projects:v1
+          args: ["--config=/etc/settings/settings.yaml"]
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          ports:
+            - {name: https, containerPort: 8443}
+            - {name: health, containerPort: 8081}
+          readinessProbe:
+            httpGet: {path: /readyz, port: health, scheme: HTTP}
+            periodSeconds: 3
+            timeoutSeconds: 2
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: {path: /healthz, port: health, scheme: HTTP}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 5
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: settings, mountPath: /etc/settings, readOnly: true}
+            - {name: mtls, mountPath: /etc/mtls, readOnly: true}
+            - {name: jwt, mountPath: /etc/jwt, readOnly: true}
+            - {name: permissions, mountPath: /etc/permissions, readOnly: true}
+      volumes:
+        - name: settings
+          configMap: {name: mcp-projects-settings}
+        - name: mtls
+          projected:
+            defaultMode: 0440
+            sources:
+              - secret: {name: mcp-projects-tls-cert, items: [{key: tls.crt, path: tls.crt}]}
+              - secret: {name: mcp-projects-tls-key, items: [{key: tls.key, path: tls.key}]}
+              - secret: {name: enterprise-ca, items: [{key: ca.crt, path: ca.crt}]}
+        - name: jwt
+          secret: {secretName: internal-jwt-public, defaultMode: 0440}
+        - name: permissions
+          secret: {secretName: gateway-permissions, defaultMode: 0440}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rest-profile
+  namespace: business
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rest-profile
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: rest-profile
+        app.kubernetes.io/part-of: mcp-gateway
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: rest-profile
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: rest-profile
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: rest-profile
+          image: example.invalid/mcp/rest-profile:v1
+          args: ["--config=/etc/settings/settings.yaml"]
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          ports:
+            - {name: https, containerPort: 8443}
+            - {name: health, containerPort: 8081}
+          readinessProbe:
+            httpGet: {path: /readyz, port: health, scheme: HTTP}
+            periodSeconds: 3
+            timeoutSeconds: 2
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: {path: /healthz, port: health, scheme: HTTP}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 5
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: settings, mountPath: /etc/settings, readOnly: true}
+            - {name: mtls, mountPath: /etc/mtls, readOnly: true}
+            - {name: jwt, mountPath: /etc/jwt, readOnly: true}
+            - {name: permissions, mountPath: /etc/permissions, readOnly: true}
+      volumes:
+        - name: settings
+          configMap: {name: rest-profile-settings}
+        - name: mtls
+          projected:
+            defaultMode: 0440
+            sources:
+              - secret: {name: rest-profile-tls-cert, items: [{key: tls.crt, path: tls.crt}]}
+              - secret: {name: rest-profile-tls-key, items: [{key: tls.key, path: tls.key}]}
+              - secret: {name: enterprise-ca, items: [{key: ca.crt, path: ca.crt}]}
+        - name: jwt
+          secret: {secretName: internal-jwt-public, defaultMode: 0440}
+        - name: permissions
+          secret: {secretName: gateway-permissions, defaultMode: 0440}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rest-reports
+  namespace: business
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rest-reports
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: rest-reports
+        app.kubernetes.io/part-of: mcp-gateway
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: rest-reports
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: rest-reports
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: rest-reports
+          image: example.invalid/mcp/rest-reports:v1
+          args: ["--config=/etc/settings/settings.yaml"]
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          ports:
+            - {name: https, containerPort: 8443}
+            - {name: health, containerPort: 8081}
+          readinessProbe:
+            httpGet: {path: /readyz, port: health, scheme: HTTP}
+            periodSeconds: 3
+            timeoutSeconds: 2
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: {path: /healthz, port: health, scheme: HTTP}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 5
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: settings, mountPath: /etc/settings, readOnly: true}
+            - {name: mtls, mountPath: /etc/mtls, readOnly: true}
+            - {name: jwt, mountPath: /etc/jwt, readOnly: true}
+            - {name: permissions, mountPath: /etc/permissions, readOnly: true}
+      volumes:
+        - name: settings
+          configMap: {name: rest-reports-settings}
+        - name: mtls
+          projected:
+            defaultMode: 0440
+            sources:
+              - secret: {name: rest-reports-tls-cert, items: [{key: tls.crt, path: tls.crt}]}
+              - secret: {name: rest-reports-tls-key, items: [{key: tls.key, path: tls.key}]}
+              - secret: {name: enterprise-ca, items: [{key: ca.crt, path: ca.crt}]}
+        - name: jwt
+          secret: {secretName: internal-jwt-public, defaultMode: 0440}
+        - name: permissions
+          secret: {secretName: gateway-permissions, defaultMode: 0440}

@@ -12,14 +12,15 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"example.com/mcp-gateway/sdk/policy"
-	"example.com/mcp-gateway/sdk/refresh"
-	"example.com/mcp-gateway/sdk/telemetry"
+	"example.com/mcp-gateway/internal/policy"
+	"example.com/mcp-gateway/internal/refresh"
+	"example.com/mcp-gateway/internal/telemetry"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -35,8 +36,7 @@ type Target struct {
 
 type Route struct {
 	Method, Path, Tool, Target, Permission string
-	IncludeLogin                           bool   `yaml:"includeLogin,omitempty"`
-	LoginPrefixedID                        string `yaml:"loginPrefixedID,omitempty"`
+	ResourceParam                          string `yaml:"resourceParam,omitempty"`
 	DescriptionSuffix                      string `yaml:"descriptionSuffix,omitempty"`
 	Service                                string `yaml:"-"`
 }
@@ -48,6 +48,7 @@ type ToolGroupSettings struct {
 }
 
 type table struct {
+	gen           uint64
 	version       string
 	raw           []byte
 	mux           *http.ServeMux
@@ -62,6 +63,7 @@ type Gateway struct {
 	permissions *policy.Store
 	targets     map[string]Target
 	mu          sync.Mutex
+	nextGen     uint64
 	current     atomic.Pointer[table]
 }
 
@@ -104,6 +106,25 @@ func register(m *http.ServeMux, pattern string) (err error) {
 	}()
 	m.Handle(pattern, http.NotFoundHandler())
 	return nil
+}
+
+func validPort(port string) bool {
+	n, err := strconv.ParseUint(port, 10, 16)
+	return err == nil && n > 0
+}
+
+func pathPlaceholders(p string) ([]string, bool) {
+	var out []string
+	for _, part := range strings.Split(p, "/") {
+		if strings.HasPrefix(part, "{") && strings.HasSuffix(part, "}") {
+			name := part[1 : len(part)-1]
+			if name == "" || strings.ContainsAny(name, " /{}\t\n\r") {
+				return nil, false
+			}
+			out = append(out, name)
+		}
+	}
+	return out, true
 }
 
 func (g *Gateway) Reload() (bool, error) {
@@ -160,7 +181,7 @@ func (g *Gateway) Reload() (bool, error) {
 			}
 		}
 		host, port, err := net.SplitHostPort(addr)
-		if name == "" || err != nil || host == "" || port == "" || strings.ContainsAny(addr, "/@?#") {
+		if name == "" || err != nil || host == "" || !validPort(port) || strings.ContainsAny(addr, "/@?#") {
 			return false, errors.New("each service needs a name and host:port")
 		}
 	}
@@ -186,20 +207,42 @@ func (g *Gateway) Reload() (bool, error) {
 			if r.Method == "" || !strings.HasPrefix(r.Path, "/") {
 				return false, errors.New("each REST route needs method and path")
 			}
-			if r.Path == "/auth/login" || r.Path == "/metrics" || r.Path == "/mcp" || strings.HasPrefix(r.Path, "/mcp/") {
+			if svc.OpenAPI == "" {
+				return false, errors.New("REST route requires service openapi path")
+			}
+			if r.Path == "/auth/login" || r.Path == "/metrics" || r.Path == "/healthz" || r.Path == "/readyz" || r.Path == "/mcp" || strings.HasPrefix(r.Path, "/mcp/") {
 				return false, errors.New("invalid or reserved business route")
 			}
 		} else if r.Tool == "" {
 			return false, errors.New("each route needs REST method/path or an MCP tool")
 		}
-		if field := r.LoginPrefixedID; field != "" {
-			if svc.Anonymous || r.Tool == "" || strings.ContainsAny(field, " /{}\t\n\r") ||
-				(strings.Contains(r.Path, "{") && !strings.Contains(r.Path, "{"+field+"}")) {
-				return false, errors.New("loginPrefixedID requires a non-anonymous tool and a matching ID field")
+		if r.Tool != "" && svc.MCP == "" {
+			return false, errors.New("MCP tool route requires service mcp path")
+		}
+		if field := r.ResourceParam; field != "" {
+			if svc.Anonymous || strings.ContainsAny(field, " /{}\t\n\r") {
+				return false, errors.New("resourceParam requires a non-anonymous route and a valid parameter name")
 			}
 		}
-		if r.IncludeLogin && (svc.Anonymous || r.Tool == "") {
-			return false, errors.New("includeLogin requires a non-anonymous tool")
+		if hasREST {
+			params, ok := pathPlaceholders(r.Path)
+			if !ok {
+				return false, errors.New("invalid path placeholder")
+			}
+			switch len(params) {
+			case 0:
+				if r.ResourceParam != "" {
+					return false, errors.New("resourceParam requires a matching path placeholder")
+				}
+			case 1:
+				if r.ResourceParam != "" && r.ResourceParam != params[0] {
+					return false, errors.New("resourceParam must match the REST path placeholder")
+				}
+			default:
+				if r.ResourceParam == "" || !slices.Contains(params, r.ResourceParam) {
+					return false, errors.New("multi-parameter REST route requires a matching resourceParam")
+				}
+			}
 		}
 		if hasREST {
 			pattern := r.Method + " " + r.Path
@@ -247,11 +290,17 @@ func (g *Gateway) Reload() (bool, error) {
 		t.groupSettings[group] = cfg
 	}
 	t.groups = doc.Groups
+	g.nextGen++
+	t.gen = g.nextGen
 	g.current.Store(t)
 	return true, nil
 }
 
 func (g *Gateway) Watch(ctx context.Context, log *slog.Logger) {
+	g.WatchWithHook(ctx, log, nil)
+}
+
+func (g *Gateway) WatchWithHook(ctx context.Context, log *slog.Logger, onChange func(map[string]Service)) {
 	if log == nil {
 		log = slog.Default()
 	}
@@ -264,6 +313,9 @@ func (g *Gateway) Watch(ctx context.Context, log *slog.Logger) {
 		changed, err := g.Reload()
 		if changed {
 			loaded()
+			if onChange != nil {
+				onChange(g.Services())
+			}
 		}
 		return false, err
 	})
@@ -301,7 +353,21 @@ func (v View) EffectiveDescriptionSuffix(group string, route Route) string {
 	}
 	return v.t.groupSettings[group].DescriptionSuffix
 }
-func (v View) Service(name string) Service { return v.t.services[name] }
+func (v View) Service(name string) Service  { return v.t.services[name] }
+func (v View) Generation() uint64           { return v.t.gen }
+func (v View) Allows(action string) bool    { return !v.anonymous && action != "" && v.grants.Allows(action) }
+func (v View) Permissions() []string {
+	if v.anonymous {
+		return nil
+	}
+	return v.grants.List()
+}
+func (v View) GrantsFingerprint() [32]byte {
+	if v.anonymous {
+		return [32]byte{}
+	}
+	return v.grants.Fingerprint()
+}
 
 // HTTP and Tool fill audit fields even when an authenticated caller is denied.
 // Always use a new Access record per request. Caller identity comes from the host.
@@ -336,19 +402,20 @@ func (g *Gateway) ListTools(group string, roles []string) []string {
 }
 func (v View) ListTools(group string) []string {
 	t := v.t
-	visible := []string{}
+	names := t.groups[group]
+	visible := make([]string, 0, len(names))
 	if v.anonymous {
 		if t.groupSettings[group].Auth != "none" {
 			return visible
 		}
-		for _, name := range t.groups[group] {
+		for _, name := range names {
 			if route, ok := t.tools[name]; ok && t.services[route.Service].Anonymous {
 				visible = append(visible, name)
 			}
 		}
 		return visible
 	}
-	for _, name := range t.groups[group] {
+	for _, name := range names {
 		if v.grants.Allows(t.tools[name].Permission) {
 			visible = append(visible, name)
 		}
@@ -373,7 +440,7 @@ func (v View) Tool(group, name string, a *telemetry.Access) (Route, bool) {
 		a.Reason = "anonymous_denied"
 		return Route{}, false
 	}
-	if !slices.Contains(t.groups[group], name) {
+	if _, ok := slices.BinarySearch(t.groups[group], name); !ok {
 		a.Decision = "deny"
 		a.Outcome = "denied"
 		a.Reason = "tool_not_in_group"
@@ -424,6 +491,26 @@ func (v View) check(route Route, a *telemetry.Access) (Route, bool) {
 
 // Services returns configured destinations, including services without a public route.
 func (g *Gateway) Services() map[string]Service { return maps.Clone(g.current.Load().services) }
+
+// HasServiceAddress reports whether name is currently routed to address.
+func (g *Gateway) HasServiceAddress(name, address string) bool {
+	t := g.current.Load()
+	if t == nil {
+		return false
+	}
+	svc, ok := t.services[name]
+	return ok && svc.Address == address
+}
+
+// HasMCPEndpoint reports whether name is currently routed to address and mcpPath.
+func (g *Gateway) HasMCPEndpoint(name, address, mcpPath string) bool {
+	t := g.current.Load()
+	if t == nil {
+		return false
+	}
+	svc, ok := t.services[name]
+	return ok && svc.Address == address && svc.MCP != "" && svc.MCP == mcpPath
+}
 
 // HasGroup reports whether group is configured in the current routes table.
 func (g *Gateway) HasGroup(group string) bool {

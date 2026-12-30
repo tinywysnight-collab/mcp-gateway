@@ -19,8 +19,8 @@
     <span data-lang="zh">四类可观测信号</span>
     <span data-lang="en">Four signals</span>
   </h2>
-  <p data-lang="zh">Gateway、Orders 和 Support 各自内嵌指标暴露。设置 <code>OTEL_EXPORTER_OTLP_ENDPOINT</code> 或 <code>OTEL_EXPORTER_OTLP_TRACES_ENDPOINT</code> 可通过 OpenTelemetry Protocol（OTLP）发送追踪；未设置时仍照常生成 trace ID、写结构化日志并提供本地指标。详见 <a href="Local-Demo.html">本地运行指南</a> 和 <a href="../deploy/kubernetes/v1/README.md">集群部署指南</a>。</p>
-  <p data-lang="en">The Gateway, Orders and Support each serve their own metrics. Set <code>OTEL_EXPORTER_OTLP_ENDPOINT</code> or <code>OTEL_EXPORTER_OTLP_TRACES_ENDPOINT</code> to export traces over the OpenTelemetry Protocol (OTLP). Without an endpoint, the applications still create trace IDs, write logs and serve metrics. See <a href="Local-Demo.html">the local run</a> and <a href="../deploy/kubernetes/v1/README.md">the deployment guide</a>.</p>
+  <p data-lang="zh">Gateway 内嵌 Prometheus 指标暴露，所有四个零 SDK 示例服务与 Gateway 一并支持官方 OpenTelemetry 链路追踪。设置 <code>OTEL_EXPORTER_OTLP_ENDPOINT</code> 或 <code>OTEL_EXPORTER_OTLP_TRACES_ENDPOINT</code> 可通过 OpenTelemetry Protocol（OTLP）发送父子 Span；未设置时仍照常生成真实 <code>trace_id</code> 与子 <code>span_id</code>、写结构化日志并提供 Gateway 本地指标。详见 <a href="Local-Demo.html">本地运行指南</a> 和 <a href="../deploy/kubernetes/v1/README.md">集群部署指南</a>。</p>
+  <p data-lang="en">The Gateway embeds Prometheus metrics, and both Gateway and all four zero-SDK starter services create official OpenTelemetry parent/child spans. Set <code>OTEL_EXPORTER_OTLP_ENDPOINT</code> or <code>OTEL_EXPORTER_OTLP_TRACES_ENDPOINT</code> to export traces over the OpenTelemetry Protocol (OTLP). Without an endpoint, processes still generate real <code>trace_id</code> and child <code>span_id</code> values, write structured logs, and serve Gateway metrics. See <a href="Local-Demo.html">the local run</a> and <a href="../deploy/kubernetes/v1/README.md">the deployment guide</a>.</p>
 
   <div class="table-wrap">
     <table>
@@ -44,8 +44,8 @@
     <span data-lang="zh">请求指标</span>
     <span data-lang="en">Request metrics</span>
   </h2>
-  <p data-lang="zh">每个进程内嵌 <code>prometheus/client_golang</code> 与 <code>promhttp</code> 独立注册表，无需 Prometheus 地址、Sidecar 或 OTLP 指标推送。</p>
-  <p data-lang="en">Each process embeds a private Prometheus registry served with <code>promhttp</code>. It needs no Prometheus URL, sidecar or OTLP metrics pipeline.</p>
+  <p data-lang="zh">Gateway 内嵌 <code>prometheus/client_golang</code> 与 <code>promhttp</code> 独立注册表（4 个零 SDK 示例服务不暴露 <code>/metrics</code>，接入业务服务可按各自语言栈自行暴露指标），无需配置 Prometheus 地址、Sidecar 或 OTLP 指标推送；未部署 Prometheus 时亦不会产生任何运行报错。</p>
+  <p data-lang="en">The Gateway embeds a private Prometheus registry served with <code>promhttp</code> (the four zero-SDK starter demos do not expose <code>/metrics</code>; business services may expose metrics in their own stack). It needs no Prometheus URL, sidecar, or OTLP metrics push, and runs without error when Prometheus is not deployed.</p>
 
   <div class="table-wrap">
     <table>
@@ -88,8 +88,8 @@ histogram_quantile(0.95, sum by (le, protocol, operation) (
     <span data-lang="zh">Kubernetes 自动发现（ServiceMonitor）</span>
     <span data-lang="en">Kubernetes discovery</span>
   </h2>
-  <p data-lang="zh">使用 Prometheus Operator 为每个工作负载配置独立 <code>ServiceMonitor</code>（标签 <code>team: gateway</code>），按 Service 标签和 <code>metrics</code> 端口发现就绪副本，经 mTLS 与 <code>tlsConfig.serverName</code> 抓取，并用 NetworkPolicy 限制仅 Prometheus Pod 可达 <code>9090</code>。</p>
-  <p data-lang="en">Use Prometheus Operator with one <code>ServiceMonitor</code> per workload (labeled <code>team: gateway</code>), selecting Services by label and named port <code>metrics</code>, scraping over mTLS with <code>tlsConfig.serverName</code>, and restricting port <code>9090</code> to Prometheus pods via NetworkPolicy.</p>
+  <p data-lang="zh">使用 Prometheus Operator 为 Gateway 配置单个 <code>ServiceMonitor</code>（标签 <code>team: gateway</code>），按 Service 标签和 <code>metrics</code> 端口发现就绪副本，经 mTLS 与 <code>tlsConfig.serverName</code> 抓取，并用 NetworkPolicy 限制仅 Prometheus Pod 可达 <code>9090</code>。若集群未安装 Prometheus Operator，在 Helm 中传入 <code>--set monitoring.serviceMonitors.enabled=false --set monitoring.grafanaDashboard.enabled=false</code> 即可。</p>
+  <p data-lang="en">Use Prometheus Operator with one <code>ServiceMonitor</code> for the Gateway (labeled <code>team: gateway</code>), selecting the Gateway Service by label and named port <code>metrics</code>, scraping over mTLS with <code>tlsConfig.serverName</code>, and restricting port <code>9090</code> to Prometheus pods via NetworkPolicy. In clusters without Prometheus Operator, pass <code>--set monitoring.serviceMonitors.enabled=false --set monitoring.grafanaDashboard.enabled=false</code> to Helm.</p>
 <pre><code>apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -123,8 +123,8 @@ spec:
     <span data-lang="zh">结构化 JSON 日志</span>
     <span data-lang="en">Structured logs</span>
   </h2>
-  <p data-lang="zh">stdout 每行输出一个 JSON 对象，固定包含 UTC <code>time</code>、<code>level</code>、<code>service</code>、<code>log_type</code>、<code>event</code> 和 <code>msg</code>；状态码、耗时和 <code>retry_count</code> 为 JSON 数字，键名唯一且为 <code>snake_case</code>。访问日志覆盖 REST 请求、MCP <code>tools/list</code>、<code>tools/call</code>、<code>resources/list</code>、<code>resources/read</code> 及匿名工具组请求。</p>
-  <p data-lang="en">Write one JSON object per line to stdout with UTC <code>time</code>, <code>level</code>, <code>service</code>, <code>log_type</code>, <code>event</code> and <code>msg</code>. Use unique <code>snake_case</code> keys and JSON numbers for status codes, durations and <code>retry_count</code>. Access logs cover REST requests, MCP <code>tools/list</code>, <code>tools/call</code>, <code>resources/list</code>, <code>resources/read</code> and anonymous group calls.</p>
+  <p data-lang="zh">stdout 每行输出一个 JSON 对象，固定包含 UTC <code>time</code>、<code>level</code>、<code>service</code>、<code>log_type</code>、<code>event</code> 和 <code>msg</code>；状态码、耗时和 <code>retry_count</code> 为 JSON 数字，键名唯一且为 <code>snake_case</code>。访问日志覆盖全部 REST 请求（含早期鉴权拒绝与 <code>CatalogOnly</code> 文档读取）、MCP <code>tools/list</code>、<code>tools/call</code>、<code>resources/list</code>、<code>resources/read</code> 及匿名工具组请求。为保证单次请求对应唯一审计记录，Gateway 对外 MCP 入口拒绝 JSON-RPC 批处理数组（HTTP <code>400</code>，<code>decision="deny"</code>、<code>outcome="denied"</code>、<code>reason="batch_not_supported"</code>）；下游服务仅在完成 mTLS 客户端证书校验后才提取入站 <code>traceparent</code>。</p>
+  <p data-lang="en">Write one JSON object per line to stdout with UTC <code>time</code>, <code>level</code>, <code>service</code>, <code>log_type</code>, <code>event</code> and <code>msg</code>. Use unique <code>snake_case</code> keys and JSON numbers for status codes, durations and <code>retry_count</code>. Access logs cover every REST request (including early denials and <code>CatalogOnly</code> reads), MCP <code>tools/list</code>, <code>tools/call</code>, <code>resources/list</code>, <code>resources/read</code> and anonymous group calls. To preserve 1:1 audit records, Gateway public MCP endpoints reject JSON-RPC batch arrays with HTTP <code>400</code> (<code>decision="deny"</code>, <code>outcome="denied"</code>, <code>reason="batch_not_supported"</code>), and downstream services extract incoming <code>traceparent</code> only after mTLS peer verification succeeds.</p>
 <pre><code>{
   "time": "2026-12-28T03:42:00Z",
   "level": "INFO",
@@ -139,13 +139,13 @@ spec:
   "username": "alex",
   "client_id": "portal",
   "caller": "portal",
-  "target": "order.business.svc.cluster.local:8443",
+  "target": "mcp-notes.business.svc.cluster.local:8443",
   "protocol": "MCP",
-  "tool_group": "orders",
-  "operation": "get_order",
-  "resource_type": "order",
-  "resource_id": "42",
-  "permission": "order.read",
+  "tool_group": "workspace",
+  "operation": "get_note",
+  "resource_type": "note",
+  "resource_id": "N-101",
+  "permission": "note.read",
   "policy_version": "v1",
   "decision": "allow",
   "outcome": "success",
@@ -160,18 +160,112 @@ spec:
     <span data-lang="zh">检索某用户的访问与跨服务链路</span>
     <span data-lang="en">Find a user's requests</span>
   </h2>
-<pre><code>jq -c 'select(.log_type=="access" and .service=="gateway" and .tenant_id=="local" and .user_id=="u-17") | {time,operation,resource_type,resource_id,decision,outcome,trace_id}' access.jsonl
-TRACE_ID=$(jq -sr 'map(select(.service=="gateway" and .user_id=="u-17" and .operation=="GET /orders/{orderID}" and .http_status==200)) | last.trace_id // empty' access.jsonl)
-[ -n "$TRACE_ID" ] &amp;&amp; jq -c --arg id "$TRACE_ID" 'select(.trace_id==$id) | {service,caller,target,operation,decision,outcome,duration_ms}' access.jsonl</code></pre>
+<pre><code>jq -c 'select(.log_type=="access" and .service=="gateway" and .tenant_id=="local" and .user_id=="u-17") | {time,operation,resource_id,decision,outcome,trace_id,span_id}' access.jsonl
+TRACE_ID=$(jq -sr 'map(select(.service=="gateway" and .user_id=="u-17" and .operation=="GET /workspaces/{workspaceID}/reports/{reportID}" and .http_status==200)) | last.trace_id // empty' access.jsonl)
+[ -n "$TRACE_ID" ] &amp;&amp; jq -c --arg id "$TRACE_ID" 'select(.trace_id==$id) | {service,span_id,caller,target,operation,username,decision,outcome,duration_ms}' access.jsonl</code></pre>
 
   <h2 id="verification">
     <span data-lang="zh">本地与集群验证</span>
     <span data-lang="en">Verification</span>
   </h2>
-<pre><code>(cd sdk &amp;&amp; go test -race -count=1 ./telemetry ./mtls)
-go test -race -count=1 ./internal/gateway ./demos/integration</code></pre>
+<pre><code>go test -race -count=1 ./internal/telemetry ./internal/mtls
+go test -race -count=1 ./internal/gateway ./e2e</code></pre>
   <p data-lang="zh">上述测试覆盖跨服务追踪传递、敏感字段与未知 URI 脱敏、真实 Prometheus mTLS 抓取、重试次数统计以及匿名分组审计（E17/E18）。</p>
   <p data-lang="en">These tests cover trace propagation, credential and unknown-URI redaction, real mTLS Prometheus scrapes, retry counts and anonymous group auditing (E17/E18).</p>
+
+  <h2 id="resilience-observability">
+    <span data-lang="zh">韧性指标、事件与客户端 IP 审计</span>
+    <span data-lang="en">Resilience metrics, events &amp; client IP auditing</span>
+  </h2>
+  <p data-lang="zh">Gateway 在 <code>:9090/metrics</code> 额外暴露以下仅带受控配置标签（无用户、资源 ID 或原始 URL）的韧性指标，并随生命周期事件输出结构化告警：</p>
+  <p data-lang="en">Gateway exports the following bounded-label resilience metrics on <code>:9090/metrics</code> (never containing users, resource IDs, or raw URLs) alongside structured lifecycle events:</p>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th><span data-lang="zh">指标名</span><span data-lang="en">Metric</span></th>
+          <th><span data-lang="zh">类型与标签</span><span data-lang="en">Type &amp; labels</span></th>
+          <th><span data-lang="zh">含义</span><span data-lang="en">Meaning</span></th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td><code>gateway_upstream_circuit_state</code></td><td>Gauge (<code>target</code>)</td><td><span data-lang="zh">熔断状态：0=closed，1=half_open，2=open</span><span data-lang="en">Circuit state: 0=closed, 1=half_open, 2=open</span></td></tr>
+        <tr><td><code>gateway_upstream_circuit_rejections_total</code></td><td>Counter (<code>target, protocol</code>)</td><td><span data-lang="zh">因熔断打开被快速拒绝的请求数</span><span data-lang="en">Requests rejected while the target circuit is open</span></td></tr>
+        <tr><td><code>gateway_requests_shed_total</code></td><td>Counter (<code>scope, target</code>)</td><td><span data-lang="zh">超过全局（<code>global/none</code>）或目标并发上限被立即拒绝的请求数</span><span data-lang="en">Requests shed immediately at global or per-target concurrency limits</span></td></tr>
+        <tr><td><code>gateway_retries_suppressed_total</code></td><td>Counter (<code>target</code>)</td><td><span data-lang="zh">因单目标重试预算耗尽而跳过的重试次数</span><span data-lang="en">Eligible retries skipped because the per-target retry budget was exhausted</span></td></tr>
+        <tr><td><code>gateway_catalog_quarantined_operations</code></td><td>Gauge (<code>target</code>)</td><td><span data-lang="zh">目录发现隔离的异常操作/资源数量（事件 <code>operation_quarantined</code>）</span><span data-lang="en">Number of quarantined operations/resources per target (event <code>operation_quarantined</code>)</span></td></tr>
+        <tr><td><code>gateway_mcp_tool_calls_total</code></td><td>Counter (<code>target</code>, <code>result</code>)</td><td><span data-lang="en">One terminal outcome for each authorized tool callback. See <a href="#tool-outcomes">the nine results</a>.</span><span data-lang="zh">每次已授权的工具回调只计一个最终结果。参见<a href="#tool-outcomes">九种结果</a>。</span></td></tr>
+
+        <tr><td><code>gateway_mcp_upstream_stateful</code></td><td>Gauge (<code>target</code>)</td><td><span data-lang="zh">上游 MCP 是否返回了有状态 <code>Mcp-Session-Id</code>（1=是，事件 <code>mcp_upstream_stateful</code>）</span><span data-lang="en">Whether an MCP target assigned a stateful <code>Mcp-Session-Id</code> (1=yes, event <code>mcp_upstream_stateful</code>)</span></td></tr>
+        <tr><td><code>gateway_entra_keys_age_seconds</code></td><td>Gauge (no labels)</td><td><span data-lang="zh">当前生效 Entra 公钥集合的已缓存时长（秒）</span><span data-lang="en">Age in seconds of the currently active Entra signing key set</span></td></tr>
+      </tbody>
+    </table>
+  </div>
+  <ul>
+    <li><span data-lang="zh"><strong>客户端 IP（<code>client_ip</code>）</strong>：仅写入访问日志，绝不写入 Span 或 Prometheus 标签。当 <code>trustedProxyHops</code> &gt; 0 时取 <code>X-Forwarded-For</code> 从右数第 N 个合法 IP；否则取 TCP 对端地址，且绝不向后端转发 <code>X-Forwarded-For</code>。</span><span data-lang="en"><strong>Client IP (<code>client_ip</code>):</strong> Recorded only in access logs, never in spans or metric labels. When <code>trustedProxyHops</code> &gt; 0, uses the Nth valid IP from the right of <code>X-Forwarded-For</code>; otherwise falls back to TCP peer address and never forwards <code>X-Forwarded-For</code> upstream.</span></li>
+    <li><span data-lang="zh"><strong>生命周期事件</strong>：<code>circuit_opened</code> / <code>circuit_half_open</code> / <code>circuit_closed</code>、<code>operation_quarantined</code>、<code>mcp_upstream_stateful</code>、<code>draining</code>、<code>shutdown_timeout</code>、<code>stopped</code>。收到 SIGTERM 后若在宽限期内未排空长连接，记录 <code>shutdown_timeout</code> 告警而不误报 <code>startup_failed</code>。健康检查（<code>GET /healthz</code>、<code>GET /readyz</code>；非 GET 方法以固定 <code>operation="health"</code> 返回 405，防止指标基数膨胀）照常写入空用户字段的访问日志，不计入熔断或并发信号量。</span><span data-lang="en"><strong>Lifecycle events:</strong> <code>circuit_opened</code> / <code>circuit_half_open</code> / <code>circuit_closed</code>, <code>operation_quarantined</code>, <code>mcp_upstream_stateful</code>, <code>draining</code>, <code>shutdown_timeout</code>, and <code>stopped</code>. When a SIGTERM drain exceeds its graceful deadline, servers log a <code>shutdown_timeout</code> warning rather than a <code>startup_failed</code> crash. Health probes (<code>GET /healthz</code>, <code>GET /readyz</code>; non-GET methods return 405 under bounded <code>operation="health"</code>) emit normal access logs with empty identity fields and bypass circuits and semaphores.</span></li>
+  </ul>
+  <h2 id="tool-outcomes"><span data-lang="en">Tool outcomes behind HTTP 200</span><span data-lang="zh">HTTP 200 中的工具调用结果</span></h2>
+  <p data-lang="en">Each Gateway exposes nine counters per configured target before it serves requests. Take a baseline scrape before a burst. A first scrape after a burst cannot reconstruct its rate. For short tests, take direct readings on the authorized metrics port before sending and after draining, then compare trace IDs. Route and policy reloads preserve these counters.</p>
+  <p data-lang="zh">每个网关在服务前为每个已配置目标初始化九条计数器序列。突发测试前先抓取零值基线。首次抓取若在突发之后，无法还原该段速率。短测时在发送前和排空后通过授权指标端口直接取值，并核对 trace ID。路由与权限热更新会保留计数。</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th><code>result</code></th><th><span data-lang="en">Accounting</span><span data-lang="zh">统计口径</span></th></tr></thead>
+    <tbody>
+      <tr><td><code>success</code></td><td><span data-lang="en">S counts successful tool results.</span><span data-lang="zh">S 统计工具成功。</span></td></tr>
+      <tr><td><code>tool_error</code></td><td><span data-lang="en">B counts upstream <code>isError</code> results. Send business issues to tool owners.</span><span data-lang="zh">B 统计上游返回的 <code>isError</code>，业务问题由工具负责人排查。</span></td></tr>
+      <tr><td><code>overloaded</code>, <code>circuit_open</code>, <code>upstream_timeout</code>, <code>upstream_failure</code>, <code>gateway_error</code></td><td><span data-lang="en">G includes target saturation, breaker refusal, deadline, forwarding failure and local signing failure. O counts only overloads inside G.</span><span data-lang="zh">G 统计目标满载、熔断拒绝、超时、转发失败和本地签发失败。O 只取 G 中的满载拒绝。</span></td></tr>
+      <tr><td><code>invalid_params</code>, <code>canceled</code></td><td><span data-lang="en">Report these separately. Local resource rejection has <code>mcp_error=-32602</code>. A matched upstream parameter rejection becomes an uncoded error result with <code>mcp_error=0</code>.</span><span data-lang="zh">两项单列。本地资源参数拒绝记 <code>mcp_error=-32602</code>，上游参数拒绝经脱敏后为无网关码的工具错误，记 <code>mcp_error=0</code>。</span></td></tr>
+    </tbody>
+  </table></div>
+  <p data-lang="en">Compute the rate for each series, then sum by cluster, namespace, service and target. Divide by D = S + B + G. Show S/D, (B + G)/D, B/D, G/D and O/D. Never add shed or circuit counts again. The denominator includes approved anonymous tools. It excludes denied calls, global refusals, discovery, resource reads and REST. Compare global HTTP 503s with <code>gateway_requests_shed_total{scope="global",target="none"}</code>. Clients cannot attribute an empty 503 or an uncoded tool error on their own.</p>
+  <p data-lang="zh">先对每条序列计算速率，再按集群、命名空间、服务和目标求和。以 D = S + B + G 为分母，展示 S/D、(B + G)/D、B/D、G/D 和 O/D。不要再次加上拒绝或熔断计数。分母包括获准的匿名工具，排除未授权调用、全局拒绝、发现、资源读取和 REST。结合 <code>gateway_requests_shed_total{scope="global",target="none"}</code> 确认全局拒绝。客户端单靠空体 503 或没有网关码的错误无法确定原因。</p>
+  <p data-lang="en">These access log excerpts show a refusal and a confirmed cancellation before headers. Keep the committed status if headers went out. Match each full record to its trace. A target refusal has an error span and no downstream operation.</p>
+  <p data-lang="zh">下面摘录目标拒绝和写响应头前已确认取消的访问日志。若已写响应头，保留实际状态码。通过完整记录的 trace ID 关联追踪。目标拒绝对应错误 span，没有下游操作。</p>
+  <pre><code>{"decision":"allow","outcome":"error","reason":"overloaded","http_status":200,"mcp_error":0,"retry_count":0}
+{"decision":"allow","outcome":"error","reason":"canceled","http_status":0,"mcp_error":0,"retry_count":0}</code></pre>
+  <h3 id="tool-alerts"><span data-lang="en">Check coverage before enabling alerts</span><span data-lang="zh">启用告警前核验覆盖率</span></h3>
+  <p data-lang="en">Roll out the Gateway with both sets of panels and leave rules off. Compare pods exporting all nine results with successfully scraped ready pods. The circuit gauge supplies target names on older builds. Expect 2/3 during a mixed rollout and 0/3 after full rollback. No healthy scrapes means unknown coverage. Check failed scrapes and missing endpoints separately. Ratios need full coverage, two samples per series, healthy scrapes and positive eligible traffic.</p>
+  <p data-lang="zh">先同时发布网关和新旧看板，保持规则关闭。将导出全部九种结果的 Pod 数与抓取成功的就绪 Pod 数比较。旧版通过熔断状态指标提供目标清单。混部可能为 2/3，全量回退为 0/3。全部抓取失败时覆盖率未知。分别检查抓取失败和端点缺失。展示比率需要覆盖完整、每条序列至少两个样本、抓取正常且存在有效流量。</p>
+  <p data-lang="en">After checking the baseline, enable rules in a separate Helm release step. Replace the sample runbook URL. The example checks five-minute rates for five minutes with at least one eligible call per second. A sustained G/D above 5% or O/D above 2% fires a warning. Coverage loss has no traffic floor. Use a window of at least two actual scrape intervals. Set the effective interval even for external scraping. Test with <code>python3 deploy/helm/check-tool-alerts.py</code> using Helm and promtool.</p>
+  <p data-lang="zh">基线确认后单独执行一次 Helm 升级启用规则。替换示例处置手册链接。示例要求每秒至少一次有效调用，五分钟窗口的 G/D 超过 5% 或 O/D 超过 2% 并持续五分钟时告警。覆盖缺失不要求流量下限。窗口至少覆盖两次实际抓取间隔，外部管理抓取时也应填写实际间隔。安装 Helm 和 promtool 后运行 <code>python3 deploy/helm/check-tool-alerts.py</code>。</p>
+  <pre><code>monitoring:
+  serviceMonitors:
+    interval: 30s
+  toolAlerts:
+    enabled: true
+    window: 5m
+    hold: 5m
+    minCallsPerSecond: 1
+    failureRatio: 0.05
+    overloadRatio: 0.02
+    runbookURL: https://example.org/runbooks/tool-outcomes
+    labels:
+      team: gateway</code></pre>
+  <p data-lang="en"><strong>Minikube.</strong> Check the installed Prometheus resource for <code>ruleNamespaceSelector</code> and <code>ruleSelector</code>. Allow the <code>observability</code> namespace. If a release label is required, set <code>monitoring.toolAlerts.labels.release</code> to the installed release name. ServiceMonitor discovery is independent. Local Alertmanager is disabled, so only rule evaluation can be checked here.</p>
+  <p data-lang="zh"><strong>Minikube。</strong>检查实际 Prometheus 对象的 <code>ruleNamespaceSelector</code> 与 <code>ruleSelector</code>。允许 <code>observability</code> 命名空间。若要求 release 标签，将 <code>monitoring.toolAlerts.labels.release</code> 设为实际安装的 release 名。ServiceMonitor 发现与规则发现各自独立。本地 Alertmanager 已关闭，只能验证规则求值。</p>
+  <p data-lang="en"><strong>Trial.</strong> The default manifest stays unchanged. To select the rule above, optionally merge the following patch into the Prometheus resource <code>observability/gateway-trial</code> in a test environment.</p>
+  <p data-lang="zh"><strong>Trial。</strong>默认清单保持原样。如需选中上述规则，可在测试环境将下列补丁合并到 Prometheus 对象 <code>observability/gateway-trial</code>。</p>
+  <pre id="trial-rule-patch"><code>spec:
+  ruleNamespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: observability
+  ruleSelector:
+    matchLabels:
+      team: gateway</code></pre>
+  <p data-lang="en">After an evaluation interval, query the evaluating Prometheus. Set <code>PROM_URL</code> to its base URL. Check all three rules for the business namespace. A missing or unhealthy rule fails the rollout check. Change the group suffix for other namespaces.</p>
+  <p data-lang="zh">等待一次求值后查询负责计算的 Prometheus，<code>PROM_URL</code> 为其基础地址。检查 business 命名空间的三条规则。缺失或求值异常时验收失败。其他命名空间需调整组名后缀。</p>
+  <pre id="check-tool-rules"><code>curl -fsS "$PROM_URL/api/v1/rules" | jq -e '
+(.status == "success") and
+([.data.groups[] | select(.name == "mcp-gateway.tools.business") |
+  .rules[] | select(.type == "alerting" and .health == "ok" and
+                    (.lastError // "") == "" and .labels.deployment == "gateway") |
+  .name] | sort) ==
+ ["GatewayMCPToolCoverageMissing","GatewayMCPToolFailureRatioHigh","GatewayMCPToolOverloadRatioHigh"]'</code></pre>
+  <p data-lang="en">Where Alertmanager is enabled, route <code>deployment="gateway"</code> warnings to the Gateway receiver. Group by <code>[cluster, namespace, service, deployment, target]</code> to combine overlapping warnings. Test a sustained overload, measured recovery and coverage loss through full windows. Confirm delivery and grouping separately.</p>
+  <p data-lang="zh">启用 Alertmanager 时，将 <code>deployment="gateway"</code> 的警告发到网关接收端，按 <code>[cluster, namespace, service, deployment, target]</code> 分组，合并重叠告警。持续过载、恢复、覆盖缺失均应跑完整窗口，另行确认通知送达和分组。</p>
+  <p data-lang="en"><strong>Rollback.</strong> For a planned rollback disable rules, verify removal, then restore the previous Gateway and chart. For an emergency image rollback keep coverage warnings and generic panels visible. Verify scrapes and observed traffic before declaring recovery. Remove incompatible rules separately. A missing ratio alone cannot prove recovery.</p>
+  <p data-lang="zh"><strong>回滚。</strong>计划回滚时先关闭规则并核对已移除，再恢复旧镜像和 Chart。紧急回退镜像时保留覆盖告警与通用面板。核对抓取和实测流量后再确认恢复，单独清理不兼容规则。比率消失不能证明恢复。</p>
+
 </main>
 </body>
 </html>

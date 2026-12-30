@@ -1,0 +1,50 @@
+# Tasks
+
+## 1. Gateway response contract
+
+- [x] 1.1 Check the proposed result key in service contracts, demo responses and client fixtures. Record any collision and migration in the bilingual `docs/Service-Onboarding.html`. Confirm that the reservation applies only to tool result metadata.
+- [x] 1.2 Implement the four safe error results in `internal/gateway/mcp.go` using request-local causes. Add tests for target saturation, open and half-open circuits, session and operation deadlines, upstream JSON-RPC and transport failures. Verify each code, safe text, matching ID and outbound count against the [forwarding delta](specs/gateway-forwarding/spec.md).
+- [x] 1.3 Remove only the reserved key from upstream success and error results. Test forged codes, nested values, unrelated metadata, structured content and parallel callers. Verify the original result and cached state remain unmodified.
+- [x] 1.4 Extend `internal/gateway/resilience_test.go` with a blocked target and a separate healthy target. Verify the [admission matrix](specs/upstream-resilience/spec.md), including global rejection before reading the request body, REST and resource behavior, authorization before target checks, first refusal, probe limits, recovery and no extra sends.
+- [x] 1.5 Distinguish matched upstream tool `-32602` from local validation, handshake errors, signing failures and business errors. Verify the [response matrix](design.md) with wire tests for all three revisions. Assert safe text, zero leaked data, explicit warnings against automatic retries on coded errors and no extra send, including late replies.
+- [x] 1.6 Implement revision-aware cancellation for tool calls and resource reads. Test `2025-06-18` and `2025-11-25` disconnects separately from matched cancellation. Verify no cross-session cancellation on reused IDs, no replay and completion or termination within the original deadline. Inject a matched signal at the handler boundary and assert the slots are released.
+- [x] 1.7 Test a `2026-07-28` client closing a pending request with one target slot. Use a controlled upstream that observes cancellation. Cancel after the operation starts and verify slot reuse within one second against a 15-second deadline. Repeat five times at a breaker threshold of two and verify the circuit stays closed. Check actual downstream cancellation and access completion, beyond the client return time.
+- [x] 1.8 Make shared session acquisition cancelable for both the initiator and followers. Test either caller leaving while its peer succeeds, both leaving, shutdown and orphaned stateful session cleanup. Verify a shared deadline yields two timeouts, one handshake and zero tool sends for two active waiters.
+- [x] 1.9 Correct breaker classification after HTTP 200. Test flushed headers followed by a timeout, truncated stream, valid reply, business error and caller cancellation during a half-open probe. Verify two timeouts open a threshold-two circuit, neutral cancellation frees a permit, and a completed reply remains final. Run `go test -race -count=1 ./internal/gateway ./internal/resilience`.
+- [x] 1.10 Document protocol-specific cancellation, status checks for uncertain outcomes and host retry suppression in English `SPEC.md` and bilingual `docs/API-Responses.html`. Compare examples against decoded replies with metadata-aware and legacy readers. Check both language views.
+
+## 2. Tool outcome accounting
+
+- [x] 2.1 Register `gateway_mcp_tool_calls_total` in the Gateway registry only. Before traffic, scrape every configured target and assert nine zero values each. Confirm route and policy reloads preserve existing counters without creating labels from rejected input.
+- [x] 2.2 Carry one request-local result from the authorized callback to the access finalizer. Table-test every result and excluded method in the [observability delta](specs/request-observability/spec.md), including anonymous tools, actual upstream parameter errors and caller cancellation.
+- [x] 2.3 Check the access record, trace, span status and generic, shed, circuit and retry deltas for parallel calls. Verify `canceled` appears once with zero `mcp_error` and no synthetic timeout or `-32603`. Assert `http_status=0` before response headers on confirmed cancellation and retain a committed status. Verify local `-32602` versus zero for a sanitized tool result. Run `go test -race -count=1 ./internal/telemetry ./internal/gateway` with redaction and sampling tests.
+- [x] 2.4 Update the bilingual metric table and audit examples in `docs/Observability.html`. Compare label sets, causes and denominators to captured test observations. Document the need for a baseline scrape and the limits of client-side attribution.
+
+## 3. Load test reporting
+
+- [x] 3.1 Validate the issued method and response ID in `cmd/loadtest`, including mixed traffic, JSON and server-sent events with notifications. Test malformed replies, JSON-RPC errors, empty HTTP 503, legacy tool errors and missing, unknown or malformed metadata. Verify arbitrary values never appear in reports.
+- [x] 3.2 Add the code breakdown and unsuccessful counts and percentages from the [design](design.md), preserving existing fields. Always show successful and total throughput. Run `go test -race -count=1 ./cmd/loadtest` against the six-attempt fixture, zero traffic, missed starts and both 6,000-response fixtures. Verify 64% success and 36% failure for both the legacy and coded fixtures.
+- [x] 3.3 Add a bilingual report example to `docs/Verification.html`. Check the equality of completed attempts and the sum of successes, HTTP sheds and errors using generated JSON. Confirm code details do not increase this sum.
+
+## 4. Dashboards and alert rules
+
+- [x] 4.1 Render the same outcome and coverage panels in Helm and Minikube alongside generic requests, global shedding and scrape health. Check the selectors and grouping in both dashboard JSON outputs. Verify target-level success, tool error, Gateway failure, overload and excluded counts with unequal pod traffic.
+- [x] 4.2 Add opt-in Helm rules for Gateway failures, overload and missing coverage. Validate thresholds, traffic floor, window, hold duration, selectors and runbook links. Use `helm lint` and `helm template` for enabled and disabled values. Verify no rule by default and reject a 45-second window with a 30-second scrape interval.
+- [x] 4.3 Run `promtool check rules` and `promtool test rules` on rendered groups. From a zero baseline simulate one 30-second interval with 3,840 successes and 2,160 first overloads. Verify 64% and 36%. Separately test sustained HTTP 200 overload, measured recovery, idle traffic, spikes, low volume, restarts and 30% business errors with zero availability alerts.
+- [x] 4.4 Test three healthy scrape targets with three, two and zero upgraded exporters. Verify `3/3`, `2/3`, `0/3`, insufficient first samples and missing scrapes. Ensure incomplete data is visible with the rules enabled and the old panels still work during rollback.
+- [x] 4.5 In bilingual `docs/Observability.html` include Minikube rule selection and an optional Trial selector patch (keep the default Trial manifest unchanged), a rule discovery check, Alertmanager routing, notification grouping and planned and emergency rollback instructions. Check the examples against rendered rule labels and namespaces and test the discovery check with present and missing rules in sample API output.
+
+## 5. Local integration and isolation
+
+- [x] 5.1 Run `go test -count=1 ./internal/catalog -run 'TestPermissionMetadata|TestReject|TestCatalogReadCannotRunTool|TestResourcePermissionMetadata'`, `go test -race -count=1 ./e2e` and `go test -race -count=1 ./...`. Record the results and confirm successful forwarding, authorization denials and single-send behavior across real processes.
+- [x] 5.2 In an isolated test environment reproduce the single-Gateway delay workload with 128 target slots, 500 ms delay and 400 requests per second for 15 seconds. Reconcile completed requests, direct counter deltas and traces after drain. Check zero downstream calls for target refusals, zero MCP retries, healthy control traffic and recovery. Record actual counts without imposing the historical 36% on a live run.
+- [x] 5.3 Add a deterministic integration test with two slow targets and a healthy control with two occupied slots per slow target. Verify a healthy third target succeeds at five global slots and gets global HTTP 503 at four, with no false target shed. Verify recovery and keep default limits unchanged.
+- [x] 5.4 Document a bilingual pre-release worksheet in `docs/Verification.html` for the [capacity checks](design.md#8-separate-local-checks-from-production-qualification). Verify that two saturated targets at 256 each fail the isolation budget at 512 global slots with any positive reserve, and that a 65% share of 200 concurrent calls exceeds 128.
+
+## Workflow follow-up
+
+These checks qualify a production rollout. They do not block implementation or archival. Record unverified capacity and monitoring as outstanding release evidence.
+
+- In a separate production-like test environment use test identities, representative downstream dependencies and the intended ingress. With three Gateway pods at two CPU cores and 2 GiB each, test steady traffic, bursts and concurrent slow targets, then drain to two. Record ingress health, per-pod shares, peak concurrency, throttling, memory, successful throughput and P99, missed starts and all rejection counts. Follow the stop conditions in the design.
+- Test downstream loss and rollout overlap separately. Deliver the per-target sizing worksheet with real safe capacity, other callers, pool limits, surge, draining and healthy traffic reserves. Flag any missing evidence or capacity gap. Keep production values untouched and verify cleanup.
+- Before enabling alerts in production, confirm rule loading and evaluation via `/api/v1/rules` in the test stack. Exercise firing, recovery and coverage loss over full windows. Verify delivery and grouping where Alertmanager is enabled. Rehearse the rollback sequence and retain the generic dashboards.

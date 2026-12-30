@@ -76,7 +76,7 @@ spec:
     name: {{ $cm.issuerName }}
     kind: {{ $cm.issuerKind }}
     group: cert-manager.io
-{{- range $name, $svc := dict "order" .Values.workloads.order "support" .Values.workloads.support "a2ui" .Values.workloads.a2ui }}
+{{- range $name, $svc := dict "mcp-notes" .Values.workloads.mcpNotes "mcp-projects" .Values.workloads.mcpProjects "rest-profile" .Values.workloads.restProfile "rest-reports" .Values.workloads.restReports "a2ui" .Values.workloads.a2ui }}
 {{- if $svc.enabled }}
 ---
 apiVersion: cert-manager.io/v1

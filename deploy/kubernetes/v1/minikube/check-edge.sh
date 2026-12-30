@@ -22,7 +22,7 @@ request POST gateway /auth/login 404
 request GET gateway /oauth/authorize 404
 request GET gateway /.well-known/oauth-authorization-server 404
 request GET auth /.well-known/oauth-protected-resource 404
-for group in all orders support; do
+for group in notes projects workspace; do
   path="/mcp/$group"
   metadata="/.well-known/oauth-protected-resource$path"
   request POST auth "$path" 404

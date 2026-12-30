@@ -22,6 +22,20 @@ spec:
         checksum/settings: {{ include (print $.Template.BasePath "/configmaps.yaml") . | sha256sum }}
     spec:
       automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ $gw.terminationGracePeriodSeconds | default 45 }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: gateway
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: gateway
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -37,19 +51,32 @@ spec:
             - "--config=/etc/settings/settings.yaml"
           securityContext:
             {{- include "mcp-gateway.containerSecurityContext" . | nindent 12 }}
-          {{- if .Values.tracing.enabled }}
+          {{- if or .Values.tracing.enabled $gw.env }}
           env:
+            {{- if .Values.tracing.enabled }}
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: {{ .Values.tracing.endpoint | quote }}
             - name: OTEL_EXPORTER_OTLP_CERTIFICATE
               value: /etc/collector/ca.crt
+            {{- end }}
+            {{- with $gw.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           {{- end }}
           ports:
             - {name: https, containerPort: 8443}
             - {name: metrics, containerPort: 9090}
           readinessProbe:
-            tcpSocket: {port: https}
+            httpGet: {path: /readyz, port: https, scheme: HTTPS}
             periodSeconds: 3
+            timeoutSeconds: 2
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: {path: /healthz, port: https, scheme: HTTPS}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 5
           resources:
             {{- toYaml $gw.resources | nindent 12 }}
           volumeMounts:
@@ -109,7 +136,7 @@ spec:
         - name: collector
           secret: {secretName: {{ .Values.tracing.caSecretName }}, defaultMode: 0440}
         {{- end }}
-{{- range $name, $svc := dict "order" .Values.workloads.order "support" .Values.workloads.support }}
+{{- range $name, $svc := dict "mcp-notes" .Values.workloads.mcpNotes "mcp-projects" .Values.workloads.mcpProjects "rest-profile" .Values.workloads.restProfile "rest-reports" .Values.workloads.restReports }}
 {{- if $svc.enabled }}
 ---
 apiVersion: apps/v1
@@ -134,6 +161,20 @@ spec:
         checksum/settings: {{ include (print $.Template.BasePath "/configmaps.yaml") $ | sha256sum }}
     spec:
       automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ $svc.terminationGracePeriodSeconds | default 30 }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
       {{- with $.Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -156,10 +197,18 @@ spec:
           {{- end }}
           ports:
             - {name: https, containerPort: 8443}
-            - {name: metrics, containerPort: 9090}
+            - {name: health, containerPort: {{ include "mcp-gateway.healthPort" $svc }}}
           readinessProbe:
-            tcpSocket: {port: https}
+            httpGet: {path: /readyz, port: health, scheme: HTTP}
             periodSeconds: 3
+            timeoutSeconds: 2
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: {path: /healthz, port: health, scheme: HTTP}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 5
           resources:
             {{- toYaml $svc.resources | nindent 12 }}
           volumeMounts:
@@ -207,6 +256,20 @@ spec:
         app.kubernetes.io/part-of: mcp-gateway
     spec:
       automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ $a2ui.terminationGracePeriodSeconds | default 45 }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: a2ui
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: a2ui
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}

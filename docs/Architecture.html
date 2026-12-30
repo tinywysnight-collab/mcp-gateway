@@ -42,8 +42,8 @@
   <p data-lang="zh"><strong>Entra 模式：</strong>用户通过 Entra 登录，Gateway 校验面向本 API 的访问令牌，按 <code>permissions.yaml</code> 的 <code>entraGroupRoles</code> 将已验证 Active Directory（AD）组映射为本地角色。空组列表、缺失或超限组信息均不授予权限，也不发起目录补查。</p>
   <p data-lang="en"><strong>Entra mode.</strong> The client signs in with Entra. The Gateway checks an access token for its own API. It maps Active Directory (AD) group values from <code>groups</code> using the tenant's <code>entraGroupRoles</code> in <code>permissions.yaml</code>. An empty, missing or incomplete group list grants no roles in Phase 1.</p>
 
-  <p data-lang="zh"><strong>服务间调用：</strong>双向 TLS（mTLS）校验双方证书，短期内部 JSON Web Token（JWT）绑定批准的操作、资源范围与原始用户主键（本地模式 <code>local + account ID</code>，Entra 模式 <code>tid + oid</code>），业务服务绝不收到客户端入口令牌。</p>
-  <p data-lang="en"><strong>Service calls.</strong> Mutual TLS (mTLS) checks both peers' certificates. A JSON Web Token (JWT) carries the approved operation, record scope and verified user. The user key is <code>local</code> and the account ID in local mode, or the tenant and user object IDs in Entra mode. The service never receives the client token.</p>
+  <p data-lang="zh"><strong>服务间调用：</strong>双向 TLS（mTLS）校验双方证书，短期内部 JSON Web Token（JWT，最长 60 秒，且不晚于上游或 OAuth Broker 外部凭证到期）携带目标受众 <code>aud</code>、已授权权限数组 <code>permissions</code>、可选展示名 <code>preferred_username</code> 与原始用户主键（本地模式 <code>local + account ID</code>，Entra 模式 <code>tid + oid</code>），业务服务绝不收到客户端入口令牌。</p>
+  <p data-lang="en"><strong>Service calls.</strong> Mutual TLS (mTLS) checks both peers' certificates. A short-lived internal JSON Web Token (JWT, at most 60 seconds and capped by outer user or OAuth Broker token expiry) carries target <code>aud</code>, the granted <code>permissions</code> array, optional <code>preferred_username</code>, and the verified user key (<code>local</code> plus account ID in local mode, or <code>tid</code> plus <code>oid</code> in Entra mode). The service never receives the client token.</p>
 
   <p data-lang="zh"><strong>匿名 MCP 工具组：</strong>默认所有 REST 路由和 MCP 工具组均需登录。运维可在 <code>routes.yaml</code> 为无状态 MCP 组显式配置 <code>auth: none</code>（如 <code>a2ui</code>）；配置校验会拒绝把任何非匿名业务服务混入匿名组。匿名组到上游仍走 mTLS、正常输出 <code>caller: "anonymous"</code> 访问日志，并在 OAuth 受保护资源发现路径返回 HTTP 404（详见第 10 节）。</p>
   <p data-lang="en"><strong>Anonymous MCP groups.</strong> Every REST route and MCP group requires a signed-in user by default. An operator may mark a stateless MCP group with <code>auth: none</code> in <code>routes.yaml</code> (for example, <code>a2ui</code>). Validation rejects any <code>auth: none</code> group that includes a user-authenticated service. Anonymous groups still use mTLS to the upstream service, emit access logs with <code>caller: "anonymous"</code>, and return HTTP 404 on OAuth protected-resource discovery so clients do not prompt for login. See Section 10.</p>
@@ -105,15 +105,15 @@
     </table>
   </div>
 
-  <p data-lang="zh">REST 操作同时声明 <code>x-retry</code>（GET 默认允许重试 3 次），MCP 工具声明 <code>_meta["com.example/retry"]</code>（固定关闭重试）。<code>catalog.read</code> 仅允许发现目录，绝不能执行业务工具。每个服务都必须自带本地独立元数据测试进行双向校验。</p>
-  <p data-lang="en">REST operations also publish <code>x-retry</code> (GET allows three retries by default). Each MCP tool publishes <code>com.example/retry</code> with retries disabled. <code>catalog.read</code> allows catalog discovery only and never runs business tools. Each service maintains an independent local metadata test comparing live registrations against published catalogs.</p>
+  <p data-lang="zh">REST 操作同时声明 <code>x-retry</code>（所有方法默认关闭重试 <code>allowed: false, maxRetries: 0</code>，仅严格幂等的无请求体 GET 显式声明开启 1–3 次重试），MCP 工具声明 <code>_meta["com.example/retry"]</code>（固定关闭重试）。<code>catalog.read</code> 仅允许发现目录，绝不能执行业务工具。每个服务都必须自带本地独立元数据测试进行双向校验。</p>
+  <p data-lang="en">REST operations also publish <code>x-retry</code> (off by default with <code>allowed: false, maxRetries: 0</code> for all methods; only strictly idempotent bodyless GETs explicitly opt in to 1–3 retries). Each MCP tool publishes <code>com.example/retry</code> with retries disabled. <code>catalog.read</code> allows catalog discovery only and never runs business tools. Each service maintains an independent local metadata test comparing live registrations against published catalogs.</p>
 
   <h2 id="section-3">
     <span data-lang="zh">3. 用户查询订单 42（多跳内部调用示意）</span>
     <span data-lang="en">3. How a user checks order 42</span>
   </h2>
-  <p data-lang="zh">以下多跳示例展示 Order、Inventory 与 Logistics 协作流程；每跳更换直连调用方证书，但传递同一已验证用户与订单范围 JWT。</p>
-  <p data-lang="en">This multi-hop example illustrates Order, Inventory, and Logistics. The caller certificate changes at each step while the verified user and order scope remain bound in the internal JWT.</p>
+  <p data-lang="zh">以下多跳示例展示 Order、Inventory 与 Logistics 协作流程；每跳更换直连调用方 mTLS 证书，并透传同一张 60 秒内部 JWT（携带 <code>tid</code>、<code>sub</code>、<code>preferred_username</code> 与 <code>permissions</code> 权限数组，如 <code>["inventory.read","order.read","shipment.read"]</code>），各服务用完全一致的逻辑校验 mTLS 调用方、JWT 签名/受众及自身所需权限。</p>
+  <p data-lang="en">This multi-hop example illustrates Order, Inventory, and Logistics. The caller mTLS certificate changes at each hop while the same 60-second internal JWT (carrying <code>tid</code>, <code>sub</code>, <code>preferred_username</code>, and the user's <code>permissions</code> array such as <code>["inventory.read","order.read","shipment.read"]</code>) is forwarded so every hop applies identical mTLS, JWT, permission-membership, and ownership checks.</p>
   <div class="mermaid-wrap"><pre class="mermaid">sequenceDiagram
     autonumber
     participant P0 as Client
@@ -161,8 +161,8 @@
     <span data-lang="zh">5. 跨订单越权拦截（运单 L9 归属订单 77）</span>
     <span data-lang="en">5. Why shipment L9 is blocked</span>
   </h2>
-  <p data-lang="zh">即便 Inventory 误将订单 42 关联到运单 L9，Logistics 仍会核对运单真实归属订单 77 与内部 JWT 里的订单 42 不一致，直接返回 403 且不泄露运单数据。</p>
-  <p data-lang="en">Even if Inventory links order 42 to shipment L9 by mistake, Logistics sees L9 belongs to order 77 while the JWT only covers order 42, and returns 403 Forbidden with no shipment data.</p>
+  <p data-lang="zh">即便 Inventory 误将订单 42 关联到运单 L9，Logistics 仍会核对运单 L9 真实归属订单 77（非本次请求的订单 42 / 当前用户归属），直接返回 403 且不泄露运单数据。</p>
+  <p data-lang="en">Even if Inventory links order 42 to shipment L9 by mistake, Logistics sees L9 belongs to order 77 rather than order 42 or the verified user in the JWT, and returns 403 Forbidden with no shipment data.</p>
   <div class="mermaid-wrap"><pre class="mermaid">sequenceDiagram
     autonumber
     participant P0 as Client
@@ -171,11 +171,11 @@
     participant P3 as Inventory
     participant P4 as Logistics
     P0-&gt;&gt;P1: Ask for order 42
-    P1-&gt;&gt;P2: Send the signed JWT for order 42
+    P1-&gt;&gt;P2: Send the signed internal user JWT
     P2-&gt;&gt;P3: Find the items for order 42
-    P3-&gt;&gt;P4: Request shipment L9 with the same JWT
+    P3-&gt;&gt;P4: Request shipment L9 for order 42 with the same JWT
     Note over P4: The caller and token are valid
-    Note over P4: L9 belongs to order 77. The token only covers order 42.
+    Note over P4: L9 belongs to order 77, not order 42 or this user
     P4--&gt;&gt;P3: 403 Forbidden. Return no shipment data.
     P3--&gt;&gt;P2: Stop and return the error
     P2--&gt;&gt;P1: Return access denied
@@ -259,8 +259,8 @@
     <span data-lang="zh">9. 跨服务追踪与 Prometheus 指标抓取</span>
     <span data-lang="en">9. End-to-end audit tracing and Prometheus scraping</span>
   </h2>
-  <p data-lang="zh">访问日志通过 <code>trace_id</code> 串联 Gateway 与下游每一跳，并完整保留（不跟随采样丢弃）；Prometheus Operator 通过 ServiceMonitor 经 mTLS 拉取各副本私有 <code>:9090/metrics</code> 端口。</p>
-  <p data-lang="en">Access logs correlate every hop by <code>trace_id</code> without trace sampling loss. Prometheus Operator configures mTLS scraping of each ready pod's private <code>:9090/metrics</code> port via ServiceMonitor resources.</p>
+  <p data-lang="zh">访问日志通过 <code>trace_id</code> 串联 Gateway 与下游每一跳，并完整保留（不跟随采样丢弃）；Prometheus Operator 通过单个 Gateway ServiceMonitor 经 mTLS 拉取各 Gateway 就绪副本的私有 <code>:9090/metrics</code> 端口。</p>
+  <p data-lang="en">Access logs correlate every hop by <code>trace_id</code> without trace sampling loss. Prometheus Operator configures mTLS scraping of each ready Gateway pod's private <code>:9090/metrics</code> port via a Gateway ServiceMonitor resource.</p>
 
   <div class="mermaid-wrap"><pre class="mermaid">sequenceDiagram
     autonumber
@@ -281,14 +281,12 @@
     P2-&gt;&gt;P4: Export the Order span</pre></div>
 
   <div class="mermaid-wrap"><pre class="mermaid">flowchart TD
-    M["ServiceMonitor per workload"] --&gt;|Select Services by label| S["Internal Services with a metrics port"]
+    M["Gateway ServiceMonitor"] --&gt;|Select Gateway Service by label| S["Gateway Service with metrics port 9090"]
     M --&gt; O["Prometheus Operator"]
     O --&gt;|Configure discovery| P["Prometheus"]
-    S -.-&gt;|Identify pod endpoints| P
+    S -.-&gt;|Identify ready Gateway pods| P
     P --&gt;|GET /metrics over mTLS| A["Gateway replica 1"]
-    P --&gt;|GET /metrics over mTLS| B["Gateway replica 2"]
-    P --&gt;|GET /metrics over mTLS| C["Orders"]
-    P --&gt;|GET /metrics over mTLS| D["Support"]</pre></div>
+    P --&gt;|GET /metrics over mTLS| B["Gateway replica 2"]</pre></div>
 
   <h2 id="section-10">
     <span data-lang="zh">10. MCP Apps 与免认证 UI 渲染器（如 A2UI）</span>
@@ -325,6 +323,19 @@
     <li><span data-lang="zh"><strong>免 OAuth 弹窗</strong>：<code>/.well-known/oauth-protected-resource/mcp/a2ui</code> 返回 HTTP 404，其余业务组继续返回 OAuth 元数据与 401 质询。</span><span data-lang="en"><strong>No OAuth prompt:</strong> <code>/.well-known/oauth-protected-resource/mcp/a2ui</code> returns HTTP 404 while protected groups continue to return OAuth metadata and HTTP 401 challenges.</span></li>
     <li><span data-lang="zh"><strong>按组隔离资源与指令合成</strong>：<code>resources/list</code> 和 <code>resources/read</code> 仅暴露当前分组有可见工具的服务资源（<code>/mcp/orders</code> 看不到 <code>a2ui</code> 资源）；Gateway 自动合并上游与 <code>toolGroupSettings.&lt;group&gt;.instructions</code>，并可按路由或分组浅拷贝追加 <code>descriptionSuffix</code>。</span><span data-lang="en"><strong>Group-scoped resources and instructions:</strong> <code>resources/list</code> and <code>resources/read</code> expose only resources from services with at least one visible tool in the active group. Gateway merges upstream and <code>toolGroupSettings.&lt;group&gt;.instructions</code> and optionally appends <code>descriptionSuffix</code> without mutating the cached catalog.</span></li>
     <li><span data-lang="zh"><strong>安全日志</strong>：匿名请求记录 <code>caller: "anonymous"</code>、空用户字段和共享 <code>trace_id</code>；未知资源 URI 与 HTML 正文严禁写入日志、Span 或指标。</span><span data-lang="en"><strong>Safe logging:</strong> Anonymous requests log <code>caller: "anonymous"</code> with empty user fields and a shared <code>trace_id</code>. Unknown resource URIs and HTML payloads never appear in logs, spans or metrics.</span></li>
+  </ul>
+
+  <h2 id="section-11">
+    <span data-lang="zh">11. 生产韧性、过载保护与优雅摘流</span>
+    <span data-lang="en">11. Production resilience, load shedding &amp; graceful draining</span>
+  </h2>
+  <p data-lang="zh">Gateway 与前置 Ingress 控制器解耦，自身在每个副本内存中提供上游熔断、并发过载保护、显式幂等重试、Entra 断网容错与通用 Kubernetes 健康摘流能力：</p>
+  <p data-lang="en">Gateway stays decoupled from any specific Ingress controller and provides per-replica circuit breaking, concurrency load shedding, opt-in idempotent retries, Entra key-outage tolerance, and generic Kubernetes health/draining controls:</p>
+  <ul>
+    <li><span data-lang="zh"><strong>全局与单目标过载保护</strong>：<code>resilience.maxInflightRequests</code>（默认 512）在认证和读取 MCP 请求体前立即拒绝超载流量并返回 HTTP 503 + <code>Retry-After</code>；<code>maxConcurrentRequests</code>（默认 128）隔离慢目标，并同步限定上游 mTLS 连接池的 <code>MaxIdleConnsPerHost</code> 与 <code>MaxConnsPerHost</code>（关闭自动解压以原样透传 gzip）。</span><span data-lang="en"><strong>Global and per-target load shedding:</strong> <code>resilience.maxInflightRequests</code> (default 512) rejects excess requests with HTTP 503 + <code>Retry-After</code> before authentication or reading MCP bodies; per-target <code>maxConcurrentRequests</code> (default 128) isolates slow targets and sizes each mTLS pool (<code>MaxIdleConnsPerHost</code> = <code>MaxConnsPerHost</code>, with <code>DisableCompression: true</code> for byte-for-byte gzip passthrough).</span></li>
+    <li><span data-lang="zh"><strong>按目标熔断器</strong>：覆盖 REST、MCP <code>tools/call</code> 与 <code>resources/read</code>。仅网络错误、超时与 HTTP 502/503/504 计为失败，业务错误（4xx/500、JSON-RPC 错误、<code>isError</code> 工具结果）不计入。熔断打开后先完成鉴权再快速失败（REST 503 <code>UPSTREAM_UNAVAILABLE</code> + <code>Retry-After</code>；MCP 返回 <code>isError</code> 或 JSON-RPC 内部错误）。</span><span data-lang="en"><strong>Per-target circuit breaker:</strong> Covers REST, MCP <code>tools/call</code>, and <code>resources/read</code>. Only transport errors, timeouts, and HTTP 502/503/504 count as failures (4xx/500, JSON-RPC errors, and tool <code>isError</code> do not). Open circuits still authorize first, then fail fast (REST 503 <code>UPSTREAM_UNAVAILABLE</code> + <code>Retry-After</code>; MCP <code>isError</code> or JSON-RPC internal error).</span></li>
+    <li><span data-lang="zh"><strong>显式幂等重试与按目标超时</strong>：所有操作默认 0 重试；仅显式声明 <code>x-retry.allowed: true</code> 的无 Body GET 在 <code>httptrace</code> 确认未写出请求字节的连接失败或 HTTP 502/503 时按全抖动、单目标重试预算与 <code>Retry-After</code> 重试，绝不重试读超时、504 或发出后断连。支持按目标配置 <code>restTimeout</code> 与 <code>mcpTimeout</code>（上限 300s），自动推导服务 <code>WriteTimeout</code>。</span><span data-lang="en"><strong>Opt-in idempotent retries &amp; per-target deadlines:</strong> All operations default to zero retries. Only bodyless GETs with explicit <code>x-retry.allowed: true</code> retry on verified pre-send connection failures or HTTP 502/503 (never read timeouts, 504, or post-send resets), using full jitter, a per-target budget, and <code>Retry-After</code>. Per-target <code>restTimeout</code> and <code>mcpTimeout</code> (max 300s) automatically raise server <code>WriteTimeout</code>.</span></li>
+    <li><span data-lang="zh"><strong>健康探针、优雅摘流与 Entra 容错</strong>：主 HTTPS 端口暴露免认证 <code>GET /healthz</code> 与 <code>GET /readyz</code>（在首次目录发现完成后就绪）；收到 SIGTERM 后立即将 <code>/readyz</code> 切为 503，继续服务 <code>drainDelay</code>（默认 15s）后再优雅关闭 <code>shutdownTimeout</code>（默认 20s）。Entra 刷新失败时沿用上次有效公钥直至 <code>entra.maxKeyAge</code>（默认 24h）。本地密码模式需要 <code>MCP_GATEWAY_LOCAL_AUTH=development</code>，Helm 生产 <code>eks</code> 平台拒绝渲染。</span><span data-lang="en"><strong>Health probes, graceful drain &amp; Entra resilience:</strong> The main HTTPS listener serves unauthenticated <code>GET /healthz</code> and <code>GET /readyz</code> (ready after the first discovery pass). On SIGTERM, <code>/readyz</code> immediately flips to 503 while serving continues for <code>drainDelay</code> (default 15s) before graceful shutdown (<code>shutdownTimeout</code>, default 20s). Entra retains last-known-good signing keys across metadata outages up to <code>entra.maxKeyAge</code> (default 24h). Local mode requires <code>MCP_GATEWAY_LOCAL_AUTH=development</code> and is blocked on Helm <code>platform: eks</code>.</span></li>
   </ul>
 </main>
 </body>

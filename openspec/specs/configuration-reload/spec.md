@@ -27,20 +27,20 @@ The Gateway team SHALL own route and access policy files. Workloads SHALL use re
 - **AND** the API host serves only `/mcp/*`, approved REST routes and protected-resource metadata while the auth host serves only `/auth/login` or OAuth authorization endpoints, and neither host exposes `:9090/metrics`
 
 ### Requirement: Activate only valid settings
-Each process SHALL validate required settings before serving and validate each replacement before publishing it. An invalid update SHALL leave the last valid settings in use and produce a structured rejection event.
+Each process SHALL validate required settings before serving and validate each replacement before publishing it, including live TLS certificate, private key, and CA bundle reloads at both the Gateway and receiving services (`serverAuth` usage, chain trust, expiry, and TLS session tickets disabled). An invalid update SHALL leave the last valid settings in use and produce a structured rejection event once per distinct invalid state.
 
 #### Scenario: No valid start
 - **WHEN** a required file is invalid at first startup and no valid state exists
 - **THEN** the process stops without serving traffic
 
 #### Scenario: E08 Reject a malformed policy
-- **WHEN** a pod receives a malformed `permissions.yaml` after a successful load
-- **THEN** prior allow and deny decisions stay in force and a rejection event identifies the component without exposing its contents
+- **WHEN** a pod receives a malformed `permissions.yaml` after a successful load and polling ticks repeat while the invalid content is unchanged
+- **THEN** prior allow and deny decisions stay in force and a single structured rejection event identifies the component without exposing its contents or flooding repeated identical errors
 
 #### Scenario: Rotate three independent TLS files
-- **WHEN** the certificate, private key and trusted CA bundle arrive as separate files from separate Secrets
-- **THEN** the process keeps the previous set while the certificate and key disagree or the bundle is invalid
-- **AND** new TLS connections use the valid replacement set without restarting the pod
+- **WHEN** the certificate, private key and trusted CA bundle arrive as separate files from separate Secrets at either the Gateway or a receiving service (including rotation to a new CA)
+- **THEN** the process keeps the previous set while the certificate and key disagree, extended key usage is invalid, or the bundle does not verify the chain
+- **AND** once the valid replacement set is present, new TLS handshakes immediately use the new server certificate and verify clients against the new CA pool without restarting the pod or resuming stale session tickets
 
 #### Scenario: Rotate Entra OAuth client and state keys
 - **WHEN** `entra.oauth` is enabled and the mounted `client-secret` or one-to-two-line `state-key` file updates
@@ -77,3 +77,54 @@ The Gateway SHALL reload routes and permissions, including Entra group mappings 
 #### Scenario: Revoke a caller grant
 - **WHEN** a service reloads a policy removing the Gateway’s business action
 - **THEN** it denies the next affected request on an open mTLS connection even with a valid internal token
+
+### Requirement: Check routes and role permissions before publication
+Each reader SHALL reject malformed settings at startup and preserve the last valid snapshot on a failed reload, rejecting unknown `permissions.yaml` fields and reserved system actions (`catalog.read`, `metrics.read`, `auth.login`) in `roles`. A service needs a decimal port from 1 to 65535. Each REST binding requires an OpenAPI path and each tool requires an MCP path. Role keys, callers, and permissions SHALL be nonempty exact values without whitespace or wildcards.
+
+#### Scenario: Validate only the protocols in use
+- **WHEN** a replacement removes a required discovery path or supplies an invalid port
+- **THEN** publication fails and prior routes keep working
+- **AND** a valid single-protocol service or a discovery-only service can still load
+
+#### Scenario: Distinguish errors from revocation
+- **WHEN** a grant contains whitespace or a wildcard, a YAML field name is misspelled (such as `acton` instead of `action`), or a role includes `catalog.read`, `metrics.read`, or `auth.login`
+- **THEN** the update fails at both the Gateway and receiving services and the active policy version and decisions stay unchanged
+- **AND** an explicit empty permission list revokes access and valid Entra group names keep their spaces
+
+### Requirement: Complete the optional Minikube edge deployment
+The Minikube edge update SHALL provision an enabled A2UI workload with its internal Service, workload certificate and Gateway-only network policy. It SHALL preserve the existing root of trust, unrelated workload certificates and Services.
+
+#### Scenario: Enable A2UI on the base overlay
+- **WHEN** the edge update enables A2UI for the first time
+- **THEN** it waits for its certificate before checking the workload Secret, applies the required internal resources and checks the A2UI rollout without adding a public A2UI ingress
+
+#### Scenario: Leave A2UI disabled
+- **WHEN** the edge update runs with the default values
+- **THEN** it creates no A2UI resources and adds no A2UI waits or Secret requirements
+
+### Requirement: Keep local authentication out of production
+The Gateway SHALL start in local mode only when the environment variable `MCP_GATEWAY_LOCAL_AUTH` equals `development`; otherwise local-mode startup SHALL fail before any listener serves traffic. Entra mode SHALL NOT need the variable. The Helm chart SHALL default to Entra mode and SHALL refuse to render local mode for `platform: eks`.
+
+#### Scenario: Start local mode without the opt-in
+- **WHEN** an operator starts the Gateway with `--auth-mode=local` and `MCP_GATEWAY_LOCAL_AUTH` unset
+- **THEN** startup fails with a `startup_failed` event whose component is `auth-mode`, and no listener opens
+
+#### Scenario: Start local mode for development
+- **WHEN** the local demo or end-to-end test starts the Gateway with `--auth-mode=local` and `MCP_GATEWAY_LOCAL_AUTH=development`
+- **THEN** local sign-in works as specified in `local-authentication`
+
+#### Scenario: Render local mode for EKS
+- **WHEN** an operator renders the chart with `platform: eks` and `authMode: local`
+- **THEN** rendering fails with a message that local mode is for development only
+- **AND** rendering the chart with no `authMode` override selects Entra mode
+
+### Requirement: Verify receiver DNS SANs on mTLS reload and enforce strict service config bounds
+When expected DNS names are configured for a receiving service's mTLS listener, initial loading and hot-reload SHALL verify that the server leaf certificate contains every expected DNS Subject Alternative Name before activating the replacement. Starter demo configurations SHALL reject unknown YAML fields and missing required listener, policy, TLS, or verification settings at startup, and Entra Gateway configurations SHALL require `maxKeyAge` to be at least fifteen minutes.
+
+#### Scenario: Reject a hot-reloaded certificate issued for a different service under the same CA
+- **WHEN** a receiving service configured with expected DNS names receives a valid certificate-and-key pair signed by the trusted CA for a different service's DNS SAN
+- **THEN** the reload is rejected with a structured `reload_rejected` event and existing handshakes keep using the previous valid server certificate
+
+#### Scenario: Reject incomplete demo settings or sub-interval Entra key age at startup
+- **WHEN** a starter demo starts with an unknown YAML field or an empty `listen` or `permissions` path, or the Gateway starts in Entra mode with `maxKeyAge` shorter than 15 minutes
+- **THEN** startup fails immediately with a structured configuration error before serving traffic

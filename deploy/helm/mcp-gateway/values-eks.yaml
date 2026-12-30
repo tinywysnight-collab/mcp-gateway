@@ -38,19 +38,35 @@ entra:
 workloads:
   gateway:
     replicas: 2
+    drainDelay: 15s
+    shutdownTimeout: 20s
+    terminationGracePeriodSeconds: 45
+    trustedProxyHops: 1
     image:
       repository: 123456789012.dkr.ecr.us-east-1.amazonaws.com/mcp-gateway/gateway
       tag: v1
       pullPolicy: IfNotPresent
-  order:
+  mcpNotes:
     enabled: true
     image:
-      repository: 123456789012.dkr.ecr.us-east-1.amazonaws.com/mcp-gateway/orders
+      repository: 123456789012.dkr.ecr.us-east-1.amazonaws.com/mcp-gateway/mcp-notes
       tag: v1
       pullPolicy: IfNotPresent
-  support:
+  mcpProjects:
     enabled: true
     image:
-      repository: 123456789012.dkr.ecr.us-east-1.amazonaws.com/mcp-gateway/support
+      repository: 123456789012.dkr.ecr.us-east-1.amazonaws.com/mcp-gateway/mcp-projects
+      tag: v1
+      pullPolicy: IfNotPresent
+  restProfile:
+    enabled: true
+    image:
+      repository: 123456789012.dkr.ecr.us-east-1.amazonaws.com/mcp-gateway/rest-profile
+      tag: v1
+      pullPolicy: IfNotPresent
+  restReports:
+    enabled: true
+    image:
+      repository: 123456789012.dkr.ecr.us-east-1.amazonaws.com/mcp-gateway/rest-reports
       tag: v1
       pullPolicy: IfNotPresent

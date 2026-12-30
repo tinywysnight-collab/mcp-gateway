@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"example.com/mcp-gateway/sdk/testkit"
+	"example.com/mcp-gateway/internal/testkit"
 	"go.yaml.in/yaml/v3"
 )
 

@@ -9,6 +9,9 @@ spec:
       containers:
         - name: gateway
           args: ["--auth-mode=local", "--config=/etc/settings/settings.yaml"]
+          env:
+            - name: MCP_GATEWAY_LOCAL_AUTH
+              value: development
           volumeMounts:
             - {name: accounts, mountPath: /etc/accounts, readOnly: true}
             - {name: local-signing, mountPath: /etc/local-signing, readOnly: true}

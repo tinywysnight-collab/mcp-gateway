@@ -1,14 +1,12 @@
 **
 !go.mod
 !go.sum
-!sdk/
-!sdk/go.mod
-!sdk/go.sum
-!sdk/**/*.go
 !cmd/
 !cmd/**/*.go
 !internal/
 !internal/**/*.go
+!pkg/
+!pkg/**/*.go
 !demos/
 !demos/**/*.go
 **/*_test.go

@@ -1,13 +1,14 @@
 package review_test
 
 import (
-	"example.com/mcp-gateway/sdk/policy"
-	"example.com/mcp-gateway/internal/routes"
-	"example.com/mcp-gateway/sdk/telemetry"
-	"go.yaml.in/yaml/v3"
 	"os"
 	"slices"
 	"testing"
+
+	"example.com/mcp-gateway/internal/policy"
+	"example.com/mcp-gateway/internal/routes"
+	"example.com/mcp-gateway/internal/telemetry"
+	"go.yaml.in/yaml/v3"
 )
 
 // This test loads the proposed configs through the real filters. It does not
@@ -35,23 +36,28 @@ func TestVisibilityMatrix(t *testing.T) {
 		user, group string
 		want        []string
 	}{
-		{"alex", "orders", []string{"get_order", "list_orders"}},
-		{"alex", "support", []string{"get_order", "get_ticket", "list_tickets"}},
-		{"sam", "orders", []string{}},
-		{"sam", "support", []string{"get_ticket", "list_tickets"}},
+		{"alex", "notes", []string{"get_note", "list_notes"}},
+		{"alex", "projects", []string{"get_project", "list_projects"}},
+		{"alex", "workspace", []string{"get_note", "get_project", "list_notes", "list_projects"}},
+		{"sam", "notes", []string{}},
+		{"sam", "projects", []string{"get_project", "list_projects"}},
+		{"sam", "workspace", []string{"get_project", "list_projects"}},
 	} {
 		t.Run(tc.user+"-"+tc.group, func(t *testing.T) {
 			roles := accounts.Users[tc.user].Roles
 			if got := g.ListTools(tc.group, roles); !slices.Equal(got, tc.want) {
 				t.Fatalf("got %v want %v", got, tc.want)
 			}
-			for _, name := range []string{"get_order", "list_orders", "get_ticket", "list_tickets"} {
+			for _, name := range []string{"get_note", "list_notes", "get_project", "list_projects"} {
 				r, ok := g.Tool(tc.group, name, roles, &telemetry.Access{})
 				if ok != slices.Contains(tc.want, name) {
 					t.Fatalf("call differs from list: %s", name)
 				}
-				if ok && name == "get_order" && r.Service != "order" {
-					t.Fatal("shared tool routed to wrong service")
+				if ok && name == "get_note" && r.Service != "mcp-notes" {
+					t.Fatal("tool routed to wrong service")
+				}
+				if ok && name == "get_project" && r.Service != "mcp-projects" {
+					t.Fatal("tool routed to wrong service")
 				}
 			}
 		})

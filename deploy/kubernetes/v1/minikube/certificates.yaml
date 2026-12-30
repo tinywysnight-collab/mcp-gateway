@@ -69,10 +69,10 @@ spec:
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
-  name: order-tls
+  name: mcp-notes-tls
   namespace: business
 spec:
-  secretName: order-tls
+  secretName: mcp-notes-tls
   duration: 2160h
   renewBefore: 360h
   privateKey:
@@ -80,8 +80,8 @@ spec:
     size: 256
     encoding: PKCS8
   dnsNames:
-    - order.business.svc.cluster.local
-    - order.internal.company.com
+    - mcp-notes.business.svc.cluster.local
+    - mcp-notes.internal.company.com
   usages:
     - server auth
     - client auth
@@ -95,10 +95,10 @@ spec:
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
-  name: support-tls
+  name: mcp-projects-tls
   namespace: business
 spec:
-  secretName: support-tls
+  secretName: mcp-projects-tls
   duration: 2160h
   renewBefore: 360h
   privateKey:
@@ -106,8 +106,60 @@ spec:
     size: 256
     encoding: PKCS8
   dnsNames:
-    - support.business.svc.cluster.local
-    - support.internal.company.com
+    - mcp-projects.business.svc.cluster.local
+    - mcp-projects.internal.company.com
+  usages:
+    - server auth
+    - client auth
+    - digital signature
+    - key encipherment
+  issuerRef:
+    name: mcp-gateway-ca
+    kind: ClusterIssuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: rest-profile-tls
+  namespace: business
+spec:
+  secretName: rest-profile-tls
+  duration: 2160h
+  renewBefore: 360h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    encoding: PKCS8
+  dnsNames:
+    - rest-profile.business.svc.cluster.local
+    - rest-profile.internal.company.com
+  usages:
+    - server auth
+    - client auth
+    - digital signature
+    - key encipherment
+  issuerRef:
+    name: mcp-gateway-ca
+    kind: ClusterIssuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: rest-reports-tls
+  namespace: business
+spec:
+  secretName: rest-reports-tls
+  duration: 2160h
+  renewBefore: 360h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    encoding: PKCS8
+  dnsNames:
+    - rest-reports.business.svc.cluster.local
+    - rest-reports.internal.company.com
   usages:
     - server auth
     - client auth

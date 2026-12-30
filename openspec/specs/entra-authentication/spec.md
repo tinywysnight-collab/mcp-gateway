@@ -60,7 +60,7 @@ The Gateway SHALL match the verified tenant and exact values of `groups` against
 - **AND** a change only in Entra group membership takes effect when a token carrying the new membership is presented
 
 ### Requirement: Trust only the configured issuer's signing keys
-The Gateway SHALL select a key by key ID (`kid`) only from the configured tenant's trusted signing keys. It SHALL refresh those keys without a restart and reject tokens it cannot verify.
+The Gateway SHALL select a key by key ID (`kid`) only from the configured tenant's trusted signing keys. It SHALL refresh those keys without a restart and reject tokens it cannot verify. If a refresh fails, it SHALL keep the last successfully fetched key set until that set reaches a configured maximum age (default 24 hours). Each failed refresh SHALL produce an event and a metric. A key SHALL be dropped as soon as a successful refresh no longer lists it.
 
 #### Scenario: Select a trusted signing key
 - **WHEN** the configured tenant's OpenID Connect metadata gives a signing key URL with a fixed query and the key set includes other key types
@@ -72,8 +72,21 @@ The Gateway SHALL select a key by key ID (`kid`) only from the configured tenant
 - **THEN** a valid user token signed with that key passes authentication
 - **AND** a token with an unresolved key ID is rejected with HTTP 401 and no business request
 
+#### Scenario: Survive an Entra metadata outage
+- **WHEN** Entra metadata is unreachable for two hours after a successful key refresh
+- **THEN** tokens signed with keys from the last successful set still pass authentication
+- **AND** the Gateway emits a `reload_rejected` event for each failed refresh and exposes the age of its current key set as a metric
+
+#### Scenario: Stop trusting keys past the maximum age
+- **WHEN** no refresh has succeeded within the configured maximum key age
+- **THEN** the Gateway rejects every Entra token with HTTP 401 until a refresh succeeds
+
+#### Scenario: Drop a retired key immediately
+- **WHEN** a successful refresh no longer lists a key ID that the previous set contained
+- **THEN** a token signed with the retired key is rejected with HTTP 401
+
 ### Requirement: Broker OAuth 2.1 authorization for MCP clients
-When `entra.oauth` is configured in Entra mode, the Gateway SHALL expose OAuth 2.1 protected-resource metadata, authorization-server metadata and stateless authorization-code endpoints with PKCE S256 backed by Microsoft Entra ID, while continuing to accept direct Entra v2.0 bearer tokens. Broker tokens SHALL remain bound to the approved client and exact `/mcp/{group}` resource URL.
+When `entra.oauth` is configured in Entra mode, the Gateway SHALL expose OAuth 2.1 protected-resource metadata, authorization-server metadata and stateless authorization-code endpoints with PKCE S256 backed by Microsoft Entra ID, while continuing to accept direct Entra v2.0 bearer tokens. Browser consent and state `__Host-` cookies SHALL be scoped per flow and cleared after use. Broker tokens SHALL remain bound to the approved client and exact `/mcp/{group}` resource URL.
 
 #### Scenario: Challenge and discover per-group OAuth metadata
 - **WHEN** an unauthenticated MCP client calls `/mcp/all` or `/mcp/orders` with OAuth brokering enabled
@@ -82,8 +95,12 @@ When `entra.oauth` is configured in Entra mode, the Gateway SHALL expose OAuth 2
 
 #### Scenario: Authorize preauthorized or dynamically registered clients
 - **WHEN** a preauthorized client initiates `GET /oauth/authorize` with a matching HTTPS or loopback callback, PKCE S256 challenge, `state` and configured `/mcp/{group}` resource
-- **THEN** the Gateway redirects (`302`) directly to Microsoft Entra with a sealed state cookie, while `/oauth/register` returns HTTP 404 and `POST /oauth/authorize` returns HTTP 405
-- **AND** when `preauthorizedClients` is omitted, dynamically registered clients obtain browser consent first and cancelling consent redirects (`303`) to the validated callback with `error=access_denied` and original `state`
+- **THEN** the Gateway redirects (`302`) directly to Microsoft Entra with a per-flow sealed state cookie, while `/oauth/register` returns HTTP 404 and `POST /oauth/authorize` returns HTTP 405
+- **AND** when `preauthorizedClients` is omitted, dynamically registered clients obtain browser consent first using a per-flow consent cookie and cancelling consent redirects (`303`) to the validated callback with `error=access_denied` and original `state`
+
+#### Scenario: Complete two concurrent browser OAuth flows independently
+- **WHEN** a user initiates two OAuth login flows concurrently in the same browser (for example `/mcp/notes` and `/mcp/projects`, in either preauthorized or interactive-consent mode) before completing the first callback
+- **THEN** each flow reads and clears its own flow-scoped `__Host-` consent and state cookies and both callbacks complete without overwriting or invalidating the other flow
 
 #### Scenario: Enforce PKCE, single-group binding and rotating state keys across replicas
 - **WHEN** a client exchanges or refreshes a broker grant across Gateway replicas, including during a two-key `state-key` rotation
@@ -97,3 +114,11 @@ When `entra.oauth` is enabled and an MCP tool group is explicitly configured wit
 - **WHEN** an unauthenticated MCP client probes `/.well-known/oauth-protected-resource/mcp/a2ui` or calls `/mcp/a2ui` while `entra.oauth` is enabled and `a2ui` is configured with `auth: none`
 - **THEN** the Gateway returns HTTP 404 for the protected-resource metadata path and serves `/mcp/a2ui` directly with no `WWW-Authenticate` challenge
 - **AND** `/mcp/orders` and `/.well-known/oauth-protected-resource/mcp/orders` continue to require OAuth authentication
+
+### Requirement: Verify cached Entra keys without blocking on network refreshes
+Verifying a token signed by a cached Entra key ID SHALL NOT wait on in-flight periodic or unknown-`kid` metadata and JWKS refreshes. Unknown-`kid` refreshes SHALL be rate-limited, coalesced across concurrent misses under a detached bounded timeout immune to caller cancellation, and recorded as structured `log_type: "event"` logs.
+
+#### Scenario: Keep cached key verification fast during a slow refresh
+- **WHEN** a scheduled refresh or rate-limited unknown-`kid` refresh encounters a slow Entra discovery or JWKS endpoint, or the request that triggered an unknown-`kid` refresh disconnects mid-fetch
+- **THEN** concurrent requests presenting tokens signed by an already cached `kid` verify without waiting for the network refresh
+- **AND** the detached coalesced refresh still completes within its own timeout and emits its structured `event` log record

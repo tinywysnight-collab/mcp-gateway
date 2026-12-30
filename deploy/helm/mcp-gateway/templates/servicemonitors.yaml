@@ -2,12 +2,6 @@
 {{- if .Values.monitoring.serviceMonitors.enabled }}
 {{- $sm := .Values.monitoring.serviceMonitors -}}
 {{- $targets := list (dict "name" "gateway" "dns" .Values.workloads.gateway.dns) -}}
-{{- if .Values.workloads.order.enabled }}
-{{- $targets = append $targets (dict "name" "order" "dns" .Values.workloads.order.dns) -}}
-{{- end }}
-{{- if .Values.workloads.support.enabled }}
-{{- $targets = append $targets (dict "name" "support" "dns" .Values.workloads.support.dns) -}}
-{{- end }}
 {{- range $i, $t := $targets }}
 {{- if gt $i 0 }}
 ---

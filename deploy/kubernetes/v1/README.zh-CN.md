@@ -1,6 +1,6 @@
 # MCP Gateway 部署手册
 
-适用于团队自行维护的 Amazon EKS（托管 Kubernetes）集群。Gateway、Orders 和 Support 将追踪发送到 OpenTelemetry Collector，再由 Tempo 写入 Amazon S3。Grafana 负责查询。
+适用于团队自行维护的 Amazon EKS（托管 Kubernetes）集群。Gateway 与四个零 SDK 示例服务（`mcp-notes`、`mcp-projects`、`rest-profile`、`rest-reports`）将追踪发送到 OpenTelemetry Collector，再由 Tempo 写入 Amazon S3。Grafana 负责查询。
 
 ## 01 选择部署模式
 
@@ -8,8 +8,8 @@
 
 | 部署目录 | 认证方式 | 使用场景 |
 | --- | --- | --- |
-| local | --auth-mode=local | 本地账号登录，使用已有 Prometheus |
-| entra | --auth-mode=entra | Microsoft Entra ID 登录，使用已有 Prometheus |
+| local | --auth-mode=local（需 `MCP_GATEWAY_LOCAL_AUTH=development`） | 仅限本地开发/试验，使用已有 Prometheus（Helm Chart 默认 `entra`，`eks` 平台拒绝 `local`） |
+| entra | --auth-mode=entra | 生产默认：Microsoft Entra ID 登录（含断网公钥沿用与健康/摘流探针） |
 | trial | 继承 local | 隔离试验，附带短期 Prometheus 和追踪配置 |
 
 > 上线前必验 · OpenSpec 6.12
@@ -22,8 +22,8 @@
 | 来源 | 目标 | 端口与限制 |
 | --- | --- | --- |
 | business 内的授权客户端 | gateway | 8443，标签 mcp-gateway-client=true |
-| Gateway | order、support | 8443，验证证书、调用方权限和用户范围 |
-| observability 内的 Prometheus | 每个就绪副本 | 9090，GET /metrics，要求 metrics.read |
+| Gateway | mcp-notes、mcp-projects、rest-profile、rest-reports | 8443，验证证书、调用方权限和内部 JWT `permissions`（各示例服务另在 Pod 内 `8081` 提供不暴露到 Service/NetworkPolicy 的纯 HTTP `/healthz`、`/readyz` 探针；对外 MCP 入口要求协议 `2025-06-18+` 并拒绝 JSON-RPC 批处理数组） |
+| observability 内的 Prometheus | Gateway 就绪副本 | 9090，GET /metrics，要求 metrics.read |
 
 ### 检查目标集群
 
@@ -45,21 +45,21 @@ aws sts get-caller-identity --query Account --output text
 
 每次发布应使用唯一版本。准备可写的私有镜像仓库和构建工具 Podman。命令中的 REGISTRY 和 TAG 由发布环境提供。构建平台须匹配集群节点架构。
 
-### 构建三个程序
+### 构建五个程序
 
 ```bash
 V1=deploy/kubernetes/v1
 : "${REGISTRY:?Set the approved private registry path}"
 : "${TAG:?Set a unique release tag}"
-for program in gateway orders support; do
+for program in gateway mcp-notes mcp-projects rest-profile rest-reports; do
   podman build -f "$V1/Dockerfile" --build-arg PROGRAM="$program" \
     -t "$REGISTRY/$program:$TAG" .
 done
 ```
 
-[Dockerfile](Dockerfile) 用 `golang:1.25-alpine` 编译，关闭 CGO。运行镜像基于 `scratch`，只含程序和根证书包，以 `65532:65532` 运行，根文件系统只读。镜像内没有 Shell、curl 或包管理器。
+[Dockerfile](Dockerfile) 用 `golang:1.27.5-alpine` 编译，关闭 CGO。运行镜像基于 `scratch`，只含程序和根证书包，以 `65532:65532` 运行，根文件系统只读。镜像内没有 Shell、curl 或包管理器。
 
-按团队流程推送并记录镜像摘要。Orders 的镜像名是 `orders`，Deployment、容器和 Service 名均为 `order`。
+按团队流程推送并记录镜像摘要。五个程序的 Deployment、容器和 Service 名称分别与程序名一致。
 
 ### 建立独立的发布副本
 
@@ -76,9 +76,9 @@ printf 'Release directory: %s\n' "$REL"
 
 | 文件 | 发布前修改 |
 | --- | --- |
-| base/gateway.yaml、order.yaml、support.yaml | 将三处示例地址替换为私有仓库的镜像名和摘要 |
+| base/gateway.yaml、base/demos.yaml | 将五处示例地址替换为私有仓库的镜像名和摘要 |
 | local/ 或 entra/ 下的 gateway-settings.yaml | 证书名、签发者、目标受众和认证参数。trial 读 local |
-| base/order-settings.yaml、base/support-settings.yaml | 服务证书名、内部签发者与各自的受众 |
+| base/*-settings.yaml | 四个示例服务的证书名、内部签发者与各自的受众 |
 | base/monitors.yaml、base/network.yaml | 核对监控命名空间、标签、端口与 TLS 服务名 |
 | external-secrets/ 下的清单 | 核对密钥存储名称、来源路径和目标命名空间 |
 | tracing/ 下的示例 | 核对追踪域名、证书、保留期、资源和 Grafana 标签 |
@@ -88,7 +88,7 @@ printf 'Release directory: %s\n' "$REL"
 
 ## 03 配置用户身份与权限
 
-两种模式都使用 `permissions.yaml` 定义角色和服务间授权。以 `permissions.example.yaml` 为模板，保留各接收方的 `catalog.read`、业务权限和独立的 `metrics.read` 授权。按下列两条路径选择一条。
+两种模式都使用 `permissions.yaml` 定义角色和服务间授权。以 `permissions.example.yaml` 为模板，保留各接收方的 `catalog.read`、业务权限和 Gateway 独立的 `metrics.read` 授权。按下列两条路径选择一条。
 
 ### Local · 本地账号
 
@@ -105,8 +105,10 @@ printf 'Release directory: %s\n' "$REL"
 ```yaml
 entraGroupRoles:
   "11111111-1111-4111-8111-111111111111":
-    'CORP\OrderReaders': [OrderReader]
-    'CORP\SupportReaders': [SupportReader]
+    'CORP\NotesReaders': [NotesReader]
+    'CORP\ProjectsReaders': [ProjectsReader]
+    'CORP\ProfileReaders': [ProfileReader]
+    'CORP\ReportsReaders': [ReportsReader]
 ```
 
 示例值必须替换。租户键与配置中的 `tenant` 一致。组键逐字匹配已验签令牌中的 `groups`。如果租户发出组对象 ID，就使用对应 ID。多个匹配角色的权限取并集。
@@ -118,7 +120,7 @@ entraGroupRoles:
 | 缺少配置租户的键 | 首次启动失败，热更新时保留上次有效版本 |
 
 > 认证隔离
-> Entra 不挂载本地账号和本地签名密钥，登录路径返回 404。用真实测试用户验收归属时，在两个服务的私有配置中设置 demoTenant、demoAlex 和 demoSam，填写测试租户与两个不同的用户对象 ID。
+> Entra 不挂载本地账号和本地签名密钥，登录路径返回 404。用真实测试用户验收时，使用已映射的 Entra 组并通过 `permissions` 声明验证访问范围与资源归属。
 
 ## 04 准备证书与 Secret
 
@@ -126,19 +128,19 @@ entraGroupRoles:
 
 ### 对照挂载范围
 
-除监控客户端外，表中对象都在 `business`。应用只读挂载完整目录，不使用 subPath。下表中的 NAME 分别为 gateway、order 和 support。
+除监控客户端外，表中对象都在 `business`。应用只读挂载完整目录，不使用 subPath。下表中的 NAME 分别为 gateway、mcp-notes、mcp-projects、rest-profile 和 rest-reports。
 
 | Kubernetes Secret | 文件名 | 使用方 |
 | --- | --- | --- |
 | NAME-tls-cert、NAME-tls-key | tls.crt、tls.key | 各自的工作负载 |
-| enterprise-ca | ca.crt | 三个工作负载 |
-| gateway-permissions | permissions.yaml | 三个工作负载 |
+| enterprise-ca | ca.crt | 五个工作负载 |
+| gateway-permissions | permissions.yaml | 五个工作负载 |
 | gateway-routes | routes.yaml | 仅 Gateway |
 | gateway-internal-signing | internal.key | 仅 Gateway |
-| internal-jwt-public | internal.pem | 仅 Orders 和 Support |
+| internal-jwt-public | internal.pem | 四个示例服务 |
 | gateway-users | users.yaml | 本地模式和 trial 的 Gateway |
 | gateway-local-signing、gateway-local-public | local.key、local.pem | 本地模式和 trial 的 Gateway |
-| collector-ca | ca.crt | 三个应用验证 Collector |
+| collector-ca | ca.crt | 五个应用验证 Collector |
 
 另在 `observability` 准备 `enterprise-ca`、`prometheus-scrape-cert` 和 `prometheus-scrape-key`，键名分别为 ca.crt、tls.crt 和 tls.key。ServiceMonitor 在自己的命名空间读取这些引用。追踪服务端证书见第 6 节。
 
@@ -146,7 +148,7 @@ entraGroupRoles:
 
 每个工作负载使用独立的证书与私钥。证书的使用者备用名称（SAN）同时包含公司域名和 Kubernetes 服务域名，并支持客户端与服务端认证。监控客户端证书要匹配授权中的调用方域名。
 
-本地令牌和内部令牌分别使用独立的 RSA 签名密钥，至少 2048 位。签名私钥使用未加密的 PKCS #8 PEM 文件，存入受保护的 Secret。验签公钥和密钥编号 `kid` 必须配套。不要复用 TLS 私钥。
+本地令牌和内部令牌分别使用独立的非对称签名密钥（支持 `ES256` 默认推荐、`EdDSA` 或至少 2048 位 `RS256`）。签名私钥使用未加密的 PKCS #8 PEM 文件，存入受保护的 Secret。Gateway 本地令牌重叠轮换使用 JWKS JSON（单密钥 PEM 仅放单把公钥）；`pkg/gwauth` 接收方同时支持 JWKS JSON 与多块 `PUBLIC KEY` PEM 热轮换（将多块 PEM 缩回单把公钥前，确保 `verify.kid` 为空或已更新为保留公钥的 `kid`），禁止复用 TLS 私钥。
 
 > 确认数据来源
 > 以第 2 节的 routes.yaml 和第 3 节的 permissions.yaml 为准。发布前核对 external-secrets/ 中每个 remoteRef.key。不要将真实口令、令牌或私钥写入发布目录。
@@ -203,7 +205,7 @@ aws eks create-pod-identity-association --cluster-name "$EKS_CLUSTER" \
 
 ### 先限制访问，再安装
 
-核对[入口策略](tracing/network.yaml)与实际标签。只允许 business 的三个应用访问 Collector 4318，Collector 访问 Tempo 4318，同命名空间的 Grafana 访问 Tempo 3200。检查其他策略是否额外放行。若限制出站，还要放行域名解析、上述连接、Tempo 到 S3 的 HTTPS 和 Pod Identity 的凭证请求。
+核对[入口策略](tracing/network.yaml)与实际标签。只允许 business 的五个应用访问 Collector 4318，Collector 访问 Tempo 4318，同命名空间的 Grafana 访问 Tempo 3200。检查其他策略是否额外放行。若限制出站，还要放行域名解析、上述连接、Tempo 到 S3 的 HTTPS 和 Pod Identity 的凭证请求。
 
 ```bash
 T="$REL/tracing"
@@ -237,7 +239,7 @@ gateway_kubectl -n observability get statefulset/tempo deployment/otel-collector
 
 ## 07 启用追踪并发布应用
 
-local 和 entra 默认不导出追踪。发布副本复用 [trial 的追踪补丁](trial/tracing.yaml)，保留认证模式和抓取周期。trial 已带补丁。若私有容器已有 env 列表，先合并变量，避免补丁覆盖。
+local 和 entra 默认不导出追踪。发布副本复用 [trial 的战略合并追踪补丁](trial/tracing.yaml)，按各 Deployment 与真实容器名追加 OTLP 环境变量和 CA 挂载，不会覆盖已有的 `env` 项（例如 `local` 模式必需的 `MCP_GATEWAY_LOCAL_AUTH=development`）。若集群未部署 Prometheus Operator，可在发布副本中去掉 `monitors.yaml`（Gateway 指标为被动拉取，无抓取端不会报错）。trial 已带追踪补丁。
 
 ### 渲染与服务端预检
 
@@ -252,8 +254,7 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources: [../$MODE]
 patches:
-  - target: {kind: Deployment, group: apps}
-    path: tracing.yaml
+  - path: tracing.yaml
 YAML
 fi
 kubectl kustomize "$APP_DIR" > "$REL/rendered.yaml"
@@ -285,14 +286,14 @@ done
 
 ```bash
 gateway_kubectl apply --server-side -f "$REL/rendered.yaml"
-for app in order support gateway; do
+for app in mcp-notes mcp-projects rest-profile rest-reports gateway; do
   gateway_kubectl -n business rollout status "deployment/$app" --timeout=5m
 done
 gateway_kubectl -n business get pods -l app.kubernetes.io/part-of=mcp-gateway
 gateway_kubectl -n observability get servicemonitors -l team=gateway
 ```
 
-预期三个工作负载均就绪，监控侧有三个 ServiceMonitor。还要看到两个目标的 `catalog_loaded` 事件并通过业务验收。仅凭端口就绪或监控正常无法确认工具列表完整。
+预期五个工作负载均就绪，监控侧有 Gateway 的 ServiceMonitor。还要看到四个目标的 `catalog_loaded` 事件并通过业务验收。仅凭端口就绪或监控正常无法确认工具列表完整。
 
 ## 08 验证业务入口
 
@@ -323,25 +324,25 @@ gateway_request() {
 ### 检查一次成功、一次拒绝和工具列表
 
 ```bash
-for id in 42 77; do
-  gateway_request -o /dev/null -D - "$ROOT/orders/$id" |
+for path in ws-eng/reports/RPT-101 ws-ops/reports/RPT-202; do
+  gateway_request -o /dev/null -D - "$ROOT/workspaces/$path" |
     awk 'tolower($1)=="x-trace-id:" || $1 ~ /^HTTP\//'
 done
 gateway_request -H 'Content-Type: application/json' \
   -H 'Accept: application/json, text/event-stream' \
   -H 'MCP-Protocol-Version: 2025-11-25' \
   --data-binary '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
-  "$ROOT/mcp/support" | jq '.result | {names:[.tools[].name],nextCursor}'
+  "$ROOT/mcp/workspace" | jq '.result | {names:[.tools[].name],nextCursor}'
 unset TOKEN
 ```
 
-示例用户 Alex 读取 42 和 77 分别得到 200 和 403。以上命令只读工具列表第一页。用模型上下文协议（MCP）客户端沿 nextCursor 读完所有页，分别核对 `/mcp/orders` 和 `/mcp/support`。
+示例用户 Alex 读取 `ws-eng/reports/RPT-101` 和 `ws-ops/reports/RPT-202` 分别得到 200 和 403。以上命令只读工具列表第一页。用模型上下文协议（MCP）客户端沿 nextCursor 读完所有页，分别核对 `/mcp/notes`、`/mcp/projects` 和 `/mcp/workspace`。
 
-Alex 在 support 依次看到 get_order、get_ticket、list_tickets。Sam 只看到后两个，直接调用 get_order 应收到未知工具错误，且 Orders 没有新增业务请求。
+Alex 在 workspace 看到 `get_note`、`list_notes`、`get_project`、`list_projects`。Sam 只看到项目相关工具，直接调用 `get_note` 应收到未知工具错误，且 `mcp-notes` 没有新增业务请求。
 
 ## 09 确认指标和日志
 
-Gateway、Orders 和 Support 都内嵌 Prometheus Exporter。Prometheus 主动抓取就绪副本。应用不需要配置 Prometheus 地址，也无需额外的 Exporter 容器。
+Gateway 内嵌 Prometheus Exporter。Prometheus 主动抓取就绪副本。应用不需要配置 Prometheus 地址，也无需额外的 Exporter 容器。
 
 ### 发现与隔离
 
@@ -350,14 +351,14 @@ Gateway、Orders 和 Support 都内嵌 Prometheus Exporter。Prometheus 主动�
 | Prometheus 选择器 | 选择 observability 中带 team=gateway 的 ServiceMonitor |
 | ServiceMonitor | 选择 business 的对应 Service，使用名为 metrics 的端口 |
 | HTTPS 抓取 | 9090/metrics，serverName 与该服务完整域名一致 |
-| 客户端身份 | 监控证书的域名匹配各接收方的 metrics.read 规则 |
+| 客户端身份 | 监控证书的域名匹配 Gateway 的 metrics.read 规则 |
 | 网络策略 | 仅 observability 中带 app.kubernetes.io/name=prometheus 的 Pod 可访问 |
 | 抓取周期 | local、entra 为 30 秒，trial 为 5 秒 |
 
 ### 在 Prometheus 中逐条执行
 
 ```promql
-up{namespace="business",service=~"gateway|order|support"}
+up{namespace="business",service="gateway"}
 
 sum by (service,decision,outcome) (
   rate(gateway_requests_total{namespace="business"}[5m])
@@ -368,7 +369,7 @@ sum by (operation) (
 )
 ```
 
-正常时每个就绪副本恰好有一个 `up=1`。三服务各一副本时应看到 3 个目标。隔离环境中将 Gateway 扩到两个副本后应看到 4 个目标。时延使用 `gateway_request_duration_seconds` 直方图，重试只统计首次调用之后的额外发送。
+正常时每个就绪的 Gateway 副本恰好有一个 `up=1`。隔离环境中将 Gateway 扩到两个副本后应看到 2 个目标。时延使用 `gateway_request_duration_seconds` 直方图，重试只统计首次调用之后的额外发送。
 
 ### 日志与追踪
 
@@ -378,12 +379,12 @@ sum by (operation) (
 
 ## 10 验证追踪写入和历史查询
 
-### 确认三个应用都已接入
+### 确认五个应用都已接入
 
-返回发布终端。核对每个 Deployment 的追踪变量。三者都应指向 `https://otel-collector.observability.svc.cluster.local:4318`，信任文件为 `/etc/collector/ca.crt`。应用地址不追加 `/v1/traces`，由 Go 导出器自动补齐。
+返回发布终端。核对每个 Deployment 的追踪变量。五者都应指向 `https://otel-collector.observability.svc.cluster.local:4318`，信任文件为 `/etc/collector/ca.crt`。应用地址不追加 `/v1/traces`，由 Go 导出器自动补齐。
 
 ```bash
-gateway_kubectl -n business get deployment gateway order support -o json |
+gateway_kubectl -n business get deployment gateway mcp-notes mcp-projects rest-profile rest-reports -o json |
   jq -r '.items[] | .metadata.name as $n |
     .spec.template.spec.containers[0].env[]? |
     select(.name=="OTEL_EXPORTER_OTLP_ENDPOINT" or
@@ -397,7 +398,7 @@ gateway_kubectl -n business get deployment gateway order support -o json |
 | 检查项 | 验收依据 |
 | --- | --- |
 | 近期请求 | 在 Explore 选择 Tempo，按第 8 节成功请求的 X-Trace-Id 查询 |
-| 跨服务关系 | 同一条 Trace 包含 Gateway 和 Orders 的父子 Span，与两侧日志一致 |
+| 跨服务关系 | 同一条 Trace 包含 Gateway 和下游服务的父子 Span，与两侧日志一致 |
 | 数据写入 | 等待 Tempo 完成数据块并上传，用获准的只读身份核对桶中新块的时间与大小 |
 | 历史读回 | 在隔离环境等目标块上传后，使用空 WAL 重建测试实例，再按原 ID 查到同一条 Trace |
 
@@ -434,7 +435,7 @@ done
 | 工具缺失 | 查看 catalog_unavailable，核对服务地址、证书、catalog.read 和元数据 |
 | 工具可见但请求被拒 | 核对用户角色、分组、调用方授权和记录归属，按 trace_id 追踪 |
 | 无监控目标 | 检查命名空间、选择器、Service 端口名和就绪端点 |
-| 目标存在但 up=0 | 核对网络、服务证书名、监控证书及接收方的 metrics.read |
+| 目标存在但 up=0 | 核对网络、服务证书名、监控证书及 Gateway 的 metrics.read |
 | 更新未生效 | 比较各 Pod 的版本事件，检查 reload_rejected 与 Secret 同步状态 |
 
 首次目录读取遇到网络错误、超时或 OpenAPI 的 502、503、504 时，Gateway 等待 1 秒再读一次。额外检查共用 3 秒时限。正常目录刷新周期为 1 分钟，恢复后记录 `catalog_loaded`。

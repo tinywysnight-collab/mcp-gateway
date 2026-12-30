@@ -5,10 +5,10 @@ users:
   alex:
     id: u-17
     enabled: true
-    roles: [OrderReader, SupportReader]
+    roles: [NotesReader, ProjectsReader, ProfileReader, ReportsReader]
     passwordHash: "<generated-hash-for-alex>"
   sam:
     id: u-23
     enabled: true
-    roles: [SupportReader]
+    roles: [ProjectsReader, ProfileReader, ReportsReader]
     passwordHash: "<generated-hash-for-sam>"

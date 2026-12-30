@@ -1,9 +1,14 @@
 package auth
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,7 +20,7 @@ import (
 	"time"
 
 	"example.com/mcp-gateway/internal/config"
-	"example.com/mcp-gateway/sdk/testkit"
+	"example.com/mcp-gateway/internal/testkit"
 )
 
 type entraMock struct {
@@ -432,4 +437,114 @@ func TestPreauthorizedLoginBoundaries(t *testing.T) {
 	}
 	_, _, err = b.Token(t.Context(), refresh)
 	testkit.Check(t, err)
+}
+
+func TestOAuthBrokerShortOuterExpiryCapsInternalJWT(t *testing.T) {
+	p := testkit.NewProvider(t)
+	var expiresIn atomic.Int32
+	expiresIn.Store(5)
+	tokenSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  p.Token(t, map[string]any{"oid": "entra-alex"}),
+			"token_type":    "Bearer",
+			"expires_in":    expiresIn.Load(),
+			"refresh_token": "entra-refresh-short",
+		})
+	}))
+	defer tokenSrv.Close()
+	tokenAddr, _ := url.Parse(tokenSrv.URL)
+	tr := testkit.RoundTrip(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/"+testkit.Tenant+"/oauth2/v2.0/token" {
+			req = req.Clone(req.Context())
+			req.URL.Host = tokenAddr.Host
+			return tokenSrv.Client().Transport.RoundTrip(req)
+		}
+		return p.Transport.RoundTrip(req)
+	})
+
+	secFile, keyFile := makeBrokerFiles(t, "secret")
+	cfg := config.Entra{
+		Tenant: testkit.Tenant, Application: testkit.Application, Scope: "gateway.access",
+		OAuth: &config.EntraOAuth{
+			PublicURL:           "https://gateway.internal.company.com",
+			IssuerURL:           "https://auth.internal.company.com",
+			ClientSecretFile:    secFile,
+			StateKeyFile:        keyFile,
+			PreauthorizedClients: map[string][]string{"vscode-copilot": {"https://vscode.dev/redirect"}},
+		},
+	}
+	entraV, err := NewEntra(t.Context(), cfg, tr)
+	testkit.Check(t, err)
+	broker, err := NewOAuthBroker(entraV, *cfg.OAuth)
+	testkit.Check(t, err)
+	now := time.Now().UTC().Truncate(time.Second)
+	broker.now = func() time.Time { return now }
+
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "internal.key")
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	testkit.Check(t, err)
+	pkcs8DER, err := x509.MarshalPKCS8PrivateKey(ecKey)
+	testkit.Check(t, err)
+	testkit.Check(t, os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8DER}), 0600))
+	signer, err := NewSigner(config.Signing{Issuer: "https://gw.test/internal", Kid: "k1", SigningKey: keyPath})
+	testkit.Check(t, err)
+
+	verifier := strings.Repeat("v", 43)
+	q := url.Values{
+		"response_type": {"code"}, "client_id": {"vscode-copilot"},
+		"redirect_uri": {"https://vscode.dev/redirect"},
+		"code_challenge": {pkceS256(verifier)}, "code_challenge_method": {"S256"},
+		"state": {"s1"}, "resource": {"https://gateway.internal.company.com/mcp/notes"},
+	}
+	target, stateCookie, err := broker.DirectAuthorize(q, func(g string) bool { return g == "notes" })
+	testkit.Check(t, err)
+	u, _ := url.Parse(target)
+	loc, err := broker.Callback(url.Values{"state": {u.Query().Get("state")}, "code": {"c1"}}, stateCookie)
+	testkit.Check(t, err)
+	ret, _ := url.Parse(loc)
+
+	// 1) Authorization code exchange with 5s outer expires_in vs 600s inner Entra JWT.
+	tokRes, _, err := broker.Token(t.Context(), url.Values{
+		"grant_type": {"authorization_code"}, "client_id": {"vscode-copilot"},
+		"redirect_uri": {"https://vscode.dev/redirect"}, "code": {ret.Query().Get("code")},
+		"code_verifier": {verifier},
+	})
+	testkit.Check(t, err)
+	outerDeadline := now.Add(5 * time.Second)
+	authedUser, err := broker.Authenticate(t.Context(), tokRes.AccessToken, "/mcp/notes")
+	testkit.Check(t, err)
+	if !authedUser.Expires.Equal(outerDeadline) {
+		t.Fatalf("auth-code User.Expires = %v, want %v", authedUser.Expires, outerDeadline)
+	}
+	internalRaw, err := signer.Internal(authedUser, "notes-api", []string{"note.read"})
+	testkit.Check(t, err)
+	parts := strings.Split(internalRaw, ".")
+	var claims struct {
+		Exp int64 `json:"exp"`
+	}
+	payloadBytes, err := decodeBase64URLTest(parts[1])
+	testkit.Check(t, err)
+	testkit.Check(t, json.Unmarshal(payloadBytes, &claims))
+	if claims.Exp > outerDeadline.Unix() {
+		t.Fatalf("internal JWT exp %d exceeded outer broker token exp %d", claims.Exp, outerDeadline.Unix())
+	}
+
+	// 2) Refresh token exchange with 4s outer expires_in also caps User.Expires and internal JWT exp.
+	expiresIn.Store(4)
+	refRes, _, err := broker.Token(t.Context(), url.Values{
+		"grant_type": {"refresh_token"}, "client_id": {"vscode-copilot"},
+		"refresh_token": {tokRes.RefreshToken},
+	})
+	testkit.Check(t, err)
+	refUser, err := broker.Authenticate(t.Context(), refRes.AccessToken, "/mcp/notes")
+	testkit.Check(t, err)
+	if !refUser.Expires.Equal(now.Add(4 * time.Second)) {
+		t.Fatalf("refresh User.Expires = %v, want %v", refUser.Expires, now.Add(4*time.Second))
+	}
+}
+
+func decodeBase64URLTest(seg string) ([]byte, error) {
+	return base64.RawURLEncoding.DecodeString(seg)
 }

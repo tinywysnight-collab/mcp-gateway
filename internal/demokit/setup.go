@@ -17,7 +17,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"example.com/mcp-gateway/internal/auth"
@@ -32,14 +31,43 @@ const (
 )
 
 type Ports struct {
-	Gateway, Order, Support                      string
-	GatewayMetrics, OrderMetrics, SupportMetrics string
+	Gateway                 string
+	MCPNotes, MCPProjects   string
+	RESTProfile, RESTReports string
+	GatewayMetrics          string
 }
 
 func DefaultPorts() Ports {
-	return Ports{"127.0.0.1:8443", "127.0.0.1:9441", "127.0.0.1:9442", "127.0.0.1:9090", "127.0.0.1:9091", "127.0.0.1:9092"}
+	return Ports{
+		Gateway:        "127.0.0.1:8443",
+		MCPNotes:       "127.0.0.1:9443",
+		MCPProjects:    "127.0.0.1:9444",
+		RESTProfile:    "127.0.0.1:9445",
+		RESTReports:    "127.0.0.1:9446",
+		GatewayMetrics: "127.0.0.1:9090",
+	}
 }
+
+func (p Ports) withDefaults() Ports {
+	d := DefaultPorts()
+	if p.MCPNotes == "" {
+		p.MCPNotes = d.MCPNotes
+	}
+	if p.MCPProjects == "" {
+		p.MCPProjects = d.MCPProjects
+	}
+	if p.RESTProfile == "" {
+		p.RESTProfile = d.RESTProfile
+	}
+	if p.RESTReports == "" {
+		p.RESTReports = d.RESTReports
+	}
+	return p
+}
+
 func DNS(name string) string { return name + ".business.svc.cluster.local" }
+
+var backendServices = []string{"mcp-notes", "mcp-projects", "rest-profile", "rest-reports"}
 
 type setup struct {
 	root string
@@ -83,7 +111,9 @@ func (s *setup) certificates() error {
 		return err
 	}
 	root := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	for i, name := range []string{"gateway", "order", "support", "client"} {
+	certs := append([]string{"gateway"}, backendServices...)
+	certs = append(certs, "client")
+	for i, name := range certs {
 		leaf, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
 			return err
@@ -112,17 +142,28 @@ func (s *setup) certificates() error {
 	}
 	return s.err
 }
+
 func (s *setup) signingKey(name string, readers ...string) error {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	var (
+		priv, pubKey any
+		err          error
+	)
+	if name == "internal" {
+		key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		priv, pubKey, err = key, &key.PublicKey, e
+	} else {
+		key, e := rsa.GenerateKey(rand.Reader, 2048)
+		priv, pubKey, err = key, &key.PublicKey, e
+	}
 	if err != nil {
 		return err
 	}
-	der, err := x509.MarshalPKCS8PrivateKey(key)
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
 	if err != nil {
 		return err
 	}
 	s.write("gateway/"+name+".key", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
-	pub, err := x509.MarshalPKIXPublicKey(key.Public())
+	pub, err := x509.MarshalPKIXPublicKey(pubKey)
 	if err != nil {
 		return err
 	}
@@ -169,11 +210,20 @@ func (s *setup) fixtures(review string, ports Ports) error {
 	if err := read("routes.yaml", &routes); err != nil {
 		return err
 	}
-	if routes.Services["order"] == nil || routes.Services["support"] == nil {
-		return errors.New("expected order and support routes")
+	addrs := map[string]string{
+		"mcp-notes":    ports.MCPNotes,
+		"mcp-projects": ports.MCPProjects,
+		"rest-profile": ports.RESTProfile,
+		"rest-reports": ports.RESTReports,
 	}
-	routes.Services["order"]["address"] = ports.Order
-	routes.Services["support"]["address"] = ports.Support
+	if routes.Services["mcp-notes"] == nil || routes.Services["mcp-projects"] == nil || routes.Services["rest-profile"] == nil || routes.Services["rest-reports"] == nil {
+		return errors.New("expected protocol guide demo routes")
+	}
+	for name, addr := range addrs {
+		if routes.Services[name] != nil {
+			routes.Services[name]["address"] = addr
+		}
+	}
 	s.yaml("gateway/routes.yaml", routes)
 
 	var rules struct {
@@ -187,10 +237,9 @@ func (s *setup) fixtures(review string, ports Ports) error {
 	if rules.Services == nil {
 		return errors.New("missing caller grants")
 	}
-	for _, name := range []string{"gateway", "order", "support"} {
-		rules.Services[name] = append(rules.Services[name], map[string]string{"caller": MonitoringDNS, "action": "metrics.read"})
-	}
-	for _, name := range []string{"gateway", "order", "support"} {
+	allProcesses := append([]string{"gateway"}, backendServices...)
+	rules.Services["gateway"] = append(rules.Services["gateway"], map[string]string{"caller": MonitoringDNS, "action": "metrics.read"})
+	for _, name := range allProcesses {
 		s.yaml(name+"/permissions.yaml", rules)
 	}
 	return s.err
@@ -198,7 +247,11 @@ func (s *setup) fixtures(review string, ports Ports) error {
 
 // Generate writes only to an empty directory. The caller selects loopback ports.
 func Generate(dir, review string, p Ports) error {
-	for _, addr := range []string{p.Gateway, p.Order, p.Support, p.GatewayMetrics, p.OrderMetrics, p.SupportMetrics} {
+	p = p.withDefaults()
+	for _, addr := range []string{
+		p.Gateway, p.MCPNotes, p.MCPProjects, p.RESTProfile, p.RESTReports,
+		p.GatewayMetrics,
+	} {
 		h, _, err := net.SplitHostPort(addr)
 		if err != nil || h != "127.0.0.1" {
 			return errors.New("demo requires IPv4 loopback")
@@ -211,7 +264,9 @@ func Generate(dir, review string, p Ports) error {
 	if err != nil || len(entries) != 0 {
 		return errors.New("choose an empty private output directory")
 	}
-	for _, name := range []string{"gateway", "order", "support", "client"} {
+	dirs := append([]string{"gateway"}, backendServices...)
+	dirs = append(dirs, "client")
+	for _, name := range dirs {
 		if err := os.Mkdir(filepath.Join(dir, name), 0700); err != nil {
 			return err
 		}
@@ -223,7 +278,7 @@ func Generate(dir, review string, p Ports) error {
 	if err := s.signingKey("local", "gateway"); err != nil {
 		return err
 	}
-	if err := s.signingKey("internal", "order", "support"); err != nil {
+	if err := s.signingKey("internal", backendServices...); err != nil {
 		return err
 	}
 	if err := s.fixtures(review, p); err != nil {
@@ -232,15 +287,34 @@ func Generate(dir, review string, p Ports) error {
 	server := func(name, addr, metrics string) config.Server {
 		return config.Server{Listen: addr, Metrics: metrics, Permissions: "permissions.yaml", TLS: config.TLS{Cert: "tls.crt", Key: "tls.key", CA: "ca.crt", DNS: DNS(name), CompanyDNS: name + ".internal.company.com"}}
 	}
-	targets := map[string]config.Target{"order": {Audience: "order-fulfillment-api", ServerName: DNS("order")}, "support": {Audience: "support-api", ServerName: DNS("support")}}
+	targets := map[string]config.Target{
+		"mcp-notes":    {Audience: "mcp-notes-api", ServerName: DNS("mcp-notes")},
+		"mcp-projects": {Audience: "mcp-projects-api", ServerName: DNS("mcp-projects")},
+		"rest-profile": {Audience: "rest-profile-api", ServerName: DNS("rest-profile")},
+		"rest-reports": {Audience: "rest-reports-api", ServerName: DNS("rest-reports")},
+	}
 	s.yaml("gateway/gateway.yaml", config.Gateway{
 		Server: server("gateway", p.Gateway, p.GatewayMetrics), Routes: "routes.yaml", Targets: targets,
-		Internal: config.Signing{Issuer: InternalIssuer, Kid: "internal-1", SigningKey: "internal.key"},
-		Local:    &config.Local{Users: "users.yaml", Audience: "mcp-gateway", Signing: config.Signing{Issuer: LocalIssuer, Kid: "local-1", SigningKey: "local.key"}, Verify: config.Verification{PublicKey: "local.pem", Kid: "local-1"}},
+		Internal:    config.Signing{Issuer: InternalIssuer, Kid: "internal-1", SigningKey: "internal.key"},
+		Local:       &config.Local{Users: "users.yaml", Audience: "mcp-gateway", Signing: config.Signing{Issuer: LocalIssuer, Kid: "local-1", SigningKey: "local.key"}, Verify: config.Verification{PublicKey: "local.pem", Kid: "local-1"}},
+		MCPPageSize: 1,
 	})
-	for _, svc := range []config.Server{server("order", p.Order, p.OrderMetrics), server("support", p.Support, p.SupportMetrics)} {
-		name, _, _ := strings.Cut(svc.TLS.DNS, ".")
-		s.yaml(fmt.Sprintf("%s/%s.yaml", name, name), config.Service{Server: svc, Issuer: InternalIssuer, Audience: targets[name].Audience, Verify: config.Verification{PublicKey: "internal.pem", Kid: "internal-1"}})
+	svcConfigs := []struct {
+		name string
+		addr string
+	}{
+		{"mcp-notes", p.MCPNotes},
+		{"mcp-projects", p.MCPProjects},
+		{"rest-profile", p.RESTProfile},
+		{"rest-reports", p.RESTReports},
+	}
+	for _, sc := range svcConfigs {
+		s.yaml(fmt.Sprintf("%s/%s.yaml", sc.name, sc.name), config.Service{
+			Server:   server(sc.name, sc.addr, ""),
+			Issuer:   InternalIssuer,
+			Audience: targets[sc.name].Audience,
+			Verify:   config.Verification{PublicKey: "internal.pem", Kid: "internal-1"},
+		})
 	}
 	return s.err
 }

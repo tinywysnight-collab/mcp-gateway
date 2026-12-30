@@ -20,13 +20,13 @@ import (
 
 	"example.com/mcp-gateway/internal/config"
 	"example.com/mcp-gateway/internal/demokit"
-	"example.com/mcp-gateway/sdk/testkit"
+	"example.com/mcp-gateway/internal/testkit"
 )
 
 func TestGatewayEntraOAuthBrokerEndToEnd(t *testing.T) {
-	t.Run("preauthorized", func(t *testing.T) { exerciseBroker(t, true, "/mcp/orders") })
-	t.Run("preauthorized-all", func(t *testing.T) { exerciseBroker(t, true, "/mcp/all") })
-	t.Run("dynamic", func(t *testing.T) { exerciseBroker(t, false, "/mcp/orders") })
+	t.Run("preauthorized", func(t *testing.T) { exerciseBroker(t, true, "/mcp/notes") })
+	t.Run("preauthorized-workspace", func(t *testing.T) { exerciseBroker(t, true, "/mcp/workspace") })
+	t.Run("dynamic", func(t *testing.T) { exerciseBroker(t, false, "/mcp/notes") })
 }
 
 func exerciseBroker(t *testing.T, direct bool, path string) {
@@ -35,7 +35,7 @@ func exerciseBroker(t *testing.T, direct bool, path string) {
 	// Add Entra group mapping to permissions.yaml.
 	permPath := filepath.Join(dir, "gateway", "permissions.yaml")
 	permRaw := testkit.Read(t, permPath)
-	permRaw = append(permRaw, []byte("\nentraGroupRoles:\n  \""+testkit.Tenant+"\":\n    'CORP\\Order Readers': [OrderReader]\n    tickets: [SupportReader]\n")...)
+	permRaw = append(permRaw, []byte("\nentraGroupRoles:\n  \""+testkit.Tenant+"\":\n    notes: [NotesReader]\n    projects: [ProjectsReader]\n")...)
 	testkit.Write(t, permPath, permRaw)
 
 	// Prepare Entra OAuth secret files.
@@ -84,6 +84,7 @@ func exerciseBroker(t *testing.T, direct bool, path string) {
 		return p.Transport.RoundTrip(req)
 	})
 
+	t.Setenv(config.LocalAuthEnvVar, config.LocalAuthDevValue)
 	cfg, err := config.GatewayArgs([]string{"--auth-mode=local", "--config=" + filepath.Join(dir, "gateway", "gateway.yaml")})
 	testkit.Check(t, err)
 	cfg.Mode = "entra"
@@ -176,7 +177,7 @@ func exerciseBroker(t *testing.T, direct bool, path string) {
 		var body []byte
 		authH, body = testkit.Request(t, client, "GET", authURL, "", nil, http.StatusFound)
 		if len(body) != 0 || authH.Get("Referrer-Policy") != "no-referrer" ||
-			!strings.HasPrefix(authH.Get("Set-Cookie"), stateCookie+"=") || strings.Contains(authH.Get("Set-Cookie"), consentCookie) {
+			!strings.HasPrefix(authH.Get("Set-Cookie"), stateCookiePrefix) || strings.Contains(authH.Get("Set-Cookie"), consentCookiePrefix) {
 			t.Fatal("expected direct, bodyless redirect with browser-bound state")
 		}
 	} else {
@@ -324,6 +325,7 @@ func submitDynamicConsent(t *testing.T, client *http.Client, authURL, issuer str
 func TestLocalModeDisablesEntraOAuthEndpoints(t *testing.T) {
 	dir := t.TempDir()
 	testkit.Check(t, demokit.Generate(dir, "../../review", demokit.DefaultPorts()))
+	t.Setenv(config.LocalAuthEnvVar, config.LocalAuthDevValue)
 	cfg, err := config.GatewayArgs([]string{"--auth-mode=local", "--config=" + filepath.Join(dir, "gateway", "gateway.yaml")})
 	testkit.Check(t, err)
 	gw, err := New(t.Context(), cfg, &bytes.Buffer{}, nil)
@@ -351,5 +353,167 @@ func TestEntraWithoutOAuth(t *testing.T) {
 	h, _ := testkit.Request(t, f.c, "POST", f.url+"/mcp/orders", "", nil, 401)
 	if h.Get("WWW-Authenticate") != "Bearer" {
 		t.Fatal("unexpected discovery hint with broker disabled")
+	}
+}
+
+func TestOAuthConcurrentBrowserFlows(t *testing.T) {
+	for _, direct := range []bool{true, false} {
+		mode := "dynamic"
+		if direct {
+			mode = "preauthorized"
+		}
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			testkit.Check(t, demokit.Generate(dir, "../../review", demokit.DefaultPorts()))
+			permPath := filepath.Join(dir, "gateway", "permissions.yaml")
+			permRaw := append(testkit.Read(t, permPath), []byte("\nentraGroupRoles:\n  \""+testkit.Tenant+"\":\n    notes: [NotesReader]\n    projects: [ProjectsReader]\n")...)
+			testkit.Write(t, permPath, permRaw)
+
+			secFile := filepath.Join(dir, "gateway", "entra-client-secret")
+			keyFile := filepath.Join(dir, "gateway", "entra-state-key")
+			key := make([]byte, 32)
+			_, err := rand.Read(key)
+			testkit.Check(t, err)
+			testkit.Check(t, os.WriteFile(secFile, []byte("secret\n"), 0600))
+			testkit.Check(t, os.WriteFile(keyFile, []byte(hex.EncodeToString(key)+"\n"), 0600))
+
+			p := testkit.NewProvider(t)
+			t.Setenv(config.LocalAuthEnvVar, config.LocalAuthDevValue)
+			cfg, err := config.GatewayArgs([]string{"--auth-mode=local", "--config=" + filepath.Join(dir, "gateway", "gateway.yaml")})
+			testkit.Check(t, err)
+			cfg.Mode = "entra"
+			cfg.Local = nil
+			cfg.Entra = &config.Entra{
+				Tenant: testkit.Tenant, Application: testkit.Application, Scope: "gateway.access",
+				OAuth: &config.EntraOAuth{
+					PublicURL:        "https://gateway.internal.company.com",
+					IssuerURL:        "https://auth.internal.company.com",
+					ClientSecretFile: secFile,
+					StateKeyFile:     keyFile,
+				},
+			}
+			if direct {
+				cfg.Entra.OAuth.PreauthorizedClients = map[string][]string{"vscode-copilot": {"http://127.0.0.1/cb"}}
+			}
+			gw, err := New(t.Context(), cfg, &bytes.Buffer{}, p.Transport)
+			testkit.Check(t, err)
+			defer gw.Close()
+			srv := httptest.NewTLSServer(gw.Handler())
+			defer srv.Close()
+
+			client := srv.Client()
+			client.Jar, err = cookiejar.New(nil)
+			testkit.Check(t, err)
+			client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+			clientID := "vscode-copilot"
+			if !direct {
+				var reg struct {
+					ClientID string `json:"client_id"`
+				}
+				_, regBody := testkit.Request(t, client, http.MethodPost, srv.URL+"/oauth/register", "",
+					[]byte(`{"client_name":"multi-tab","redirect_uris":["http://127.0.0.1:54321/cb"]}`), http.StatusCreated)
+				testkit.Check(t, json.Unmarshal(regBody, &reg))
+				clientID = reg.ClientID
+			}
+
+			sum := sha256.Sum256([]byte("pkce-verifier-abcdefghijklmnopqrstuvwxyz-0123456789"))
+			challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+			makeAuthURL := func(groupPath, clientState string) string {
+				q := url.Values{
+					"resource":              {cfg.Entra.OAuth.PublicURL + groupPath},
+					"response_type":         {"code"},
+					"client_id":             {clientID},
+					"redirect_uri":          {"http://127.0.0.1:54321/cb"},
+					"code_challenge":        {challenge},
+					"code_challenge_method": {"S256"},
+					"state":                 {clientState},
+					"scope":                 {"openid " + gw.oauth.Scope() + " offline_access"},
+				}
+				return srv.URL + "/oauth/authorize?" + q.Encode()
+			}
+
+			var entraStateA, entraStateB string
+			if direct {
+				hA, _ := testkit.Request(t, client, http.MethodGet, makeAuthURL("/mcp/notes", "tab-a"), "", nil, http.StatusFound)
+				hB, _ := testkit.Request(t, client, http.MethodGet, makeAuthURL("/mcp/projects", "tab-b"), "", nil, http.StatusFound)
+				uA, _ := url.Parse(hA.Get("Location"))
+				uB, _ := url.Parse(hB.Get("Location"))
+				entraStateA, entraStateB = uA.Query().Get("state"), uB.Query().Get("state")
+			} else {
+				// Open BOTH consent pages before approving either one.
+				_, pageA := testkit.Request(t, client, http.MethodGet, makeAuthURL("/mcp/notes", "tab-a"), "", nil, http.StatusOK)
+				_, pageB := testkit.Request(t, client, http.MethodGet, makeAuthURL("/mcp/projects", "tab-b"), "", nil, http.StatusOK)
+				ticketRe := regexp.MustCompile(`name="ticket" value="([^"]+)"`)
+				ticketA := string(ticketRe.FindSubmatch(pageA)[1])
+				ticketB := string(ticketRe.FindSubmatch(pageB)[1])
+
+				approve := func(ticket string) string {
+					f := url.Values{"ticket": {ticket}, "decision": {"allow"}}
+					req, rerr := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/oauth/authorize", strings.NewReader(f.Encode()))
+					testkit.Check(t, rerr)
+					req.Header.Set("Origin", cfg.Entra.OAuth.IssuerURL)
+					req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+					res, rerr := client.Do(req)
+					testkit.Check(t, rerr)
+					_ = res.Body.Close()
+					if res.StatusCode != http.StatusSeeOther {
+						t.Fatalf("consent POST status = %d, want 303", res.StatusCode)
+					}
+					u, _ := url.Parse(res.Header.Get("Location"))
+					return u.Query().Get("state")
+				}
+				entraStateA = approve(ticketA)
+				entraStateB = approve(ticketB)
+			}
+
+			// Complete callback A first, then callback B: neither overwrote the other's cookie.
+			cbA, _ := testkit.Request(t, client, http.MethodGet, srv.URL+"/oauth/callback?state="+url.QueryEscape(entraStateA)+"&code=code-a", "", nil, http.StatusFound)
+			cbB, _ := testkit.Request(t, client, http.MethodGet, srv.URL+"/oauth/callback?state="+url.QueryEscape(entraStateB)+"&code=code-b", "", nil, http.StatusFound)
+			locA, _ := url.Parse(cbA.Get("Location"))
+			locB, _ := url.Parse(cbB.Get("Location"))
+			if locA.Query().Get("state") != "tab-a" || locA.Query().Get("code") == "" {
+				t.Fatalf("flow A callback failed: %s", cbA.Get("Location"))
+			}
+			if locB.Query().Get("state") != "tab-b" || locB.Query().Get("code") == "" {
+				t.Fatalf("flow B callback failed: %s", cbB.Get("Location"))
+			}
+			srvURL, _ := url.Parse(srv.URL)
+			if got := client.Jar.Cookies(srvURL); len(got) != 0 {
+				t.Fatalf("expected all flow cookies cleared after callbacks, got %+v", got)
+			}
+
+			// Verify a failed callback (for example, after state-key rotation) also clears the matched state cookie.
+			var entraStateFail string
+			if direct {
+				hFail, _ := testkit.Request(t, client, http.MethodGet, makeAuthURL("/mcp/notes", "tab-fail"), "", nil, http.StatusFound)
+				uFail, _ := url.Parse(hFail.Get("Location"))
+				entraStateFail = uFail.Query().Get("state")
+			} else {
+				_, pageFail := testkit.Request(t, client, http.MethodGet, makeAuthURL("/mcp/notes", "tab-fail"), "", nil, http.StatusOK)
+				ticketRe := regexp.MustCompile(`name="ticket" value="([^"]+)"`)
+				ticketFail := string(ticketRe.FindSubmatch(pageFail)[1])
+				f := url.Values{"ticket": {ticketFail}, "decision": {"allow"}}
+				req, rerr := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/oauth/authorize", strings.NewReader(f.Encode()))
+				testkit.Check(t, rerr)
+				req.Header.Set("Origin", cfg.Entra.OAuth.IssuerURL)
+				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				res, rerr := client.Do(req)
+				testkit.Check(t, rerr)
+				_ = res.Body.Close()
+				uFail, _ := url.Parse(res.Header.Get("Location"))
+				entraStateFail = uFail.Query().Get("state")
+			}
+			newKey := make([]byte, 32)
+			_, err = rand.Read(newKey)
+			testkit.Check(t, err)
+			testkit.Check(t, os.WriteFile(keyFile, []byte(hex.EncodeToString(newKey)+"\n"), 0600))
+			_, err = gw.oauth.Reload()
+			testkit.Check(t, err)
+			testkit.Request(t, client, http.MethodGet, srv.URL+"/oauth/callback?state="+url.QueryEscape(entraStateFail)+"&code=code-fail", "", nil, http.StatusBadRequest)
+			if got := client.Jar.Cookies(srvURL); len(got) != 0 {
+				t.Fatalf("expected failed callback to clear matched flow cookie, got %+v", got)
+			}
+		})
 	}
 }

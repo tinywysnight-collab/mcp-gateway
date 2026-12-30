@@ -1,0 +1,14 @@
+listen: ":8443"
+healthListen: ":8081"
+permissions: /etc/permissions/permissions.yaml
+tls:
+  cert: /etc/mtls/tls.crt
+  key: /etc/mtls/tls.key
+  ca: /etc/mtls/ca.crt
+  dns: rest-reports.business.svc.cluster.local
+  companyDNS: rest-reports.internal.company.com
+issuer: https://gateway.example.com/internal
+audience: rest-reports-api
+verify:
+  publicKey: /etc/jwt/internal.pem
+  kid: internal-1

@@ -34,7 +34,7 @@ data:
           "type": "stat",
           "targets": [
             {
-              "expr": "up{namespace=\"business\",service=~\"gateway|order|support\"}",
+              "expr": "up{namespace=\"business\",service=\"gateway\"}",
               "legendFormat": "{{service}} ({{pod}})",
               "refId": "A"
             }
@@ -115,32 +115,261 @@ data:
         {
           "datasource": {"type": "prometheus", "uid": "prometheus"},
           "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
-          "gridPos": {"h": 7, "w": 12, "x": 0, "y": 13},
+          "gridPos": {"h": 8, "w": 12, "x": 0, "y": 13},
           "id": 6,
-          "title": "Requests by Operation (5m Increase)",
+          "title": "Upstream Circuit State (0=closed, 1=half_open, 2=open) & Rejections",
           "type": "timeseries",
           "targets": [
             {
-              "expr": "sum by (service, protocol, operation, outcome) (increase(gateway_requests_total{namespace=\"business\"}[5m]))",
-              "legendFormat": "{{service}} | {{protocol}} {{operation}} ({{outcome}})",
+              "expr": "max by (target) (gateway_upstream_circuit_state{namespace=\"business\",service=\"gateway\"})",
+              "legendFormat": "state {{target}}",
               "refId": "A"
+            },
+            {
+              "expr": "sum by (target, protocol) (rate(gateway_upstream_circuit_rejections_total{namespace=\"business\",service=\"gateway\"}[5m]))",
+              "legendFormat": "rejected {{target}} {{protocol}}",
+              "refId": "B"
             }
           ]
         },
         {
           "datasource": {"type": "prometheus", "uid": "prometheus"},
-          "fieldConfig": {"defaults": {"unit": "bytes"}, "overrides": []},
-          "gridPos": {"h": 7, "w": 12, "x": 12, "y": 13},
+          "fieldConfig": {"defaults": {"unit": "ops"}, "overrides": []},
+          "gridPos": {"h": 8, "w": 12, "x": 12, "y": 13},
           "id": 7,
-          "title": "Process Resident Memory (RSS)",
+          "title": "Load Shedding & Suppressed Retries",
           "type": "timeseries",
           "targets": [
             {
-              "expr": "process_resident_memory_bytes{namespace=\"business\",service=~\"gateway|order|support\"}",
-              "legendFormat": "{{service}} ({{pod}})",
+              "expr": "sum by (scope, target) (rate(gateway_requests_shed_total{namespace=\"business\",service=\"gateway\"}[5m]))",
+              "legendFormat": "shed {{scope}}/{{target}}",
               "refId": "A"
+            },
+            {
+              "expr": "sum by (target) (rate(gateway_retries_suppressed_total{namespace=\"business\",service=\"gateway\"}[5m]))",
+              "legendFormat": "suppressed_retry {{target}}",
+              "refId": "B"
             }
           ]
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "description": "Overload is part of Gateway failures. Ratios require positive eligible traffic, full coverage, healthy scrapes and two samples per series.",
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 21
+          },
+          "id": 20,
+          "targets": [
+            {
+              "expr": "((sum by (cluster, namespace, service, target) (rate(gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success\"}[5m]) and gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1)) / (sum by (cluster, namespace, service, target) (rate(gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success|tool_error|overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error\"}[5m]) and gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success|tool_error|overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1)) > 0)) and (((count by (cluster, namespace, service, target) (count by (cluster, namespace, service, pod, target) (count by (cluster, namespace, service, pod, target, result) ((count_over_time(gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success|tool_error|overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error|invalid_params|canceled\"}[5m]) >= 2) and gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success|tool_error|overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error|invalid_params|canceled\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1))) == 9) or 0 * max by (cluster, namespace, service, target) (gateway_upstream_circuit_state{namespace=\"business\",service=\"gateway\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1))) == on (cluster, namespace, service) group_left count by (cluster, namespace, service) ((max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1))) and on (cluster, namespace, service) (min by (cluster, namespace, service) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"})) == 1)))",
+              "legendFormat": "{{cluster}} {{target}} success",
+              "refId": "A"
+            },
+            {
+              "expr": "((sum by (cluster, namespace, service, target) (rate(gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"tool_error|overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error\"}[5m]) and gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"tool_error|overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1)) / (sum by (cluster, namespace, service, target) (rate(gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success|tool_error|overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error\"}[5m]) and gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success|tool_error|overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1)) > 0)) and (((count by (cluster, namespace, service, target) (count by (cluster, namespace, service, pod, target) (count by (cluster, namespace, service, pod, target, result) ((count_over_time(gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success|tool_error|overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error|invalid_params|canceled\"}[5m]) >= 2) and gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success|tool_error|overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error|invalid_params|canceled\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1))) == 9) or 0 * max by (cluster, namespace, service, target) (gateway_upstream_circuit_state{namespace=\"business\",service=\"gateway\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1))) == on (cluster, namespace, service) group_left count by (cluster, namespace, service) ((max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1))) and on (cluster, namespace, service) (min by (cluster, namespace, service) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"})) == 1)))",
+              "legendFormat": "{{cluster}} {{target}} all failures",
+              "refId": "B"
+            },
+            {
+              "expr": "((sum by (cluster, namespace, service, target) (rate(gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"tool_error\"}[5m]) and gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"tool_error\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1)) / (sum by (cluster, namespace, service, target) (rate(gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success|tool_error|overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error\"}[5m]) and gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success|tool_error|overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1)) > 0)) and (((count by (cluster, namespace, service, target) (count by (cluster, namespace, service, pod, target) (count by (cluster, namespace, service, pod, target, result) ((count_over_time(gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success|tool_error|overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error|invalid_params|canceled\"}[5m]) >= 2) and gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success|tool_error|overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error|invalid_params|canceled\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1))) == 9) or 0 * max by (cluster, namespace, service, target) (gateway_upstream_circuit_state{namespace=\"business\",service=\"gateway\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1))) == on (cluster, namespace, service) group_left count by (cluster, namespace, service) ((max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1))) and on (cluster, namespace, service) (min by (cluster, namespace, service) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"})) == 1)))",
+              "legendFormat": "{{cluster}} {{target}} tool errors",
+              "refId": "C"
+            },
+            {
+              "expr": "((sum by (cluster, namespace, service, target) (rate(gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error\"}[5m]) and gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1)) / (sum by (cluster, namespace, service, target) (rate(gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success|tool_error|overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error\"}[5m]) and gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success|tool_error|overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1)) > 0)) and (((count by (cluster, namespace, service, target) (count by (cluster, namespace, service, pod, target) (count by (cluster, namespace, service, pod, target, result) ((count_over_time(gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success|tool_error|overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error|invalid_params|canceled\"}[5m]) >= 2) and gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success|tool_error|overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error|invalid_params|canceled\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1))) == 9) or 0 * max by (cluster, namespace, service, target) (gateway_upstream_circuit_state{namespace=\"business\",service=\"gateway\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1))) == on (cluster, namespace, service) group_left count by (cluster, namespace, service) ((max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1))) and on (cluster, namespace, service) (min by (cluster, namespace, service) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"})) == 1)))",
+              "legendFormat": "{{cluster}} {{target}} Gateway failures",
+              "refId": "D"
+            },
+            {
+              "expr": "((sum by (cluster, namespace, service, target) (rate(gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"overloaded\"}[5m]) and gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"overloaded\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1)) / (sum by (cluster, namespace, service, target) (rate(gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success|tool_error|overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error\"}[5m]) and gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success|tool_error|overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1)) > 0)) and (((count by (cluster, namespace, service, target) (count by (cluster, namespace, service, pod, target) (count by (cluster, namespace, service, pod, target, result) ((count_over_time(gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success|tool_error|overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error|invalid_params|canceled\"}[5m]) >= 2) and gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success|tool_error|overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error|invalid_params|canceled\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1))) == 9) or 0 * max by (cluster, namespace, service, target) (gateway_upstream_circuit_state{namespace=\"business\",service=\"gateway\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1))) == on (cluster, namespace, service) group_left count by (cluster, namespace, service) ((max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1))) and on (cluster, namespace, service) (min by (cluster, namespace, service) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"})) == 1)))",
+              "legendFormat": "{{cluster}} {{target}} overload",
+              "refId": "E"
+            }
+          ],
+          "title": "MCP tool outcomes",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "description": "Observed rates may be partial. Invalid parameters and cancellations are excluded from eligible traffic.",
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 21
+          },
+          "id": 21,
+          "targets": [
+            {
+              "expr": "sum by (cluster, namespace, service, target) (rate(gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success\"}[5m]) and gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1))",
+              "legendFormat": "{{cluster}} {{target}} successful",
+              "refId": "A"
+            },
+            {
+              "expr": "sum by (cluster, namespace, service, target) (rate(gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success|tool_error|overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error\"}[5m]) and gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success|tool_error|overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1))",
+              "legendFormat": "{{cluster}} {{target}} eligible",
+              "refId": "B"
+            },
+            {
+              "expr": "sum by (cluster, namespace, service, target) (rate(gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"invalid_params\"}[5m]) and gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"invalid_params\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1))",
+              "legendFormat": "{{cluster}} {{target}} invalid parameters",
+              "refId": "C"
+            },
+            {
+              "expr": "sum by (cluster, namespace, service, target) (rate(gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"canceled\"}[5m]) and gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"canceled\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1))",
+              "legendFormat": "{{cluster}} {{target}} canceled",
+              "refId": "D"
+            }
+          ],
+          "title": "MCP traffic and exclusions per second",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "description": "Compare covered and warmed pods with successful scrapes. A smaller first count means partial coverage. A smaller second count indicates warm-up.",
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 29
+          },
+          "id": 22,
+          "targets": [
+            {
+              "expr": "(count by (cluster, namespace, service, target) (count by (cluster, namespace, service, pod, target) (count by (cluster, namespace, service, pod, target, result) (gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success|tool_error|overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error|invalid_params|canceled\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1))) == 9) or 0 * max by (cluster, namespace, service, target) (gateway_upstream_circuit_state{namespace=\"business\",service=\"gateway\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1)))",
+              "legendFormat": "{{cluster}} {{target}} all nine results",
+              "refId": "A"
+            },
+            {
+              "expr": "(count by (cluster, namespace, service, target) (count by (cluster, namespace, service, pod, target) (count by (cluster, namespace, service, pod, target, result) ((count_over_time(gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success|tool_error|overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error|invalid_params|canceled\"}[5m]) >= 2) and gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success|tool_error|overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error|invalid_params|canceled\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1))) == 9) or 0 * max by (cluster, namespace, service, target) (gateway_upstream_circuit_state{namespace=\"business\",service=\"gateway\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1)))",
+              "legendFormat": "{{cluster}} {{target}} at least two samples",
+              "refId": "B"
+            },
+            {
+              "expr": "count by (cluster, namespace, service) ((max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1))",
+              "legendFormat": "{{cluster}} {{target}} successful scrapes",
+              "refId": "C"
+            }
+          ],
+          "title": "MCP coverage and warm-up (pods)",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "description": "Below 100% means incomplete coverage. No successful scrapes means coverage is unknown. Check scrape health before declaring recovery.",
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 29
+          },
+          "id": 23,
+          "targets": [
+            {
+              "expr": "((count by (cluster, namespace, service, target) (count by (cluster, namespace, service, pod, target) (count by (cluster, namespace, service, pod, target, result) (gateway_mcp_tool_calls_total{namespace=\"business\",service=\"gateway\",result=~\"success|tool_error|overloaded|circuit_open|upstream_timeout|upstream_failure|gateway_error|invalid_params|canceled\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1))) == 9) or 0 * max by (cluster, namespace, service, target) (gateway_upstream_circuit_state{namespace=\"business\",service=\"gateway\"} and on (cluster, namespace, service, pod) (max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1))) / on (cluster, namespace, service) group_left count by (cluster, namespace, service) ((max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}) == 1)))",
+              "legendFormat": "{{cluster}} {{target}} covered / scraped",
+              "refId": "A"
+            }
+          ],
+          "title": "MCP exporter coverage",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "description": "Refused before target selection. Compare with HTTP 503 responses.",
+          "fieldConfig": {
+            "defaults": {
+              "unit": "ops"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 37
+          },
+          "id": 24,
+          "targets": [
+            {
+              "expr": "sum by (cluster, namespace, service) (rate(gateway_requests_shed_total{namespace=\"business\",service=\"gateway\",scope=\"global\",target=\"none\"}[5m]))",
+              "legendFormat": "{{cluster}} {{target}} global",
+              "refId": "A"
+            }
+          ],
+          "title": "Global HTTP admission refusals per second",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "description": "Any failed scrape hides tool ratios. No series means no discovered endpoints. Check discovery separately.",
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 12,
+            "y": 37
+          },
+          "id": 25,
+          "targets": [
+            {
+              "expr": "sum by (cluster, namespace, service) (1 - max by (cluster, namespace, service, pod) (up{namespace=\"business\",service=\"gateway\"}))",
+              "legendFormat": "{{cluster}} {{target}} failed scrapes",
+              "refId": "A"
+            }
+          ],
+          "title": "Failed Gateway scrapes",
+          "type": "timeseries"
         }
       ],
       "refresh": "10s",

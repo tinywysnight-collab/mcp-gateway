@@ -9,13 +9,18 @@ tls:
   companyDNS: gateway.internal.company.com
 routes: /etc/routes/routes.yaml
 discoveryInterval: 1m
+drainDelay: 15s
+shutdownTimeout: 20s
+trustedProxyHops: 1
 internal:
   issuer: https://gateway.example.com/internal
   kid: internal-1
   signingKey: /etc/internal/internal.key
 targets:
-  order: {audience: order-fulfillment-api, serverName: order.business.svc.cluster.local}
-  support: {audience: support-api, serverName: support.business.svc.cluster.local}
+  mcp-notes: {audience: mcp-notes-api, serverName: mcp-notes.business.svc.cluster.local}
+  mcp-projects: {audience: mcp-projects-api, serverName: mcp-projects.business.svc.cluster.local}
+  rest-profile: {audience: rest-profile-api, serverName: rest-profile.business.svc.cluster.local}
+  rest-reports: {audience: rest-reports-api, serverName: rest-reports.business.svc.cluster.local}
 # Synthetic IDs. Replace both with the IDs of your test tenant and Gateway API.
 entra:
   tenant: 11111111-1111-4111-8111-111111111111

@@ -2,10 +2,12 @@
 .DS_Store
 .idea/
 .vscode/
+__pycache__/
+*.pyc
 
-# Local MCP client configs and local Minikube runtime scratch outputs
+# Local MCP client configs and local runtime/PDF scratch outputs
 .mcp.json
-output/minikube/
+/output/
 
 # Secrets, private keys, tokens, and local environment files
 secret.txt
@@ -25,6 +27,11 @@ users.yaml
 /orders
 /support
 /demo-init
+/loadtest
+/mcp-notes
+/mcp-projects
+/rest-profile
+/rest-reports
 *.test
 *.out
 coverage.*

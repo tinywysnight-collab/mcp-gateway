@@ -53,14 +53,6 @@ The Gateway SHALL repeat the visibility checks for every `tools/call`. A missing
 - **THEN** a call using that old list fails through support and a fresh support listing omits the tool
 - **AND** Alex can still request order 42 through orders
 
-### Requirement: Format optional login-prefixed tool identifiers
-When a route configures `loginPrefixedID` (and optionally `includeLogin`), the Gateway SHALL prefix returned MCP record IDs with `<login>-` when the authenticated user has a non-empty login name, and SHALL accept either `<login>-<id>` or the canonical `<id>` on `tools/call`. It SHALL strip only the current user's verified prefix and validate the canonical ID before issuing an internal token, recording `resource_id` or calling the service. REST routes SHALL continue to use canonical IDs only.
-
-#### Scenario: Round-trip login-prefixed MCP identifiers safely
-- **WHEN** an authenticated user with login `alex` calls `list_orders` (with `loginPrefixedID: orderID` and `includeLogin: true`) and passes `alex-42` or `42` to `get_order`
-- **THEN** `list_orders` displays `alex-42` plus a `{"loggedInAs":"alex"}` content block, and `get_order` strips `alex-` so Orders and the internal token receive canonical `42`
-- **AND** passing another user's prefix (such as `sam-42`), a bare numeric ticket ID without leading `T`, or a prefixed ID over REST is rejected before forwarding
-
 ### Requirement: Configure anonymous tool groups
 The Gateway SHALL allow `routes.yaml` to mark specific MCP tool groups as unauthenticated (`auth: none`) while requiring authentication on all other MCP groups and all REST routes by default. A configuration reload SHALL fail if an anonymous group references any tool whose target service is not explicitly marked `anonymous: true`.
 
@@ -95,3 +87,72 @@ When `routes.yaml` configures `descriptionSuffix` on a route or on `toolGroupSet
 - **WHEN** `routes.yaml` configures a route-level `descriptionSuffix` on `list_orders` and a group-level `descriptionSuffix` on `orders`
 - **THEN** `tools/list` on `/mcp/orders` appends the route suffix to `list_orders` and the group suffix to `get_order`
 - **AND** listing `get_order` through another group without `descriptionSuffix` returns the unmodified upstream description
+
+### Requirement: Bound the number of tool listing requests
+The Gateway SHALL return multiple tools per full page by default with a bounded page size. It SHALL apply current group, permission and discovery checks before pagination and independently on every call. Clients SHALL be able to follow the returned cursor without loss of tool metadata.
+
+#### Scenario: Walk a large group
+- **WHEN** a client walks the default pages for an unchanged group of 256 visible tools
+- **THEN** at most eight requests return all 256 definitions exactly once in stable order, preserving schemas, extra metadata and effective descriptions
+
+#### Scenario: Recheck grants after listing
+- **WHEN** an explicit one-item page returns a cursor and a previously visible tool is revoked
+- **THEN** subsequent listings and direct calls honor the new grant set and a hidden name retains the unknown-tool response
+
+### Requirement: Bind configured resource parameters generically
+For a single-record route, the Gateway SHALL identify the resource parameter from the sole `{param}` path placeholder or an explicit route `resourceParam`. It SHALL validate the value only with generic safety rules (non-empty string without path separators or control characters) before recording it on the audit entry, and SHALL forward MCP tool arguments and results without domain ID formatting or login injection.
+
+#### Scenario: Forward MCP arguments and results without Gateway rewriting
+- **WHEN** an authenticated user calls `list_orders` or `get_order` with a valid identifier such as `42` or a service-defined UUID
+- **THEN** the Gateway forwards the arguments unmodified to the upstream service and returns the upstream tool result unmodified without adding `<login>-` prefixes or `{"loggedInAs": ...}` blocks
+- **AND** arbitrary domain identifier formats such as UUIDs, slugs or alphanumeric codes are accepted by the Gateway without hardcoded service regexes
+
+#### Scenario: Bind a resource parameter on MCP-only and multi-parameter REST routes
+- **WHEN** `routes.yaml` configures `resourceParam: noteID` on a protected MCP-only tool or `resourceParam: reportID` on `GET /workspaces/{workspaceID}/reports/{reportID}`
+- **THEN** the Gateway extracts that named parameter from the MCP tool arguments or REST path, records it on the audit `resource_id`, and rejects a missing or non-string value before forwarding
+- **AND** a collection route with no `{param}` placeholder and no `resourceParam` records an empty resource identifier
+
+#### Scenario: Reject legacy formatting keys and ambiguous paths at route validation
+- **WHEN** `routes.yaml` includes `loginPrefixedID` or `includeLogin`, sets `resourceParam` on an anonymous service or on a REST path that lacks `{<resourceParam>}`, or defines a REST path with multiple `{param}` placeholders without `resourceParam`
+- **THEN** route loading fails at startup or preserves the previous valid routes table on reload
+
+#### Scenario: Reject unsafe resource identifiers generically
+- **WHEN** a REST path parameter or bound MCP `resourceParam` argument is blank, contains `/` or `\` or control characters, or fails path-clean validation
+- **THEN** the Gateway rejects the request with HTTP 400 (REST) or JSON-RPC invalid params (MCP) before signing an internal token or contacting the upstream service
+- **AND** the rejected input value is excluded from Gateway logs and metrics
+
+### Requirement: Cache filtered MCP server views safely
+The Gateway SHALL cache constructed filtered MCP server views in a bounded cache keyed by group, anonymous mode, active routes generation, active catalog generation, and the caller's effective permission fingerprint for that group. Each request SHALL bind its own verified user identity, live route view, and telemetry via request context and SHALL immediately reflect route, policy, account, or catalog updates without serving stale visibility or leaking caller data across requests.
+
+#### Scenario: Reuse cached MCP views across paged tool listings and concurrent callers
+- **WHEN** one or more callers with the same effective permissions walk all pages of a 256-tool group or invoke tools concurrently while routes and catalog are unchanged
+- **THEN** the Gateway reuses the cached filtered MCP server view instead of reconstructing and re-registering all tools on every HTTP request
+- **AND** each caller's tool execution receives only its own verified identity, scoped internal token, and trace context
+
+#### Scenario: Invalidate cached MCP views immediately on policy, route, or catalog change
+- **WHEN** a permission reload revokes a tool grant, a route reload removes a tool from a group, or a catalog refresh changes or evicts a service definition
+- **THEN** the next `tools/list` or `tools/call` request misses the stale cache entry, omits the revoked or removed tool, and rejects direct calls as unknown tools
+
+### Requirement: Reject JSON-RPC batches and pre-2025-06-18 MCP protocol versions
+The Gateway SHALL negotiate only MCP protocol versions `2025-06-18`, `2025-11-25`, and `2026-07-28` on public MCP endpoints while allowing downstream MCP services to retain broader protocol version support. On MCP `POST` requests, the Gateway SHALL enforce a 4 MiB request body limit—returning HTTP 413 on overflow—and SHALL reject any JSON-RPC batch array with HTTP 400 and zero upstream calls.
+
+#### Scenario: Reject a JSON-RPC batch before dispatch
+- **WHEN** an authenticated or anonymous client sends an MCP `POST` request whose first non-whitespace body character is `[` (with or without an `MCP-Protocol-Version` header)
+- **THEN** the Gateway returns HTTP 400 without executing any JSON-RPC message or contacting any upstream service
+- **AND** the Gateway records one access entry with `decision` equal to `deny`, `outcome` equal to `denied`, and `reason` equal to `batch_not_supported`
+
+#### Scenario: Enforce the 4 MiB MCP body limit against leading whitespace
+- **WHEN** an authenticated or anonymous client streams more than 4 MiB of leading whitespace or JSON payload in an MCP `POST` body
+- **THEN** the Gateway aborts reading and returns HTTP 413 without unbounded memory growth or upstream calls
+
+#### Scenario: Negotiate 2025-06-18 or newer at Gateway ingress
+- **WHEN** a client sends `initialize` proposing `2025-03-26`, or sends a request carrying header `MCP-Protocol-Version: 2025-03-26`, versus single requests using `2025-06-18`, `2025-11-25`, or `2026-07-28`
+- **THEN** `initialize` answers with a supported protocol version (`2025-11-25`) so legacy-only clients disconnect, a request with header `MCP-Protocol-Version: 2025-03-26` is rejected with HTTP 400, and single requests on `2025-06-18`, `2025-11-25`, and `2026-07-28` succeed
+- **AND** non-`POST` requests such as `GET` or `DELETE` on `/mcp/{group}` continue to return HTTP 405 with `Allow: POST`
+
+### Requirement: Coalesce concurrent MCP view cache misses
+When multiple concurrent requests miss the filtered MCP server view cache for the same group, anonymous mode, route generation, catalog generation, page size, and effective permission fingerprint, the Gateway SHALL coalesce construction so only one filtered MCP server view is built and shared across those requests.
+
+#### Scenario: Coalesce concurrent rebuilds after a route or catalog change
+- **WHEN** multiple concurrent requests with the same group and effective permission set arrive right after a route or catalog generation increment
+- **THEN** the Gateway constructs the new filtered MCP server view once for that cache key and shares the built view across the waiting requests

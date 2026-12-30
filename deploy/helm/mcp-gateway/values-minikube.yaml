@@ -1,7 +1,6 @@
 # Example override values for local Minikube (cert-manager + direct Kubernetes Secrets).
 platform: k8s
 authMode: local
-autoDemoRecords: true # Only active when this profile is switched to Entra.
 
 localAuth:
   usersSecret: gateway-users
@@ -36,19 +35,37 @@ k8s:
 workloads:
   gateway:
     replicas: 2
+    drainDelay: 5s
+    shutdownTimeout: 10s
+    terminationGracePeriodSeconds: 25
+    env:
+      - name: MCP_GATEWAY_LOCAL_AUTH
+        value: development
     image:
       repository: localhost/mcp-gateway/gateway
       tag: v1
       pullPolicy: Never
-  order:
+  mcpNotes:
     enabled: true
     image:
-      repository: localhost/mcp-gateway/orders
+      repository: localhost/mcp-gateway/mcp-notes
       tag: v1
       pullPolicy: Never
-  support:
+  mcpProjects:
     enabled: true
     image:
-      repository: localhost/mcp-gateway/support
+      repository: localhost/mcp-gateway/mcp-projects
+      tag: v1
+      pullPolicy: Never
+  restProfile:
+    enabled: true
+    image:
+      repository: localhost/mcp-gateway/rest-profile
+      tag: v1
+      pullPolicy: Never
+  restReports:
+    enabled: true
+    image:
+      repository: localhost/mcp-gateway/rest-reports
       tag: v1
       pullPolicy: Never

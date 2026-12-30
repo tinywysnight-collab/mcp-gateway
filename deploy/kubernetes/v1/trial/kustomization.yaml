@@ -5,8 +5,7 @@ resources:
   - prometheus.yaml
 # The trial uses an existing TLS trace collector and a short scrape interval.
 patches:
-  - target: {kind: Deployment, group: apps}
-    path: tracing.yaml
+  - path: tracing.yaml
   - target: {kind: ServiceMonitor, group: monitoring.coreos.com}
     patch: |-
       - {op: replace, path: /spec/endpoints/0/interval, value: 5s}

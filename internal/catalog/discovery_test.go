@@ -14,21 +14,8 @@ import (
 	"time"
 
 	"example.com/mcp-gateway/internal/routes"
-	sdkcatalog "example.com/mcp-gateway/sdk/catalog"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
-
-const orderDoc = `{
-  "openapi":"3.1.0","info":{"title":"Orders","version":"1"},
-  "paths":{
-    "/orders/{orderID}":{
-      "parameters":[{"name":"orderID","in":"path","required":true,"schema":{"type":"string"}}],
-      "get":{"operationId":"get_order","x-permission":"order.read","x-retry":{"allowed":true,"maxRetries":3},"responses":{"200":{"description":"Order"}}}
-    },
-    "/orders":{"get":{"operationId":"list_orders","x-permission":"order.read","x-retry":{"allowed":true,"maxRetries":3},"responses":{"200":{"description":"Visible orders"}}}},
-    "/openapi.json":{"get":{"operationId":"read_openapi","x-permission":"catalog.read","x-retry":{"allowed":true,"maxRetries":3},"responses":{"200":{"description":"API document"}}}}
-  }
-}`
 
 func TestStartupDiscovery(t *testing.T) {
 	var flaky, healthy, forbidden, slow atomic.Int32
@@ -84,13 +71,31 @@ func TestStartupDiscovery(t *testing.T) {
 	if len(c.ForService("starting")) == 0 || len(c.ForService("healthy")) == 0 || len(c.ForService("forbidden")) != 0 {
 		t.Fatal("incorrect startup catalogs")
 	}
-	if s := events.String(); !strings.Contains(s, "http_503") || !strings.Contains(s, "http_403") || strings.Contains(s, "sensitive-marker") || strings.Contains(s, address) {
+	if s := events.String(); !strings.Contains(s, "http_403") || strings.Contains(s, "sensitive-marker") || strings.Contains(s, address) {
 		t.Error("catalog events must only include safe reasons")
 	}
+	// Transient periodic refresh failure retains the last valid catalog within maxStale.
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	c.SetMaxStale(5 * time.Minute)
 	c.Refresh(t.Context(), services, client, log)
-	if flaky.Load() != 3 || len(c.ForService("starting")) != 0 || len(c.ForService("healthy")) == 0 {
-		t.Fatal("regular refresh must immediately drop a failed service and retain healthy ones")
+	if flaky.Load() != 3 || len(c.ForService("starting")) == 0 || len(c.ForService("healthy")) == 0 {
+		t.Fatal("transient refresh failure within maxStale must retain previous valid catalog")
 	}
+	if !strings.Contains(events.String(), `"retained":true`) {
+		t.Fatalf("expected retained=true warning event, got %s", events.String())
+	}
+	// Once maxStale expires, transient failure evicts the stale service.
+	now = now.Add(6 * time.Minute)
+	flaky.Store(2) // Next call is n=3 (503).
+	c.Refresh(t.Context(), services, client, log)
+	if len(c.ForService("starting")) != 0 || len(c.ForService("healthy")) == 0 {
+		t.Fatal("expired stale catalog must be evicted while retaining healthy services")
+	}
+	if !strings.Contains(events.String(), `"retained":false`) {
+		t.Fatalf("expected retained=false warning event, got %s", events.String())
+	}
+	// Subsequent successful refresh restores the service.
 	c.Refresh(t.Context(), services, client, log)
 	if len(c.ForService("starting")) == 0 || strings.Count(events.String(), `"event":"catalog_loaded"`) != 4 {
 		t.Fatal("expected three initial catalog events and one recovery event")
@@ -105,7 +110,7 @@ func TestDiscoveryFailures(t *testing.T) {
 	}{
 		{&net.OpError{Op: "dial", Err: &net.DNSError{Err: "not ready"}}, "dns", true},
 		{&net.OpError{Op: "dial", Err: fmt.Errorf("not ready")}, "network", true},
-		{sdkcatalog.OpenAPIStatus(429), "http_429", false},
+		{OpenAPIStatus(429), "http_429", false},
 		{context.DeadlineExceeded, "timeout", true},
 		{fmt.Errorf("invalid metadata"), "catalog_read", false},
 	} {
@@ -179,3 +184,308 @@ func TestDiscoverMCPAppsAndPlainServices(t *testing.T) {
 		t.Fatalf("unexpected order catalog: ok=%v cat=%+v", ok, orderCat)
 	}
 }
+
+func TestNonAnonymousResourceRequiresPermissionMetadata(t *testing.T) {
+	noopTool := func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) { return nil, nil }
+	noopRes := func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		return &mcp.ReadResourceResult{}, nil
+	}
+
+	makeSrv := func(withPerm bool) *mcp.Server {
+		srv := mcp.NewServer(&mcp.Implementation{Name: "order", Version: "1.0"}, nil)
+		srv.AddTool(&mcp.Tool{
+			Name:        "get_order",
+			InputSchema: map[string]any{"type": "object"},
+			Meta:        mcp.Meta{MetaKey: "order.read", RetryKey: map[string]any{"allowed": false, "maxRetries": 0}},
+		}, noopTool)
+		res := &mcp.Resource{URI: "ui://orders/audit.html", Name: "Audit", MIMEType: "text/html"}
+		if withPerm {
+			res.Meta = mcp.Meta{MetaKey: "order.admin"}
+		}
+		srv.AddResource(res, noopRes)
+		return srv
+	}
+
+	var allowPerm atomic.Bool
+	allowPerm.Store(true)
+	goodSrv, badSrv := makeSrv(true), makeSrv(false)
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
+		if allowPerm.Load() {
+			return goodSrv
+		}
+		return badSrv
+	}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}))
+	ts := httptest.NewTLSServer(mux)
+	defer ts.Close()
+
+	services := map[string]routes.Service{
+		"order": {Address: strings.TrimPrefix(ts.URL, "https://"), MCP: "/mcp"},
+	}
+	var events bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&events, nil))
+	var c Catalog
+	c.SetMaxStale(10 * time.Minute)
+	c.Refresh(t.Context(), services, func(string, routes.Service) *http.Client { return ts.Client() }, log)
+	if sc, ok := c.Service("order", services["order"]); !ok || sc.Operations[ResourcePrefix+"ui://orders/audit.html"].Permission != "order.admin" {
+		t.Fatalf("expected valid resource permission in catalog, got ok=%v ops=%+v", ok, sc.Operations)
+	}
+
+	// Missing resource permission on a non-anonymous service quarantines only
+	// that resource while keeping valid tools available.
+	allowPerm.Store(false)
+	c.Refresh(t.Context(), services, func(string, routes.Service) *http.Client { return ts.Client() }, log)
+	sc, ok := c.Service("order", services["order"])
+	if !ok {
+		t.Fatal("service with one bad resource should remain available with valid tools")
+	}
+	if _, hasTool := sc.Operations["MCP get_order"]; !hasTool {
+		t.Fatalf("valid tool get_order was unexpectedly evicted: %+v", sc.Operations)
+	}
+	if len(sc.Resources) != 0 || sc.Operations[ResourcePrefix+"ui://orders/audit.html"].Permission != "" {
+		t.Fatalf("invalid resource was not quarantined: res=%+v ops=%+v", sc.Resources, sc.Operations)
+	}
+	if !strings.Contains(events.String(), `"event":"operation_quarantined"`) || !strings.Contains(events.String(), `"reason":"invalid_resource_permission"`) {
+		t.Fatalf("expected operation_quarantined event, got %s", events.String())
+	}
+}
+
+type fakeCatalogMetrics struct {
+	quarantined map[string]int
+	stateful    map[string]bool
+}
+
+func (f *fakeCatalogMetrics) SetCatalogQuarantined(target string, count int) {
+	if f.quarantined == nil {
+		f.quarantined = map[string]int{}
+	}
+	f.quarantined[target] = count
+}
+
+func (f *fakeCatalogMetrics) SetMCPUpstreamStateful(target string, stateful bool) {
+	if f.stateful == nil {
+		f.stateful = map[string]bool{}
+	}
+	f.stateful[target] = stateful
+}
+
+func TestQuarantineGenerationAndStatefulUpstream(t *testing.T) {
+	noopTool := func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) { return nil, nil }
+
+	var desc atomic.Value
+	desc.Store("List notes v1")
+	var brokenGet atomic.Bool
+	brokenGet.Store(true)
+
+	makeNotesSrv := func() *mcp.Server {
+		srv := mcp.NewServer(&mcp.Implementation{Name: "mcp-notes", Version: "1.0"}, nil)
+		srv.AddTool(&mcp.Tool{
+			Name:        "list_notes",
+			Description: desc.Load().(string),
+			InputSchema: map[string]any{"type": "object"},
+			Meta:        mcp.Meta{MetaKey: "note.read", RetryKey: map[string]any{"allowed": false, "maxRetries": 0}},
+		}, noopTool)
+		getMeta := mcp.Meta{RetryKey: map[string]any{"allowed": false, "maxRetries": 0}}
+		if !brokenGet.Load() {
+			getMeta[MetaKey] = "note.read"
+		}
+		srv.AddTool(&mcp.Tool{
+			Name:        "get_note",
+			InputSchema: map[string]any{"type": "object"},
+			Meta:        getMeta,
+		}, noopTool)
+		return srv
+	}
+
+	// Stateful server (Stateless: false -> assigns Mcp-Session-Id on initialize).
+	statefulSrv := mcp.NewServer(&mcp.Implementation{Name: "stateful-svc", Version: "1.0"}, nil)
+	statefulSrv.AddTool(&mcp.Tool{
+		Name:        "ping_tool",
+		InputSchema: map[string]any{"type": "object"},
+		Meta:        mcp.Meta{MetaKey: "ping.read", RetryKey: map[string]any{"allowed": false, "maxRetries": 0}},
+	}, noopTool)
+
+	mux := http.NewServeMux()
+	mux.Handle("/notes", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return makeNotesSrv() }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}))
+	mux.Handle("/stateful", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return statefulSrv }, &mcp.StreamableHTTPOptions{Stateless: false, JSONResponse: true}))
+	ts := httptest.NewTLSServer(mux)
+	defer ts.Close()
+
+	addr := strings.TrimPrefix(ts.URL, "https://")
+	services := map[string]routes.Service{
+		"mcp-notes": {Address: addr, MCP: "/notes"},
+		"stateful":  {Address: addr, MCP: "/stateful"},
+	}
+
+	var events bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&events, nil))
+	metrics := &fakeCatalogMetrics{}
+	var c Catalog
+	c.SetMetrics(metrics)
+	c.Refresh(t.Context(), services, func(string, routes.Service) *http.Client { return ts.Client() }, log)
+
+	// 1) get_note quarantined, list_notes stays available, stateful reported.
+	notesCat, ok := c.Service("mcp-notes", services["mcp-notes"])
+	if !ok || notesCat.Operations["MCP list_notes"].Permission != "note.read" {
+		t.Fatalf("expected list_notes available: ok=%v ops=%+v", ok, notesCat.Operations)
+	}
+	if _, hasGet := notesCat.Operations["MCP get_note"]; hasGet {
+		t.Fatal("broken get_note must be quarantined")
+	}
+	if metrics.quarantined["mcp-notes"] != 1 || !metrics.stateful["stateful"] || metrics.stateful["mcp-notes"] {
+		t.Fatalf("unexpected metrics: quarantined=%+v stateful=%+v", metrics.quarantined, metrics.stateful)
+	}
+	if !strings.Contains(events.String(), `"event":"operation_quarantined"`) || !strings.Contains(events.String(), `"event":"mcp_upstream_stateful"`) {
+		t.Fatalf("missing expected quarantine/stateful events: %s", events.String())
+	}
+
+	// 2) Unchanged refresh keeps generation stable and does not re-emit stateful or quarantine events.
+	gen1 := c.Generation()
+	beforeLen := events.Len()
+	c.Refresh(t.Context(), services, func(string, routes.Service) *http.Client { return ts.Client() }, log)
+	if c.Generation() != gen1 {
+		t.Fatalf("unchanged refresh bumped generation from %d to %d", gen1, c.Generation())
+	}
+	if events.Len() != beforeLen {
+		t.Fatalf("unchanged refresh emitted duplicate events: %s", events.String()[beforeLen:])
+	}
+
+	// 3) Restoring get_note and changing description bumps generation and clears quarantine count.
+	brokenGet.Store(false)
+	desc.Store("List notes v2")
+	c.Refresh(t.Context(), services, func(string, routes.Service) *http.Client { return ts.Client() }, log)
+	if c.Generation() <= gen1 {
+		t.Fatalf("changed refresh did not bump generation: gen1=%d now=%d", gen1, c.Generation())
+	}
+	notesCat, ok = c.Service("mcp-notes", services["mcp-notes"])
+	if !ok || notesCat.Operations["MCP get_note"].Permission != "note.read" || notesCat.Operations["MCP list_notes"].Tool.Description != "List notes v2" {
+		t.Fatalf("restored/updated tools missing: %+v", notesCat.Operations)
+	}
+	if metrics.quarantined["mcp-notes"] != 0 {
+		t.Fatalf("quarantine gauge not cleared: %+v", metrics.quarantined)
+	}
+}
+
+func TestMCPPagination503RetentionAndReadTimeExpiration(t *testing.T) {
+	noopTool := func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{}, nil
+	}
+	noopRes := func(_ context.Context, _ *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		return &mcp.ReadResourceResult{}, nil
+	}
+	mcpSrv := mcp.NewServer(&mcp.Implementation{Name: "paged-mcp", Version: "1.0"}, &mcp.ServerOptions{PageSize: 1})
+	for _, name := range []string{"tool_a", "tool_b"} {
+		mcpSrv.AddTool(&mcp.Tool{
+			Name:        name,
+			InputSchema: map[string]any{"type": "object"},
+			Meta:        mcp.Meta{MetaKey: "note.read", RetryKey: map[string]any{"allowed": false, "maxRetries": 0}},
+		}, noopTool)
+	}
+	for _, uri := range []string{"note://a", "note://b"} {
+		mcpSrv.AddResource(&mcp.Resource{URI: uri, Name: uri, Meta: mcp.Meta{MetaKey: "note.read"}}, noopRes)
+	}
+	stream := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpSrv }, &mcp.StreamableHTTPOptions{
+		Stateless:    true,
+		JSONResponse: true,
+	})
+
+	var failPageStatus atomic.Int32 // 0 = healthy, 503 = fail page 2, 403 = forbidden page 2
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if code := int(failPageStatus.Load()); code != 0 {
+			var buf bytes.Buffer
+			_, _ = buf.ReadFrom(r.Body)
+			r.Body = nopReadCloser{bytes.NewReader(buf.Bytes())}
+			if strings.Contains(buf.String(), `"cursor"`) {
+				http.Error(w, "page error", code)
+				return
+			}
+		}
+		stream.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+
+	healthySrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, orderDoc)
+	}))
+	defer healthySrv.Close()
+
+	services := map[string]routes.Service{
+		"paged":   {Address: strings.TrimPrefix(ts.URL, "https://"), MCP: "/mcp"},
+		"healthy": {Address: strings.TrimPrefix(healthySrv.URL, "https://"), OpenAPI: "/openapi.json"},
+	}
+	clientFor := func(name string, _ routes.Service) *http.Client {
+		if name == "paged" {
+			return ts.Client()
+		}
+		return healthySrv.Client()
+	}
+
+	now := time.Now()
+	var events bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&events, nil))
+	var c Catalog
+	c.now = func() time.Time { return now }
+	c.SetMaxStale(90 * time.Second)
+
+	// Initial discovery succeeds for both services.
+	c.Refresh(t.Context(), services, clientFor, log)
+	if _, ok := c.Lookup("paged", services["paged"], "MCP tool_b"); !ok {
+		t.Fatal("initial multi-page MCP discovery failed")
+	}
+
+	// 1) Healthy entries MUST NOT expire on read even if clock advances > maxStale before next Refresh.
+	now = now.Add(2 * time.Minute)
+	if _, ok := c.Lookup("healthy", services["healthy"], "GET /orders/{orderID}"); !ok {
+		t.Fatal("healthy service expired between refreshes when discoveryInterval > maxStale")
+	}
+	// Reset freshness baseline with a healthy refresh at t0.
+	c.Refresh(t.Context(), services, clientFor, log)
+	genHealthy := c.Generation()
+
+	// 2) At t0 + 60s, page 2 of MCP tools/list returns HTTP 503 -> transient, MUST retain previous catalog.
+	now = now.Add(60 * time.Second)
+	failPageStatus.Store(http.StatusServiceUnavailable)
+	c.Refresh(t.Context(), services, clientFor, log)
+	if _, ok := c.Lookup("paged", services["paged"], "MCP tool_b"); !ok {
+		t.Fatalf("MCP pagination 503 evicted catalog prematurely; events=%s", events.String())
+	}
+	if _, resList, ok := c.ServiceMeta("paged", services["paged"]); !ok || len(resList) != 2 {
+		t.Fatalf("expected retained resources on MCP pagination 503: ok=%v len=%d", ok, len(resList))
+	}
+
+	// 3) Advance clock to t0 + 91s WITHOUT calling Refresh -> read-time check MUST expire retained entry and bump Generation once!
+	now = now.Add(31 * time.Second)
+	genAfterExpiry := c.Generation()
+	if genAfterExpiry <= genHealthy {
+		t.Fatalf("Generation did not increment on read-time stale expiry: before=%d after=%d", genHealthy, genAfterExpiry)
+	}
+	if _, ok := c.Lookup("paged", services["paged"], "MCP tool_a"); ok {
+		t.Fatal("Lookup returned expired retained catalog entry without Refresh")
+	}
+	if _, _, ok := c.ServiceMeta("paged", services["paged"]); ok {
+		t.Fatal("ServiceMeta returned expired retained catalog entry without Refresh")
+	}
+	if c.Generation() != genAfterExpiry {
+		t.Fatal("repeated Generation() reads bumped generation more than once")
+	}
+	// Healthy service refreshed at t0 + 60s (and never failed) MUST remain available!
+	if _, ok := c.Lookup("healthy", services["healthy"], "GET /orders/{orderID}"); !ok {
+		t.Fatal("read-time eviction of retained service affected healthy service")
+	}
+
+	// 4) Recover paged service, then return HTTP 403 on page 2 -> non-transient, MUST evict immediately!
+	failPageStatus.Store(0)
+	c.Refresh(t.Context(), services, clientFor, log)
+	if _, ok := c.Lookup("paged", services["paged"], "MCP tool_b"); !ok {
+		t.Fatal("paged service did not recover after 503 cleared")
+	}
+	failPageStatus.Store(http.StatusForbidden)
+	c.Refresh(t.Context(), services, clientFor, log)
+	if _, ok := c.Lookup("paged", services["paged"], "MCP tool_a"); ok {
+		t.Fatal("MCP pagination 403 was retained instead of immediately evicted")
+	}
+}
+
+type nopReadCloser struct{ *bytes.Reader }
+
+func (nopReadCloser) Close() error { return nil }

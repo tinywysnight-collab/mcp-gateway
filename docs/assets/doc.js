@@ -8,7 +8,8 @@
     { href: "Observability.html", zh: "可观测性", en: "Observability" },
     { href: "Local-Demo.html", zh: "本地运行", en: "Local Demo" },
     { href: "Minikube-OAuth.html", zh: "Minikube 与 Entra", en: "Minikube & Entra" },
-    { href: "Verification.html", zh: "验收记录", en: "Verification" }
+    { href: "Verification.html", zh: "验收记录", en: "Verification" },
+    { href: "Performance-2026-12-30.html", zh: "性能压测", en: "Performance" }
   ];
 
   function initialLang() {

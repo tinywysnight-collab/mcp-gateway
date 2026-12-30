@@ -8,7 +8,7 @@ metadata:
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/part-of: mcp-gateway
+      app.kubernetes.io/name: gateway
   policyTypes: [Ingress]
   ingress:
     - ports: [{protocol: TCP, port: metrics}]
@@ -36,7 +36,14 @@ spec:
         - podSelector:
             matchLabels:
               {{ .Values.networkPolicies.clientLabelKey }}: {{ .Values.networkPolicies.clientLabelValue | quote }}
-{{- if or .Values.workloads.order.enabled .Values.workloads.support.enabled .Values.workloads.a2ui.enabled }}
+        {{- range $cidr := .Values.networkPolicies.gatewayIngressCIDRs }}
+        {{- if not (regexMatch "^([0-9]{1,3}\\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$" ($cidr | toString)) }}
+        {{- fail (printf "invalid networkPolicies.gatewayIngressCIDRs entry %q: expected IPv4 CIDR" ($cidr | toString)) }}
+        {{- end }}
+        - ipBlock:
+            cidr: {{ $cidr | quote }}
+        {{- end }}
+{{- if or .Values.workloads.mcpNotes.enabled .Values.workloads.mcpProjects.enabled .Values.workloads.restProfile.enabled .Values.workloads.restReports.enabled .Values.workloads.a2ui.enabled }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -49,11 +56,17 @@ spec:
       - key: app.kubernetes.io/name
         operator: In
         values:
-          {{- if .Values.workloads.order.enabled }}
-          - order
+          {{- if .Values.workloads.mcpNotes.enabled }}
+          - mcp-notes
           {{- end }}
-          {{- if .Values.workloads.support.enabled }}
-          - support
+          {{- if .Values.workloads.mcpProjects.enabled }}
+          - mcp-projects
+          {{- end }}
+          {{- if .Values.workloads.restProfile.enabled }}
+          - rest-profile
+          {{- end }}
+          {{- if .Values.workloads.restReports.enabled }}
+          - rest-reports
           {{- end }}
           {{- if .Values.workloads.a2ui.enabled }}
           - a2ui

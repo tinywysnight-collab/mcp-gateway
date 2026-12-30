@@ -3,8 +3,8 @@
 # - "eks": AWS EKS (generates ExternalSecret resources synced from AWS Secrets Manager)
 platform: k8s
 
-# Authentication mode: "local" or "entra"
-authMode: local
+# Authentication mode: "entra" (production default) or "local" (development only)
+authMode: entra
 
 namespaces:
   business: business
@@ -20,7 +20,7 @@ ingress:
   namespace: mcp-edge
   className: mcp-traefik
   controllerLabel: mcp-traefik
-  restPrefixes: ["/orders", "/tickets"]
+  restPrefixes: ["/profile", "/reports", "/workspaces"]
 
 # Optional OTLP trace export (requires collector-ca secret when enabled)
 tracing:
@@ -33,6 +33,8 @@ networkPolicies:
   enabled: true
   clientLabelKey: mcp-gateway-client
   clientLabelValue: "true"
+  # Optional external load-balancer / AWS ALB subnet IPv4 CIDRs permitted to reach gateway:8443.
+  gatewayIngressCIDRs: []
   prometheusPodLabelKey: app.kubernetes.io/name
   prometheusPodLabelValue: prometheus
 
@@ -44,6 +46,18 @@ monitoring:
       team: gateway
     interval: 30s
     scrapeTimeout: 10s
+  # Requires Prometheus Operator rule discovery and an HTTPS runbook.
+  # Use the effective serviceMonitors.interval even with external scraping.
+  toolAlerts:
+    enabled: false
+    labels:
+      team: gateway
+    window: 5m
+    hold: 5m
+    minCallsPerSecond: 1
+    failureRatio: 0.05
+    overloadRatio: 0.02
+    runbookURL: ""
   grafanaDashboard:
     enabled: true
     labels:
@@ -53,7 +67,7 @@ monitoring:
 k8s:
   certManager:
     # When true, creates a self-signed Root CA -> CA ClusterIssuer and Certificates
-    # (gateway-tls, order-tls, support-tls, prometheus-scrape-tls).
+    # (gateway-tls, starter demo certs, prometheus-scrape-tls).
     # When false, workloads expect pre-created Secrets using the 3-secret layout.
     enabled: true
     createRootCA: true
@@ -89,10 +103,14 @@ eks:
       enterpriseCA: mcp/tls/ca
       gatewayCert: mcp/tls/gateway/cert
       gatewayKey: mcp/tls/gateway/key
-      orderCert: mcp/tls/order/cert
-      orderKey: mcp/tls/order/key
-      supportCert: mcp/tls/support/cert
-      supportKey: mcp/tls/support/key
+      mcpNotesCert: mcp/tls/mcp-notes/cert
+      mcpNotesKey: mcp/tls/mcp-notes/key
+      mcpProjectsCert: mcp/tls/mcp-projects/cert
+      mcpProjectsKey: mcp/tls/mcp-projects/key
+      restProfileCert: mcp/tls/rest-profile/cert
+      restProfileKey: mcp/tls/rest-profile/key
+      restReportsCert: mcp/tls/rest-reports/cert
+      restReportsKey: mcp/tls/rest-reports/key
       # Prometheus mTLS scrape credentials in observability namespace
       prometheusCert: mcp/tls/prometheus/cert
       prometheusKey: mcp/tls/prometheus/key
@@ -142,6 +160,7 @@ entra:
   tenant: "11111111-1111-4111-8111-111111111111"
   application: "22222222-2222-4222-8222-222222222222"
   scope: "gateway.access"
+  maxKeyAge: 24h
   # Built-in stateless OAuth 2.1 Entra Broker (RFC 9728 + RFC 8414 + RFC 7591 DCR + PKCE S256)
   # The Minikube and EKS profiles use preauthorizedClients for direct sign-in.
   # Omitting that map enables dynamic registration with interactive consent.
@@ -158,9 +177,6 @@ entra:
       - "https://vscode.dev/redirect"
       - "https://insiders.vscode.dev/redirect"
 
-autoDemoRecords: false # Generate a stable record per verified Entra user in the demo services.
-demoOwners: {} # Optional fixed records take precedence over automatic records.
-
 workloads:
   gateway:
     replicas: 1
@@ -171,17 +187,28 @@ workloads:
     dns: gateway.business.svc.cluster.local
     companyDNS: gateway.internal.company.com
     discoveryInterval: 1m
+    drainDelay: 15s
+    shutdownTimeout: 20s
+    terminationGracePeriodSeconds: 45
+    trustedProxyHops: 0
+    env: []
     tls:
       certSecret: gateway-tls-cert
       keySecret: gateway-tls-key
       combinedSecret: gateway-tls
     targets:
-      order:
-        audience: order-fulfillment-api
-        serverName: order.business.svc.cluster.local
-      support:
-        audience: support-api
-        serverName: support.business.svc.cluster.local
+      mcp-notes:
+        audience: mcp-notes-api
+        serverName: mcp-notes.business.svc.cluster.local
+      mcp-projects:
+        audience: mcp-projects-api
+        serverName: mcp-projects.business.svc.cluster.local
+      rest-profile:
+        audience: rest-profile-api
+        serverName: rest-profile.business.svc.cluster.local
+      rest-reports:
+        audience: rest-reports-api
+        serverName: rest-reports.business.svc.cluster.local
     resources:
       requests:
         cpu: 50m
@@ -189,21 +216,24 @@ workloads:
       limits:
         memory: 256Mi
 
-  order:
-    demoOwners: {} # Overrides the shared owners for Order only.
+  # Standalone zero-SDK protocol-guide deployments (2 pure MCP HTTP servers + 2 pure REST API servers).
+  # Each remains internal-only behind Gateway; never creates a separate Ingress.
+  mcpNotes:
     enabled: true
     replicas: 1
     image:
-      repository: localhost/mcp-gateway/orders
+      repository: localhost/mcp-gateway/mcp-notes
       tag: v1
       pullPolicy: IfNotPresent
-    dns: order.business.svc.cluster.local
-    companyDNS: order.internal.company.com
-    audience: order-fulfillment-api
+    dns: mcp-notes.business.svc.cluster.local
+    companyDNS: mcp-notes.internal.company.com
+    audience: mcp-notes-api
+    healthListen: ":8081"
+    terminationGracePeriodSeconds: 30
     tls:
-      certSecret: order-tls-cert
-      keySecret: order-tls-key
-      combinedSecret: order-tls
+      certSecret: mcp-notes-tls-cert
+      keySecret: mcp-notes-tls-key
+      combinedSecret: mcp-notes-tls
     resources:
       requests:
         cpu: 50m
@@ -211,21 +241,68 @@ workloads:
       limits:
         memory: 256Mi
 
-  support:
-    demoOwners: {} # Overrides the shared owners for Support only.
+  mcpProjects:
     enabled: true
     replicas: 1
     image:
-      repository: localhost/mcp-gateway/support
+      repository: localhost/mcp-gateway/mcp-projects
       tag: v1
       pullPolicy: IfNotPresent
-    dns: support.business.svc.cluster.local
-    companyDNS: support.internal.company.com
-    audience: support-api
+    dns: mcp-projects.business.svc.cluster.local
+    companyDNS: mcp-projects.internal.company.com
+    audience: mcp-projects-api
+    healthListen: ":8081"
+    terminationGracePeriodSeconds: 30
     tls:
-      certSecret: support-tls-cert
-      keySecret: support-tls-key
-      combinedSecret: support-tls
+      certSecret: mcp-projects-tls-cert
+      keySecret: mcp-projects-tls-key
+      combinedSecret: mcp-projects-tls
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        memory: 256Mi
+
+  restProfile:
+    enabled: true
+    replicas: 1
+    image:
+      repository: localhost/mcp-gateway/rest-profile
+      tag: v1
+      pullPolicy: IfNotPresent
+    dns: rest-profile.business.svc.cluster.local
+    companyDNS: rest-profile.internal.company.com
+    audience: rest-profile-api
+    healthListen: ":8081"
+    terminationGracePeriodSeconds: 30
+    tls:
+      certSecret: rest-profile-tls-cert
+      keySecret: rest-profile-tls-key
+      combinedSecret: rest-profile-tls
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        memory: 256Mi
+
+  restReports:
+    enabled: true
+    replicas: 1
+    image:
+      repository: localhost/mcp-gateway/rest-reports
+      tag: v1
+      pullPolicy: IfNotPresent
+    dns: rest-reports.business.svc.cluster.local
+    companyDNS: rest-reports.internal.company.com
+    audience: rest-reports-api
+    healthListen: ":8081"
+    terminationGracePeriodSeconds: 30
+    tls:
+      certSecret: rest-reports-tls-cert
+      keySecret: rest-reports-tls-key
+      combinedSecret: rest-reports-tls
     resources:
       requests:
         cpu: 50m
@@ -245,6 +322,7 @@ workloads:
     dns: a2ui.business.svc.cluster.local
     companyDNS: a2ui.internal.company.com
     port: 8443
+    terminationGracePeriodSeconds: 45
     env: []
     tls:
       certSecret: a2ui-tls-cert

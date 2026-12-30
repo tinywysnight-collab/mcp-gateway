@@ -1,13 +1,12 @@
-FROM docker.io/library/golang:1.25-alpine AS build
+FROM docker.io/library/golang:1.27.5-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
-COPY sdk/go.mod sdk/go.sum ./sdk/
 RUN go mod download && go mod verify
-COPY sdk ./sdk
 COPY internal ./internal
+COPY pkg ./pkg
 COPY cmd ./cmd
 COPY demos ./demos
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/ ./cmd/gateway ./demos/orders ./demos/support
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/ ./cmd/gateway ./demos/mcp-notes ./demos/mcp-projects ./demos/rest-profile ./demos/rest-reports
 
 FROM scratch
 ARG PROGRAM=gateway

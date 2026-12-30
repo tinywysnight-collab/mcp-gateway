@@ -1,15 +1,104 @@
-- op: add
-  path: /spec/template/spec/volumes/-
-  value:
-    name: collector
-    secret: {secretName: collector-ca, defaultMode: 0440}
-- op: add
-  path: /spec/template/spec/containers/0/volumeMounts/-
-  value: {name: collector, mountPath: /etc/collector, readOnly: true}
-- op: add
-  path: /spec/template/spec/containers/0/env
-  value:
-    - name: OTEL_EXPORTER_OTLP_ENDPOINT
-      value: https://otel-collector.observability.svc.cluster.local:4318
-    - name: OTEL_EXPORTER_OTLP_CERTIFICATE
-      value: /etc/collector/ca.crt
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: business
+spec:
+  template:
+    spec:
+      containers:
+        - name: gateway
+          env:
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: https://otel-collector.observability.svc.cluster.local:4318
+            - name: OTEL_EXPORTER_OTLP_CERTIFICATE
+              value: /etc/collector/ca.crt
+          volumeMounts:
+            - {name: collector, mountPath: /etc/collector, readOnly: true}
+      volumes:
+        - name: collector
+          secret: {secretName: collector-ca, defaultMode: 0440}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mcp-notes
+  namespace: business
+spec:
+  template:
+    spec:
+      containers:
+        - name: mcp-notes
+          env:
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: https://otel-collector.observability.svc.cluster.local:4318
+            - name: OTEL_EXPORTER_OTLP_CERTIFICATE
+              value: /etc/collector/ca.crt
+          volumeMounts:
+            - {name: collector, mountPath: /etc/collector, readOnly: true}
+      volumes:
+        - name: collector
+          secret: {secretName: collector-ca, defaultMode: 0440}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mcp-projects
+  namespace: business
+spec:
+  template:
+    spec:
+      containers:
+        - name: mcp-projects
+          env:
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: https://otel-collector.observability.svc.cluster.local:4318
+            - name: OTEL_EXPORTER_OTLP_CERTIFICATE
+              value: /etc/collector/ca.crt
+          volumeMounts:
+            - {name: collector, mountPath: /etc/collector, readOnly: true}
+      volumes:
+        - name: collector
+          secret: {secretName: collector-ca, defaultMode: 0440}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rest-profile
+  namespace: business
+spec:
+  template:
+    spec:
+      containers:
+        - name: rest-profile
+          env:
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: https://otel-collector.observability.svc.cluster.local:4318
+            - name: OTEL_EXPORTER_OTLP_CERTIFICATE
+              value: /etc/collector/ca.crt
+          volumeMounts:
+            - {name: collector, mountPath: /etc/collector, readOnly: true}
+      volumes:
+        - name: collector
+          secret: {secretName: collector-ca, defaultMode: 0440}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rest-reports
+  namespace: business
+spec:
+  template:
+    spec:
+      containers:
+        - name: rest-reports
+          env:
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: https://otel-collector.observability.svc.cluster.local:4318
+            - name: OTEL_EXPORTER_OTLP_CERTIFICATE
+              value: /etc/collector/ca.crt
+          volumeMounts:
+            - {name: collector, mountPath: /etc/collector, readOnly: true}
+      volumes:
+        - name: collector
+          secret: {secretName: collector-ca, defaultMode: 0440}

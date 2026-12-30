@@ -4,21 +4,21 @@
 
 ## Prepare the images and settings
 
-Build from the repository root. Set `REGISTRY` to an approved private repository and `TAG` to a unique release tag. The example uses Podman. Publish through the team's normal release process. Replace the three `example.invalid/mcp` image references with the approved image digests, or load those exact example names in a disposable cluster.
+Build from the repository root. Set `REGISTRY` to an approved private repository and `TAG` to a unique release tag. The example uses Podman. Publish through the team's normal release process. Replace the five `example.invalid/mcp` image references with the approved image digests, or load those exact example names in a disposable cluster.
 
 ```sh
-for program in gateway orders support; do
+for program in gateway mcp-notes mcp-projects rest-profile rest-reports; do
   podman build -f deploy/kubernetes/v1/Dockerfile --build-arg PROGRAM="$program" \
     -t "$REGISTRY/$program:$TAG" .
 done
 ```
 
-The [Dockerfile](Dockerfile) builds the three programs with `golang:1.25-alpine` and `CGO_ENABLED=0`. The final `scratch` image contains the program and the root certificate bundle. Run diagnostic tools from an approved client pod. The application images have no shell.
+The [Dockerfile](Dockerfile) builds the five programs with `golang:1.27.5-alpine` and `CGO_ENABLED=0`. The final `scratch` image contains the program and the root certificate bundle. Run diagnostic tools from an approved client pod. The application images have no shell.
 
-The pods run as a non-root user with a read-only root filesystem. Each has an internal HTTPS port (`8443`) and a separate mutual TLS (mTLS) metrics port (`9090`). They use files and DNS for application traffic. They have no mounted Kubernetes service account token and need no Kubernetes API permissions. Each process loads its settings from `/etc/settings/settings.yaml`. Kustomize updates the ConfigMap name when settings change.
+The pods run as a non-root user with a read-only root filesystem. Each has an internal HTTPS port (`8443`); Gateway also serves a separate mutual TLS (mTLS) metrics port (`9090`) and unauthenticated HTTPS `/healthz` and `/readyz` probes on `8443` with graceful SIGTERM draining (`drainDelay` + `shutdownTimeout`), while the four mTLS starter demos expose a Pod-only plain-HTTP health port (`healthListen: ":8081"`, omitted from `Service` and `NetworkPolicy`) for kubelet `httpGet` `/readyz` and `/healthz` probes. Public Gateway MCP endpoints require MCP protocol `2025-06-18` or newer (VS Code `1.102+`) and reject JSON-RPC batch arrays with HTTP `400`. Local mode (`--auth-mode=local`) is restricted to development/trial and requires `MCP_GATEWAY_LOCAL_AUTH=development`; the Helm chart defaults to `authMode: entra` and rejects `platform: eks` with `authMode: local`. They use files and DNS for application traffic. They have no mounted Kubernetes service account token and need no Kubernetes API permissions. Each process loads its settings from `/etc/settings/settings.yaml`. Kustomize updates the ConfigMap name when settings change.
 
-1. Set the company and cluster names on each certificate and in its settings. Use a distinct certificate and private key per workload. The subject alternative names (SANs) must include both names. The sample Gateway accepts user HTTPS without a client certificate. Services and all metrics ports require verified client certificates.
-2. Use [the two-service routes](../../../review/routes.yaml) and [the sample policy](permissions.example.yaml). Keep the address, trusted server name, audience and certificate in sync. Replace `com.example` in the shared metadata convention with a domain the team owns before onboarding real services.
+1. Set the company and cluster names on each certificate and in its settings. Use a distinct certificate and private key per workload. The subject alternative names (SANs) must include both names. The sample Gateway accepts user HTTPS without a client certificate. Services and the Gateway metrics port require verified client certificates.
+2. Use [the four-service routes](../../../review/routes.yaml) and [the sample policy](permissions.example.yaml). Keep the address, trusted server name, audience and certificate in sync. Replace `com.example` in the shared metadata convention with a domain the team owns before onboarding real services.
 3. Install Prometheus Operator and the ServiceMonitor resource definition. Check [the monitoring guide](../../../docs/Observability.html#kubernetes-discovery) for namespace selection, labels, server names and certificate references. Both application overlays expect the existing Prometheus installation to select `team: gateway` in `observability`.
 4. Use a network plugin that enforces NetworkPolicy. Only pods in `business` with `mcp-gateway-client: "true"` can use the Gateway entry port. Only Gateway pods can use the service entry ports. Only Prometheus pods in `observability` with `app.kubernetes.io/name: prometheus` can reach the metrics ports. Restrict who can set these labels. Review other policies because Kubernetes combines all allowed sources. Expose only the user entry port through any external load balancer.
 
@@ -38,26 +38,26 @@ The file named `trial.yaml` supplies only `business/collector-ca`. All three ins
 
 | Namespace | Secret and key | Mounted by | Path |
 | --- | --- | --- | --- |
-| business | `<name>-tls-cert` with `tls.crt`, `<name>-tls-key` with `tls.key`, `enterprise-ca` with `ca.crt` | Each of `gateway`, `order` and `support` using its own name | `/etc/mtls/` |
-| business | `gateway-permissions` with `permissions.yaml` | All three | `/etc/permissions/` |
+| business | `<name>-tls-cert` with `tls.crt`, `<name>-tls-key` with `tls.key`, `enterprise-ca` with `ca.crt` | Each of `gateway`, `mcp-notes`, `mcp-projects`, `rest-profile`, and `rest-reports` using its own name | `/etc/mtls/` |
+| business | `gateway-permissions` with `permissions.yaml` | All five | `/etc/permissions/` |
 | business | `gateway-routes` with `routes.yaml` | Gateway only | `/etc/routes/` |
 | business | `gateway-internal-signing` with `internal.key` | Gateway in either mode | `/etc/internal/` |
-| business | `internal-jwt-public` with `internal.pem` | Orders and Support only | `/etc/jwt/` |
+| business | `internal-jwt-public` with `internal.pem` | Four demo services only | `/etc/jwt/` |
 | business | `gateway-users` with `users.yaml` | Local Gateway only | `/etc/accounts/` |
 | business | `gateway-local-signing` with `local.key` | Local Gateway only | `/etc/local-signing/` |
 | business | `gateway-local-public` with `local.pem` | Local Gateway only | `/etc/local-public/` |
 | observability | `enterprise-ca` with `ca.crt`, `prometheus-scrape-cert` with `tls.crt` and `prometheus-scrape-key` with `tls.key` | Prometheus through ServiceMonitor | Managed by the operator |
-| business | `collector-ca` with `ca.crt` | All three when trace export is enabled | `/etc/collector/` |
+| business | `collector-ca` with `ca.crt` | All five when trace export is enabled | `/etc/collector/` |
 
-**Local mode** uses [local settings](local/gateway-settings.yaml). Replace the password placeholders in [the account template](../../../review/users.example.yaml) with separate Argon2id hashes. Use distinct RSA keys for local and internal tokens. Store private keys as unencrypted PKCS #8 PEM in protected Secrets. Configure the corresponding public keys and matching key IDs. No Entra configuration is needed.
+**Local mode** uses [local settings](local/gateway-settings.yaml). Replace the password placeholders in [the account template](../../../review/users.example.yaml) with separate Argon2id hashes. Use distinct keys (`ES256`/`EdDSA`/`RS256`, default `ES256`) for local and internal tokens. Store private keys as unencrypted PKCS #8 PEM in protected Secrets. Configure the corresponding public keys and matching key IDs. No Entra configuration is needed.
 
 **Entra mode** uses [Entra settings](entra/gateway-settings.yaml). Omit all three local-only Secrets. Set the tenant, application ID and delegated scope. Allow outbound HTTPS to the trusted tenant's OpenID metadata and signing keys. Configure `entraGroupRoles` with the same tenant ID and exact values of the signed `groups` claim. Use group object IDs if that is what the tenant emits. A missing or incomplete claim grants no roles. This version makes no Active Directory lookup. An empty map for the configured tenant revokes all mapped roles. Removing the tenant key rejects the update.
 
-For an Entra ownership test only, set `demoTenant`, `demoAlex` and `demoSam` in both service settings to the test tenant ID and two distinct test users' object IDs. Use a private overlay for these values. Test the API with a delegated v2 access token for this application. Check that `POST /auth/login` returns 404 and that a local token gets 401. Verify the two group lists and owned records as in [the local walkthrough](../../../docs/Local-Demo.html). Keep credentials and user IDs out of evidence.
+Test the API with a delegated v2 access token for this application. Check that `POST /auth/login` returns 404 and that a local token gets 401. Verify the MCP groups (`notes`, `projects`, `workspace`) and REST routes (`/profile`, `/workspaces/{workspaceID}/reports`) as in [the local walkthrough](../../../docs/Local-Demo.html). Keep credentials and user IDs out of evidence.
 
 ## Trace storage and collection
 
-Gateway, Orders and Support send traces over the OpenTelemetry Protocol (OTLP) using HTTPS. The OpenTelemetry Collector batches them in its sending queue and retries delivery to Tempo. Tempo writes completed blocks to Amazon S3. Grafana queries Tempo. Prometheus scrapes the applications separately. A log agent reads standard output.
+Gateway and the four zero-SDK starter demos (`mcp-notes`, `mcp-projects`, `rest-profile`, `rest-reports`) send traces over the OpenTelemetry Protocol (OTLP) using HTTPS. The OpenTelemetry Collector batches them in its sending queue and retries delivery to Tempo. Tempo writes completed blocks to Amazon S3. Grafana queries Tempo. Prometheus scrapes Gateway separately. A log agent reads standard output.
 
 Use Bash at the repository root. Work in a private release copy. Confirm the cluster, AWS account and namespace owners. Use one of `local`, `entra` or `trial`. Keep the same terminal for the commands below. For an existing shared installation, check these settings with its owner and reuse the services. Avoid replacing a shared release or its policies.
 
@@ -119,7 +119,7 @@ Provision the following Secrets in `observability` using your certificate proces
 | `otel-collector-tls` | `tls.crt`, `tls.key` | `otel-collector.observability.svc.cluster.local` |
 | `tempo-ca` | `ca.crt` | The Collector trusts Tempo through this certificate authority (CA) |
 
-Check [the ingress rules](tracing/network.yaml) against your pod labels. Allow the three applications to reach the Collector on 4318. Allow the Collector to reach Tempo on 4318. Allow Grafana in `observability` to reach Tempo on 3200. Check other policies for broader access. If egress is restricted, allow those connections, name resolution, S3 over HTTPS and access to the Pod Identity agent.
+Check [the ingress rules](tracing/network.yaml) against your pod labels. Allow the five applications to reach the Collector on 4318. Allow the Collector to reach Tempo on 4318. Allow Grafana in `observability` to reach Tempo on 3200. Check other policies for broader access. If egress is restricted, allow those connections, name resolution, S3 over HTTPS and access to the Pod Identity agent.
 
 ```bash
 T="$REL/tracing"
@@ -155,7 +155,7 @@ Expect one ready pod for each service. The pinned charts use Tempo 3.1.2 and Col
 
 ## Verify and roll out
 
-The plain local and Entra overlays omit trace export. The release wrapper below adds [the same trace patch](trial/tracing.yaml) to both, without changing the login mode or scrape interval. If a private container already has an `env` list, merge the two variables into it first. The patch replaces that list. The [trial](trial/) already includes tracing, a short scrape interval and [a small Prometheus instance](trial/prometheus.yaml).
+The plain local and Entra overlays omit trace export. The release wrapper below adds [the same Strategic Merge trace patch](trial/tracing.yaml) to both, matching each Deployment and container name so existing variables (including `MCP_GATEWAY_LOCAL_AUTH=development` in `local` mode) stay intact. If a cluster does not run Prometheus Operator, omit `monitors.yaml` from your Kustomize base copy (the Gateway still serves `/metrics` passively without error). The [trial](trial/) already includes tracing, a short scrape interval and [a small Prometheus instance](trial/prometheus.yaml).
 
 ```bash
 APP_DIR="$REL/$MODE"
@@ -168,8 +168,7 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources: [../$MODE]
 patches:
-  - target: {kind: Deployment, group: apps}
-    path: tracing.yaml
+  - path: tracing.yaml
 YAML
 fi
 kubectl kustomize "$APP_DIR" > "$REL/rendered.yaml"
@@ -194,20 +193,20 @@ for name in "${sources[@]}"; do
   gateway_kubectl wait --for=condition=Ready --timeout=6m -f "$file"
 done
 gateway_kubectl apply --server-side -f "$REL/rendered.yaml"
-for app in order support gateway; do
+for app in mcp-notes mcp-projects rest-profile rest-reports gateway; do
   gateway_kubectl -n business rollout status "deployment/$app" --timeout=5m
 done
 gateway_kubectl -n business get pods -l app.kubernetes.io/part-of=mcp-gateway
 gateway_kubectl -n observability get servicemonitors -l team=gateway
 ```
 
-In Grafana, add the Tempo data source at `https://tempo.observability.svc.cluster.local:3200`. Configure the trusted Tempo CA and keep certificate checks enabled. Limit access to authorized users. Record the `X-Trace-Id` of a successful order read. In Explore, look it up in Tempo. Check that the Gateway and Orders spans match the two access logs.
+In Grafana, add the Tempo data source at `https://tempo.observability.svc.cluster.local:3200`. Configure the trusted Tempo CA and keep certificate checks enabled. Limit access to authorized users. Record the `X-Trace-Id` of a successful report or profile read. In Explore, look it up in Tempo. Check that the Gateway and downstream service child spans match the two access logs.
 
 A recent result may still be in memory. Wait for the block upload and check the new objects using an approved read-only identity. In an isolated test, replace the test Tempo pod with a fresh WAL and look up the same trace ID. In production, verify a known historical trace outside the live window. Keep the production pods and WAL intact.
 
 Verify each replica's `started`, `policy_loaded`, `routes_loaded` and local `users_loaded` events as applicable. Check both tools and an owned REST record. During startup the Gateway rechecks a transient network error, a timeout or a 502, 503 or 504 response from OpenAPI once. It waits one second and limits the extra pass to three seconds in total. The check only reads metadata. A missing catalog stays hidden until a successful discovery pass. The normal interval is one minute. Use a known denial as well as a successful call. Search the [access logs](../../../docs/Observability.html#find-a-users-requests) by trace ID and confirm parent and child spans in Tempo.
 
-For E18, compare the Prometheus targets with ready pod names. Scale the Gateway from one to two replicas in the isolated trial. Verify that each ready pod has one healthy target. Try a selector that matches no Service, then a mismatched TLS server name. Revoke `metrics.read` only for the Gateway and confirm both scrapes fail while Orders and Support stay healthy. Check the network boundary from a regular client pod. After each exercise restore the approved configuration and wait for convergence.
+For E18, compare the Prometheus targets with ready Gateway pod names. Scale the Gateway from one to two replicas in the isolated trial. Verify that each ready pod has one healthy target. Try a selector that matches no Service, then a mismatched TLS server name. Revoke `metrics.read` for the Gateway and confirm both scrapes fail. Check the network boundary from a regular client pod. After each exercise restore the approved configuration and wait for convergence.
 
 ## Rotate keys and roll back
 
@@ -215,5 +214,5 @@ For E18, compare the Prometheus targets with ready pod names. Scale the Gateway 
 
 - For a certificate change, distribute overlapping trusted CAs first. Replace the certificate and key as separate files. A mismatch must emit a rejection event and leave the working set active. Check the new certificate on a new connection. Remove the old CA only after all callers and receivers have switched.
 - For token verification use one source per profile. Set `verify.publicKey` for the mounted PEM or JSON Web Key Set (JWKS). For a fixed HTTPS source replace `publicKey` with `keysURL`, use a trusted HTTPS address and remove that unused public-key mount. Set `verify.kid` for a single PEM key. The HTTPS reader checks every five minutes and rejects keys after 30 minutes without a successful refresh. Entra has its own tenant-specific reader.
-- For a planned signer change, publish both verification keys in a JWKS before rolling the signer and key ID. Roll the Gateway to reload its private signing key. Retire the old public key after all old tokens expire. For a compromised key, revoke it promptly and verify denials on every replica.
+- For a planned signer change, publish both verification keys in a JWKS for Gateway local token verification—or in either a JWKS or a multi-block `PUBLIC KEY` PEM for `pkg/gwauth` internal-token receivers—before rolling the signer and key ID. Roll the Gateway to reload its private signing key. Before shrinking a receiver's multi-block PEM back to a single key, ensure `verify.kid` is empty or matches the retained key ID; then retire the old public key after all old tokens expire. For a compromised key, revoke it promptly and verify denials on every replica.
 - If a rollout fails, remove affected replicas from traffic. Restore the previous compatible images and settings with a new policy version. Carry forward revoked users, callers, group mappings and keys. Do not restore a stale Secret snapshot blindly. A malformed file keeps the last valid configuration. Publish a valid replacement and check every replica's loaded versions, a success and a denial before reopening traffic. If the first installation fails, leave it offline.

@@ -7,11 +7,17 @@ images:
   - name: example.invalid/mcp/gateway
     newName: localhost/mcp-gateway/gateway
     newTag: v1
-  - name: example.invalid/mcp/orders
-    newName: localhost/mcp-gateway/orders
+  - name: example.invalid/mcp/mcp-notes
+    newName: localhost/mcp-gateway/mcp-notes
     newTag: v1
-  - name: example.invalid/mcp/support
-    newName: localhost/mcp-gateway/support
+  - name: example.invalid/mcp/mcp-projects
+    newName: localhost/mcp-gateway/mcp-projects
+    newTag: v1
+  - name: example.invalid/mcp/rest-profile
+    newName: localhost/mcp-gateway/rest-profile
+    newTag: v1
+  - name: example.invalid/mcp/rest-reports
+    newName: localhost/mcp-gateway/rest-reports
     newTag: v1
 patches:
   - patch: |-
@@ -36,37 +42,73 @@ patches:
       apiVersion: apps/v1
       kind: Deployment
       metadata:
-        name: order
+        name: mcp-notes
         namespace: business
       spec:
         template:
           spec:
             containers:
-              - name: order
+              - name: mcp-notes
                 imagePullPolicy: Never
             volumes:
               - name: mtls
                 projected: null
                 secret:
-                  secretName: order-tls
+                  secretName: mcp-notes-tls
                   defaultMode: 0440
   - patch: |-
       apiVersion: apps/v1
       kind: Deployment
       metadata:
-        name: support
+        name: mcp-projects
         namespace: business
       spec:
         template:
           spec:
             containers:
-              - name: support
+              - name: mcp-projects
                 imagePullPolicy: Never
             volumes:
               - name: mtls
                 projected: null
                 secret:
-                  secretName: support-tls
+                  secretName: mcp-projects-tls
+                  defaultMode: 0440
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: rest-profile
+        namespace: business
+      spec:
+        template:
+          spec:
+            containers:
+              - name: rest-profile
+                imagePullPolicy: Never
+            volumes:
+              - name: mtls
+                projected: null
+                secret:
+                  secretName: rest-profile-tls
+                  defaultMode: 0440
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: rest-reports
+        namespace: business
+      spec:
+        template:
+          spec:
+            containers:
+              - name: rest-reports
+                imagePullPolicy: Never
+            volumes:
+              - name: mtls
+                projected: null
+                secret:
+                  secretName: rest-reports-tls
                   defaultMode: 0440
   - target: {kind: ServiceMonitor, group: monitoring.coreos.com}
     patch: |-

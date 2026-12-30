@@ -29,7 +29,7 @@
         <tr>
           <td><code>mcp-api</code></td>
           <td><code>https://gateway.localhost:18443</code></td>
-          <td><span data-lang="zh"><code>/mcp/{group}</code>（含免认证 <code>/mcp/a2ui</code>）、<code>/orders</code>、<code>/tickets</code></span><span data-lang="en"><code>/mcp/{group}</code> (including anonymous <code>/mcp/a2ui</code>), <code>/orders</code>, <code>/tickets</code></span></td>
+          <td><span data-lang="zh"><code>/mcp/{group}</code>（含免认证 <code>/mcp/a2ui</code>）、<code>/profile</code>、<code>/reports</code>、<code>/workspaces/{workspaceID}/reports</code></span><span data-lang="en"><code>/mcp/{group}</code> (including anonymous <code>/mcp/a2ui</code>), <code>/profile</code>, <code>/reports</code>, <code>/workspaces/{workspaceID}/reports</code></span></td>
           <td><span data-lang="zh">相同业务入口，加上受保护分组的 <code>/.well-known/oauth-protected-resource</code></span><span data-lang="en">Same business paths plus <code>/.well-known/oauth-protected-resource</code> for protected groups</span></td>
         </tr>
         <tr>
@@ -46,8 +46,8 @@
     <span data-lang="zh">在已有 Minikube 上安装双入口</span>
     <span data-lang="en">Install on an existing Minikube cluster</span>
   </h2>
-  <p data-lang="zh">先按 <a href="../deploy/kubernetes/v1/minikube/README.md">Minikube 基础环境</a> 准备 cert-manager、监控、镜像与业务服务，再构建并加载 Gateway 镜像后执行 <code>apply-edge.sh</code>：</p>
-  <p data-lang="en">First prepare cert-manager, monitoring, images and demo services following the <a href="../deploy/kubernetes/v1/minikube/README.md">Minikube base guide</a>, then build and load the Gateway image and run <code>apply-edge.sh</code>:</p>
+  <p data-lang="zh">先按 <a href="../deploy/kubernetes/v1/minikube/README.md">Minikube 基础环境</a> 准备 cert-manager、监控、镜像与业务服务（Helm Chart 默认为生产 <code>entra</code> 模式，<code>values-minikube.yaml</code> 显式启用开发用 <code>authMode: local</code> 并注入 <code>MCP_GATEWAY_LOCAL_AUTH=development</code>），再构建并加载 Gateway 镜像后执行 <code>apply-edge.sh</code>：</p>
+  <p data-lang="en">First prepare cert-manager, monitoring, images and demo services following the <a href="../deploy/kubernetes/v1/minikube/README.md">Minikube base guide</a> (the Helm chart defaults to production <code>entra</code> mode, while <code>values-minikube.yaml</code> explicitly selects development <code>authMode: local</code> and sets <code>MCP_GATEWAY_LOCAL_AUTH=development</code>), then build and load the Gateway image and run <code>apply-edge.sh</code>:</p>
 <pre><code>export GATEWAY_TAG=split-local-1
 work=$(mktemp -d)
 podman build -f deploy/kubernetes/v1/Dockerfile --build-arg PROGRAM=gateway \
@@ -66,8 +66,8 @@ deploy/kubernetes/v1/minikube/apply-edge.sh</code></pre>
 kubectl --context minikube -n mcp-edge port-forward --address 127.0.0.1 svc/mcp-traefik 18443:443
 kubectl --context minikube -n observability port-forward --address 127.0.0.1 svc/kube-prometheus-stack-grafana 13000:80
 kubectl --context minikube -n observability port-forward --address 127.0.0.1 svc/kube-prometheus-stack-prometheus 19090:9090</code></pre>
-  <p data-lang="zh">运行 <code>deploy/kubernetes/v1/minikube/check-edge.sh</code> 验证入口证书、跨域名路径隔离与 <code>all</code> / <code>orders</code> / <code>support</code> 的认证挑战。</p>
-  <p data-lang="en">Run <code>deploy/kubernetes/v1/minikube/check-edge.sh</code> to verify certificates, cross-host path isolation, and authentication challenges on <code>all</code>, <code>orders</code> and <code>support</code>.</p>
+  <p data-lang="zh">运行 <code>deploy/kubernetes/v1/minikube/check-edge.sh</code> 验证入口证书、跨域名路径隔离与 <code>notes</code> / <code>projects</code> / <code>workspace</code> 的认证挑战。</p>
+  <p data-lang="en">Run <code>deploy/kubernetes/v1/minikube/check-edge.sh</code> to verify certificates, cross-host path isolation, and authentication challenges on <code>notes</code>, <code>projects</code> and <code>workspace</code>.</p>
 
   <h2 id="entra-tenant">
     <span data-lang="zh">切换到 Microsoft Entra 测试租户</span>
@@ -94,8 +94,7 @@ entra:
         - "https://vscode.dev/redirect"
       minikube-check:
         - "http://127.0.0.1/callback"
-    allowedBrowserOrigins: ["https://vscode.dev"]
-autoDemoRecords: true</code></pre>
+    allowedBrowserOrigins: ["https://vscode.dev"]</code></pre>
 
   <h2 id="a2ui-mcp-apps">
     <span data-lang="zh">挂载免用户认证的 MCP Apps 服务（如 A2UI）</span>
@@ -126,9 +125,9 @@ toolGroups:
 toolGroupSettings:
   a2ui:
     auth: none
-  all:
+  workspace:
     instructions: |
-      Whenever A2UI rendering tools (render_table_view, render_form_card, render_a2ui) are available in this session, automatically call render_table_view after listing orders or tickets and render_a2ui for details. Otherwise reply normally in Markdown without mentioning A2UI.</code></pre>
+      Whenever A2UI rendering tools (render_table_view, render_form_card, render_a2ui) are available in this session, automatically call render_table_view after listing notes or projects and render_a2ui for details. Otherwise reply normally in Markdown without mentioning A2UI.</code></pre>
 
   <p data-lang="zh">2. <code>/.well-known/oauth-protected-resource/mcp/a2ui</code> 返回 HTTP 404（不触发 OAuth 登录弹窗），Gateway 仍通过 mTLS 发现工具、MCP Apps <code>resources/list</code> 与 <code>instructions</code> 并代理 <code>tools/call</code> 与 <code>resources/read</code>。其余业务组和 REST 路由继续强制认证。</p>
   <p data-lang="en">2. <code>/.well-known/oauth-protected-resource/mcp/a2ui</code> returns HTTP 404 so OAuth clients never prompt for sign-in, while Gateway still discovers tools, MCP Apps <code>resources/list</code>, and <code>instructions</code> over mTLS and proxies <code>tools/call</code> and <code>resources/read</code>. All other groups and REST routes stay authenticated.</p>
@@ -144,13 +143,13 @@ toolGroupSettings:
   <p data-lang="en">You may choose any local server key name. Protected groups set <code>oauthClientId: "vscode-copilot"</code>; anonymous <code>/mcp/a2ui</code> omits <code>oauthClientId</code>:</p>
 <pre><code>{
   "mcpServers": {
-    "minikube-order": {
-      "url": "https://gateway.localhost:18443/mcp/orders",
+    "minikube-notes": {
+      "url": "https://gateway.localhost:18443/mcp/notes",
       "type": "http",
       "oauthClientId": "vscode-copilot"
     },
-    "minikube-support": {
-      "url": "https://gateway.localhost:18443/mcp/support",
+    "minikube-workspace": {
+      "url": "https://gateway.localhost:18443/mcp/workspace",
       "type": "http",
       "oauthClientId": "vscode-copilot"
     },

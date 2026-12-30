@@ -1,3 +1,4 @@
+{{- include "mcp-gateway.validate" . -}}
 {{- $edge := .Values.ingress -}}
 {{- if $edge.enabled }}
 {{- $oauth := .Values.entra.oauth -}}
@@ -59,7 +60,7 @@ spec:
   usages: [server auth, digital signature]
   issuerRef:
     name: {{ $.Values.k8s.certManager.issuerName }}
-    kind: ClusterIssuer
+    kind: {{ $.Values.k8s.certManager.issuerKind }}
 {{- end }}
 ---
 apiVersion: networking.k8s.io/v1

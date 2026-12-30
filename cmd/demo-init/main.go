@@ -22,4 +22,5 @@ func main() {
 		os.Exit(1)
 	}
 	fmt.Println("Demo settings ready. Credentials expire with the local certificates in 24 hours.")
+	fmt.Println("Start Gateway in local development mode with: MCP_GATEWAY_LOCAL_AUTH=development gateway --auth-mode=local")
 }

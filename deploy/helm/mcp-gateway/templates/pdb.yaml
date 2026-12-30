@@ -1,0 +1,16 @@
+{{- include "mcp-gateway.validate" . -}}
+{{- if gt (int .Values.workloads.gateway.replicas) 1 }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: gateway
+  namespace: {{ .Values.namespaces.business }}
+  labels:
+    app.kubernetes.io/name: gateway
+    app.kubernetes.io/part-of: mcp-gateway
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: gateway
+{{- end }}

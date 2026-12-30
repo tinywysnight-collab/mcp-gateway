@@ -20,16 +20,16 @@
       <span class="badge">Core · Mermaid</span>
       <h3 data-lang="zh">架构与请求流程</h3>
       <h3 data-lang="en">Architecture &amp; Request Flows</h3>
-      <p data-lang="zh">本地/Entra 认证、mTLS 与内部 JWT、目录发现、证书与策略热更新、可观测性及 MCP Apps（A2UI）完整时序图。</p>
-      <p data-lang="en">Local and Entra auth, mTLS and internal JWTs, catalog discovery, hot reload, observability, and MCP Apps (A2UI) sequence diagrams.</p>
+      <p data-lang="zh">本地/Entra 认证、mTLS 与内部 JWT、目录发现、热更新、熔断/过载保护/优雅摘流、可观测性及 MCP Apps（A2UI）完整时序图。</p>
+      <p data-lang="en">Local and Entra auth, mTLS and internal JWTs, catalog discovery, hot reload, circuit breaking/load shedding/draining, observability, and MCP Apps (A2UI) sequence diagrams.</p>
     </a>
 
     <a class="doc-card" href="Service-Onboarding.html">
       <span class="badge">Backend Guide</span>
       <h3 data-lang="zh">后端服务接入规范</h3>
       <h3 data-lang="en">Backend Service Onboarding</h3>
-      <p data-lang="zh">面向 Go / Node.js / Python 服务的通用接入需求：模式 A/B、mTLS、元数据声明、K8s 清单模板与独立测试清单。</p>
-      <p data-lang="en">Language-agnostic onboarding guide for Mode A (authenticated) and Mode B (anonymous MCP Apps) services, mTLS, metadata, K8s manifests, and tests.</p>
+      <p data-lang="zh">面向 Go / Java / Node.js / Python 服务的无 SDK 线协议接入规范：模式 A/B、mTLS、内部 JWT 验签、OpenTelemetry 子 Span、K8s 清单与独立测试。</p>
+      <p data-lang="en">Language-agnostic zero-SDK wire-protocol guide for Go, Java, Node.js, and Python: Mode A/B, mTLS, internal JWT verification, OpenTelemetry child spans, K8s manifests, and tests.</p>
     </a>
 
     <a class="doc-card" href="API-Responses.html">
@@ -44,16 +44,16 @@
       <span class="badge">Audit &amp; Metrics</span>
       <h3 data-lang="zh">可观测性与审计指南</h3>
       <h3 data-lang="en">Observability &amp; Audit Guide</h3>
-      <p data-lang="zh">追踪、Prometheus mTLS 指标抓取、ServiceMonitor、单行 JSON 访问/事件日志与敏感信息脱敏。</p>
-      <p data-lang="en">Tracing, mTLS Prometheus scraping, ServiceMonitors, single-line JSON access and event logs, and telemetry redaction.</p>
+      <p data-lang="zh">追踪、Prometheus mTLS 指标抓取（含熔断与过载指标）、ServiceMonitor、单行 JSON 访问/事件日志（含 client_ip）与脱敏。</p>
+      <p data-lang="en">Tracing, mTLS Prometheus scraping (including resilience metrics), ServiceMonitors, single-line JSON access/event logs (including client_ip), and telemetry redaction.</p>
     </a>
 
     <a class="doc-card" href="Local-Demo.html">
       <span class="badge">Local Run</span>
-      <h3 data-lang="zh">本地三进程运行指南</h3>
-      <h3 data-lang="en">Local Three-Process Walkthrough</h3>
-      <p data-lang="zh">零集群本地启动 Gateway、Orders、Support，体验本地登录、MCP 分组分页与 mTLS 指标抓取。</p>
-      <p data-lang="en">Run Gateway, Orders, and Support locally without a cluster, covering login, paginated MCP groups, and mTLS metrics scraping.</p>
+      <h3 data-lang="zh">本地五进程运行指南</h3>
+      <h3 data-lang="en">Local Five-Process Walkthrough</h3>
+      <p data-lang="zh">零集群本地启动 Gateway 与 4 个零 SDK 示例服务（mcp-notes、mcp-projects、rest-profile、rest-reports），体验登录、MCP 分组分页、子 Span 追踪与 mTLS 指标抓取。</p>
+      <p data-lang="en">Run Gateway and the four zero-SDK starter guides (mcp-notes, mcp-projects, rest-profile, rest-reports) locally without a cluster, covering login, paginated MCP groups, child spans, and mTLS metrics.</p>
     </a>
 
     <a class="doc-card" href="Minikube-OAuth.html">
@@ -70,6 +70,14 @@
       <h3 data-lang="en">Verification Record</h3>
       <p data-lang="zh">本地可重复测试、E01–E18 验收结果、受限集群验证与生产上线前 Entra 验收清单。</p>
       <p data-lang="en">Repeatable local suites, E01–E18 acceptance results, restricted cluster trials, and pre-release Entra checks.</p>
+    </a>
+
+    <a class="doc-card" href="Performance-2026-12-30.html">
+      <span class="badge">2026-12-30</span>
+      <h3 data-lang="zh">重构后性能压测</h3>
+      <h3 data-lang="en">Performance after the refactor</h3>
+      <p data-lang="zh">Minikube 入口与本机直连的吞吐和延迟、慢服务隔离、超时、重试与熔断恢复。</p>
+      <p data-lang="en">Response times and throughput via Minikube and direct to Gateway. Slow services, timeouts, retries and recovery.</p>
     </a>
   </div>
 

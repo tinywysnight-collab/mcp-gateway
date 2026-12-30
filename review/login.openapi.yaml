@@ -70,6 +70,23 @@ paths:
                 code: INVALID_CREDENTIALS
                 detail: Sign-in failed.
                 traceId: 4bf92f3577b34da6a3ce929d0e0e4736
+        '503':
+          description: Local token signing is unavailable
+          headers:
+            X-Trace-Id: {$ref: '#/components/headers/Trace'}
+            Cache-Control:
+              required: true
+              schema: {type: string, const: no-store}
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+              example:
+                type: urn:mcp-gateway:problem:service-unavailable
+                title: Service Unavailable
+                status: 503
+                code: SERVICE_UNAVAILABLE
+                detail: Sign-in is temporarily unavailable.
+                traceId: 4bf92f3577b34da6a3ce929d0e0e4736
 components:
   headers:
     Trace:
@@ -85,7 +102,7 @@ components:
       properties:
         type: {type: string}
         title: {type: string}
-        status: {type: integer, enum: [400, 401]}
-        code: {enum: [INVALID_REQUEST, INVALID_CREDENTIALS]}
+        status: {type: integer, enum: [400, 401, 503]}
+        code: {enum: [INVALID_REQUEST, INVALID_CREDENTIALS, SERVICE_UNAVAILABLE]}
         detail: {type: string}
         traceId: {$ref: '#/components/schemas/TraceId'}

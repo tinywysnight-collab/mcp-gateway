@@ -16,29 +16,55 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: order
+  name: mcp-notes
   namespace: business
   labels:
-    app.kubernetes.io/name: order
+    app.kubernetes.io/name: mcp-notes
 spec:
   type: ClusterIP
   selector:
-    app.kubernetes.io/name: order
+    app.kubernetes.io/name: mcp-notes
   ports:
     - {name: https, port: 8443, targetPort: https}
-    - {name: metrics, port: 9090, targetPort: metrics}
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  name: support
+  name: mcp-projects
   namespace: business
   labels:
-    app.kubernetes.io/name: support
+    app.kubernetes.io/name: mcp-projects
 spec:
   type: ClusterIP
   selector:
-    app.kubernetes.io/name: support
+    app.kubernetes.io/name: mcp-projects
   ports:
     - {name: https, port: 8443, targetPort: https}
-    - {name: metrics, port: 9090, targetPort: metrics}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rest-profile
+  namespace: business
+  labels:
+    app.kubernetes.io/name: rest-profile
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: rest-profile
+  ports:
+    - {name: https, port: 8443, targetPort: https}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rest-reports
+  namespace: business
+  labels:
+    app.kubernetes.io/name: rest-reports
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: rest-reports
+  ports:
+    - {name: https, port: 8443, targetPort: https}

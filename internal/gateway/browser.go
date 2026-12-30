@@ -5,7 +5,7 @@ import (
 	"slices"
 	"strings"
 
-	"example.com/mcp-gateway/sdk/telemetry"
+	"example.com/mcp-gateway/internal/telemetry"
 )
 
 // Browser access is opt-in and independent of registered redirect URLs.

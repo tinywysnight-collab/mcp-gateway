@@ -1,0 +1,46 @@
+{{- include "mcp-gateway.validate" . -}}
+{{- $a := .Values.monitoring.toolAlerts -}}
+{{- if $a.enabled -}}
+{{- $window := include "mcp-gateway.seconds" $a.window | int -}}
+{{- $interval := include "mcp-gateway.seconds" .Values.monitoring.serviceMonitors.interval | int -}}
+{{- $_ := include "mcp-gateway.seconds" $a.hold -}}
+{{- if lt $window (int (mul 2 $interval)) }}{{ fail "toolAlerts.window must cover at least two scrape intervals" }}{{ end -}}
+{{- range $key := list "minCallsPerSecond" "failureRatio" "overloadRatio" -}}
+  {{- $v := get $a $key | toString -}}
+  {{- if or (not (regexMatch "^(0|[1-9][0-9]*)([.][0-9]+)?$" $v)) (le (float64 $v) 0.0) (and (ne $key "minCallsPerSecond") (ge (float64 $v) 1.0)) -}}
+    {{- fail (printf "invalid positive traffic floor or ratio (must be below 1) for toolAlerts.%s" $key) -}}
+  {{- end -}}
+{{- end -}}
+{{- if not (regexMatch "^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[^[:space:]]*)?$" $a.runbookURL) }}{{ fail "set toolAlerts.runbookURL to an HTTPS runbook" }}{{ end -}}
+{{- $q := include "mcp-gateway.toolQueries" . | fromJson -}}
+{{- $rules := dict "GatewayMCPToolCoverageMissing" (print $q.coverage " < 1") -}}
+{{- range $kind := list "failure" "overload" -}}
+  {{- $ratio := print $kind "Ratio" -}}
+  {{- $_ := set $rules (printf "GatewayMCPTool%sRatioHigh" (title $kind)) (printf "(%s > %v) and (%s >= %v)" (get $q $ratio) (get $a $ratio) $q.eligible $a.minCallsPerSecond) -}}
+{{- end }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: mcp-gateway-tool-outcomes
+  namespace: {{ .Values.namespaces.observability }}
+  labels:
+    app.kubernetes.io/part-of: mcp-gateway
+    {{- with $a.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: mcp-gateway.tools.{{ .Values.namespaces.business }}
+      rules:
+        {{- range $name,$expr := $rules }}
+        - alert: {{ $name }}
+          expr: {{ $expr | quote }}
+          for: {{ $a.hold }}
+          labels:
+            severity: warning
+            deployment: gateway
+          annotations:
+            summary: {{ printf "%s on {{ $labels.namespace }}/{{ $labels.service }} for {{ $labels.target }}" $name | quote }}
+            runbook_url: {{ $a.runbookURL | quote }}
+        {{- end }}
+{{- end }}

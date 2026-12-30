@@ -1,4 +1,4 @@
-// Package config validates Gateway startup settings on top of sdk/config.
+// Package config validates Gateway startup settings.
 package config
 
 import (
@@ -6,24 +6,12 @@ import (
 	"flag"
 	"io"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
-
-	sdkconfig "example.com/mcp-gateway/sdk/config"
-)
-
-type (
-	TLS          = sdkconfig.TLS
-	Server       = sdkconfig.Server
-	Verification = sdkconfig.Verification
-	Service      = sdkconfig.Service
-)
-
-var (
-	Component   = sdkconfig.Component
-	ServiceArgs = sdkconfig.ServiceArgs
 )
 
 type Signing struct {
@@ -34,9 +22,10 @@ type Signing struct {
 func (s Signing) valid() bool { return s.Issuer != "" && s.Kid != "" && s.SigningKey != "" }
 
 type Local struct {
-	Users, Audience string
-	Signing         `yaml:",inline"`
-	Verify          Verification
+	Users, Audience     string
+	Signing             `yaml:",inline"`
+	Verify              Verification
+	MaxConcurrentLogins int `yaml:"maxConcurrentLogins,omitempty"`
 }
 
 type EntraOAuth struct {
@@ -78,15 +67,119 @@ func (o EntraOAuth) ValidateClients() error {
 
 type Entra struct {
 	Tenant, Application, Scope string
-	OAuth                      *EntraOAuth `yaml:"oauth"`
+	OAuth                      *EntraOAuth    `yaml:"oauth"`
+	MaxKeyAge                  *time.Duration `yaml:"maxKeyAge,omitempty"`
+}
+
+func (e Entra) EffectiveMaxKeyAge() time.Duration {
+	if e.MaxKeyAge != nil && *e.MaxKeyAge > 0 {
+		return *e.MaxKeyAge
+	}
+	return DefaultEntraMaxKeyAge
+}
+
+// Circuit holds optional per-target or global circuit-breaker settings.
+// Nil fields inherit the global setting or default; explicit zero or negative
+// values are rejected during validation.
+type Circuit struct {
+	ConsecutiveFailures *int           `yaml:"consecutiveFailures,omitempty"`
+	FailureRatio        *float64       `yaml:"failureRatio,omitempty"`
+	MinRequests         *int           `yaml:"minRequests,omitempty"`
+	Window              *time.Duration `yaml:"window,omitempty"`
+	OpenDuration        *time.Duration `yaml:"openDuration,omitempty"`
+	HalfOpenProbes      *int           `yaml:"halfOpenProbes,omitempty"`
+}
+
+// RetryBudget holds optional sliding-window retry budget settings.
+type RetryBudget struct {
+	Ratio      *float64       `yaml:"ratio,omitempty"`
+	MinRetries *int           `yaml:"minRetries,omitempty"`
+	Window     *time.Duration `yaml:"window,omitempty"`
+}
+
+// Resilience holds optional Gateway-wide resilience defaults.
+type Resilience struct {
+	MaxInflightRequests   *int         `yaml:"maxInflightRequests,omitempty"`
+	MaxConcurrentRequests *int         `yaml:"maxConcurrentRequests,omitempty"`
+	Circuit               *Circuit     `yaml:"circuit,omitempty"`
+	RetryBudget           *RetryBudget `yaml:"retryBudget,omitempty"`
+}
+
+// TargetResilience holds optional per-target resilience overrides.
+type TargetResilience struct {
+	MaxConcurrentRequests *int         `yaml:"maxConcurrentRequests,omitempty"`
+	Circuit               *Circuit     `yaml:"circuit,omitempty"`
+	RetryBudget           *RetryBudget `yaml:"retryBudget,omitempty"`
+}
+
+// EffectiveCircuit holds resolved, non-zero circuit-breaker settings.
+type EffectiveCircuit struct {
+	ConsecutiveFailures int
+	FailureRatio        float64
+	MinRequests         int
+	Window              time.Duration
+	OpenDuration        time.Duration
+	HalfOpenProbes      int
+}
+
+// EffectiveRetryBudget holds resolved retry-budget settings.
+type EffectiveRetryBudget struct {
+	Ratio      float64
+	MinRetries int
+	Window     time.Duration
+}
+
+// EffectiveTargetResilience holds resolved resilience settings for one target.
+type EffectiveTargetResilience struct {
+	MaxConcurrentRequests int
+	Circuit               EffectiveCircuit
+	RetryBudget           EffectiveRetryBudget
 }
 
 type Target struct {
 	Audience  string
 	Anonymous bool `yaml:"anonymous,omitempty"`
 	// ServerName pins the service's DNS identity for loopback demos.
-	ServerName string `yaml:"serverName"`
+	ServerName  string            `yaml:"serverName"`
+	RESTTimeout *time.Duration    `yaml:"restTimeout,omitempty"`
+	MCPTimeout  *time.Duration    `yaml:"mcpTimeout,omitempty"`
+	Resilience  *TargetResilience `yaml:"resilience,omitempty"`
 }
+
+const (
+	DefaultMCPPageSize                = 64
+	MaxMCPPageSize                    = 256
+	DefaultRESTTimeout                = 20 * time.Second
+	DefaultMCPTimeout                 = 15 * time.Second
+	MaxForwardTimeout                 = 300 * time.Second
+	DefaultCatalogMaxStale            = 10 * time.Minute
+	DefaultDrainDelay                 = 15 * time.Second
+	DefaultShutdownTimeout            = 20 * time.Second
+	DefaultEntraMaxKeyAge             = 24 * time.Hour
+	MinEntraMaxKeyAge                 = 15 * time.Minute
+	DefaultMaxInflightRequests        = 512
+	DefaultMaxConcurrentRequests      = 128
+	DefaultCircuitConsecutiveFailures = 5
+	DefaultCircuitFailureRatio        = 0.5
+	DefaultCircuitMinRequests         = 20
+	DefaultCircuitWindow              = 10 * time.Second
+	DefaultCircuitOpenDuration        = 30 * time.Second
+	DefaultCircuitHalfOpenProbes      = 1
+	DefaultRetryBudgetRatio           = 0.2
+	DefaultRetryBudgetMinRetries      = 10
+	DefaultRetryBudgetWindow          = 10 * time.Second
+
+	LocalAuthEnvVar   = "MCP_GATEWAY_LOCAL_AUTH"
+	LocalAuthDevValue = "development"
+)
+
+func DefaultMaxConcurrentLogins() int {
+	return min(4, max(2, runtime.GOMAXPROCS(0)))
+}
+
+func Int(v int) *int                    { return &v }
+func Float64(v float64) *float64        { return &v }
+func Duration(d time.Duration) *time.Duration { return &d }
 
 type Gateway struct {
 	Server            `yaml:",inline"`
@@ -96,7 +189,195 @@ type Gateway struct {
 	Targets           map[string]Target
 	Local             *Local
 	Entra             *Entra
-	DiscoveryInterval time.Duration `yaml:"discoveryInterval"`
+	DiscoveryInterval time.Duration  `yaml:"discoveryInterval"`
+	CatalogMaxStale   time.Duration  `yaml:"catalogMaxStale,omitempty"`
+	RESTTimeout       time.Duration  `yaml:"restTimeout,omitempty"`
+	MCPPageSize       int            `yaml:"mcpPageSize,omitempty"`
+	Resilience        *Resilience    `yaml:"resilience,omitempty"`
+	DrainDelay        *time.Duration `yaml:"drainDelay,omitempty"`
+	ShutdownTimeout   *time.Duration `yaml:"shutdownTimeout,omitempty"`
+	TrustedProxyHops  int            `yaml:"trustedProxyHops,omitempty"`
+}
+
+func (c Gateway) EffectiveMaxInflightRequests() int {
+	if c.Resilience != nil && c.Resilience.MaxInflightRequests != nil && *c.Resilience.MaxInflightRequests > 0 {
+		return *c.Resilience.MaxInflightRequests
+	}
+	return DefaultMaxInflightRequests
+}
+
+func applyCircuit(dst *EffectiveCircuit, src *Circuit) {
+	if src == nil {
+		return
+	}
+	if src.ConsecutiveFailures != nil {
+		dst.ConsecutiveFailures = *src.ConsecutiveFailures
+	}
+	if src.FailureRatio != nil {
+		dst.FailureRatio = *src.FailureRatio
+	}
+	if src.MinRequests != nil {
+		dst.MinRequests = *src.MinRequests
+	}
+	if src.Window != nil {
+		dst.Window = *src.Window
+	}
+	if src.OpenDuration != nil {
+		dst.OpenDuration = *src.OpenDuration
+	}
+	if src.HalfOpenProbes != nil {
+		dst.HalfOpenProbes = *src.HalfOpenProbes
+	}
+}
+
+func applyRetryBudget(dst *EffectiveRetryBudget, src *RetryBudget) {
+	if src == nil {
+		return
+	}
+	if src.Ratio != nil {
+		dst.Ratio = *src.Ratio
+	}
+	if src.MinRetries != nil {
+		dst.MinRetries = *src.MinRetries
+	}
+	if src.Window != nil {
+		dst.Window = *src.Window
+	}
+}
+
+func (c Gateway) EffectiveTargetResilience(name string) EffectiveTargetResilience {
+	eff := EffectiveTargetResilience{
+		MaxConcurrentRequests: DefaultMaxConcurrentRequests,
+		Circuit: EffectiveCircuit{
+			ConsecutiveFailures: DefaultCircuitConsecutiveFailures,
+			FailureRatio:        DefaultCircuitFailureRatio,
+			MinRequests:         DefaultCircuitMinRequests,
+			Window:              DefaultCircuitWindow,
+			OpenDuration:        DefaultCircuitOpenDuration,
+			HalfOpenProbes:      DefaultCircuitHalfOpenProbes,
+		},
+		RetryBudget: EffectiveRetryBudget{
+			Ratio:      DefaultRetryBudgetRatio,
+			MinRetries: DefaultRetryBudgetMinRetries,
+			Window:     DefaultRetryBudgetWindow,
+		},
+	}
+	if c.Resilience != nil {
+		if c.Resilience.MaxConcurrentRequests != nil {
+			eff.MaxConcurrentRequests = *c.Resilience.MaxConcurrentRequests
+		}
+		applyCircuit(&eff.Circuit, c.Resilience.Circuit)
+		applyRetryBudget(&eff.RetryBudget, c.Resilience.RetryBudget)
+	}
+	if t, ok := c.Targets[name]; ok && t.Resilience != nil {
+		if t.Resilience.MaxConcurrentRequests != nil {
+			eff.MaxConcurrentRequests = *t.Resilience.MaxConcurrentRequests
+		}
+		applyCircuit(&eff.Circuit, t.Resilience.Circuit)
+		applyRetryBudget(&eff.RetryBudget, t.Resilience.RetryBudget)
+	}
+	return eff
+}
+
+func (c Gateway) EffectiveRESTTimeout(name string) time.Duration {
+	if t, ok := c.Targets[name]; ok && t.RESTTimeout != nil && *t.RESTTimeout > 0 {
+		return *t.RESTTimeout
+	}
+	if c.RESTTimeout > 0 {
+		return c.RESTTimeout
+	}
+	return DefaultRESTTimeout
+}
+
+func (c Gateway) EffectiveMCPTimeout(name string) time.Duration {
+	if t, ok := c.Targets[name]; ok && t.MCPTimeout != nil && *t.MCPTimeout > 0 {
+		return *t.MCPTimeout
+	}
+	return DefaultMCPTimeout
+}
+
+func (c Gateway) MaxEffectiveForwardTimeout() time.Duration {
+	maxD := c.RESTTimeout
+	if maxD <= 0 {
+		maxD = DefaultRESTTimeout
+	}
+	if DefaultMCPTimeout > maxD {
+		maxD = DefaultMCPTimeout
+	}
+	for name := range c.Targets {
+		if d := c.EffectiveRESTTimeout(name); d > maxD {
+			maxD = d
+		}
+		if d := c.EffectiveMCPTimeout(name); d > maxD {
+			maxD = d
+		}
+	}
+	return maxD
+}
+
+func (c Gateway) EffectiveDrainDelay() time.Duration {
+	if c.DrainDelay != nil && *c.DrainDelay > 0 {
+		return *c.DrainDelay
+	}
+	return DefaultDrainDelay
+}
+
+func (c Gateway) EffectiveShutdownTimeout() time.Duration {
+	if c.ShutdownTimeout != nil && *c.ShutdownTimeout > 0 {
+		return *c.ShutdownTimeout
+	}
+	return DefaultShutdownTimeout
+}
+
+func validateCircuit(component string, c *Circuit) error {
+	if c == nil {
+		return nil
+	}
+	if c.ConsecutiveFailures != nil && *c.ConsecutiveFailures <= 0 {
+		return Invalid(component, "consecutiveFailures must be positive")
+	}
+	if c.FailureRatio != nil && (*c.FailureRatio <= 0 || *c.FailureRatio > 1) {
+		return Invalid(component, "failureRatio must be in (0, 1]")
+	}
+	if c.MinRequests != nil && *c.MinRequests <= 0 {
+		return Invalid(component, "minRequests must be positive")
+	}
+	if c.Window != nil && *c.Window <= 0 {
+		return Invalid(component, "window must be positive")
+	}
+	if c.OpenDuration != nil && *c.OpenDuration <= 0 {
+		return Invalid(component, "openDuration must be positive")
+	}
+	if c.HalfOpenProbes != nil && *c.HalfOpenProbes <= 0 {
+		return Invalid(component, "halfOpenProbes must be positive")
+	}
+	return nil
+}
+
+func validateRetryBudget(component string, b *RetryBudget) error {
+	if b == nil {
+		return nil
+	}
+	if b.Ratio != nil && (*b.Ratio <= 0 || *b.Ratio > 1) {
+		return Invalid(component, "retryBudget ratio must be in (0, 1]")
+	}
+	if b.MinRetries != nil && *b.MinRetries <= 0 {
+		return Invalid(component, "retryBudget minRetries must be positive")
+	}
+	if b.Window != nil && *b.Window <= 0 {
+		return Invalid(component, "retryBudget window must be positive")
+	}
+	return nil
+}
+
+func validateForwardDeadline(component string, d *time.Duration) error {
+	if d == nil {
+		return nil
+	}
+	if *d <= 0 || *d > MaxForwardTimeout {
+		return Invalid(component, "forwarding deadline must be between 1ns and 300s")
+	}
+	return nil
 }
 
 func validHTTPSBaseURL(raw string) bool {
@@ -131,9 +412,12 @@ func GatewayArgs(args []string) (Gateway, error) {
 		return nil
 	})
 	if fs.Parse(args) != nil || fs.NArg() != 0 || c.Mode == "" {
-		return c, sdkconfig.Invalid("auth-mode", "usage: gateway --auth-mode=local|entra [--config=FILE]")
+		return c, Invalid("auth-mode", "usage: gateway --auth-mode=local|entra [--config=FILE]")
 	}
-	if err := sdkconfig.Read(*path, &c); err != nil {
+	if c.Mode == "local" && os.Getenv(LocalAuthEnvVar) != LocalAuthDevValue {
+		return c, Invalid("auth-mode", "local auth mode requires "+LocalAuthEnvVar+"="+LocalAuthDevValue)
+	}
+	if err := Read(*path, &c); err != nil {
 		return c, err
 	}
 	dir := filepath.Dir(*path)
@@ -142,71 +426,129 @@ func GatewayArgs(args []string) (Gateway, error) {
 	}
 	switch {
 	case c.Routes == "":
-		return c, sdkconfig.Invalid("routes", "routes file required")
+		return c, Invalid("routes", "routes file required")
 	case !c.Internal.valid():
-		return c, sdkconfig.Invalid("internal_signer", "internal signing settings required")
+		return c, Invalid("internal_signer", "internal signing settings required")
 	case len(c.Targets) == 0:
-		return c, sdkconfig.Invalid("targets", "trusted targets required")
+		return c, Invalid("targets", "trusted targets required")
 	case c.DiscoveryInterval < 0:
-		return c, sdkconfig.Invalid("discoveryInterval", "invalid discovery interval")
+		return c, Invalid("discoveryInterval", "invalid discovery interval")
+	case c.CatalogMaxStale < 0:
+		return c, Invalid("catalogMaxStale", "invalid catalog max stale")
+	case c.RESTTimeout < 0 || c.RESTTimeout > MaxForwardTimeout:
+		return c, Invalid("restTimeout", "invalid REST timeout")
+	case c.MCPPageSize < 0 || c.MCPPageSize > MaxMCPPageSize:
+		return c, Invalid("mcpPageSize", "invalid MCP page size")
+	case c.DrainDelay != nil && *c.DrainDelay <= 0:
+		return c, Invalid("drainDelay", "drainDelay must be positive")
+	case c.ShutdownTimeout != nil && *c.ShutdownTimeout <= 0:
+		return c, Invalid("shutdownTimeout", "shutdownTimeout must be positive")
+	case c.TrustedProxyHops < 0:
+		return c, Invalid("trustedProxyHops", "trustedProxyHops must be non-negative")
 	}
-	sdkconfig.Resolve(dir, &c.Routes, &c.Internal.SigningKey)
+	if c.Resilience != nil {
+		if c.Resilience.MaxInflightRequests != nil && *c.Resilience.MaxInflightRequests <= 0 {
+			return c, Invalid("resilience", "maxInflightRequests must be positive")
+		}
+		if c.Resilience.MaxConcurrentRequests != nil && *c.Resilience.MaxConcurrentRequests <= 0 {
+			return c, Invalid("resilience", "maxConcurrentRequests must be positive")
+		}
+		if err := validateCircuit("resilience", c.Resilience.Circuit); err != nil {
+			return c, err
+		}
+		if err := validateRetryBudget("resilience", c.Resilience.RetryBudget); err != nil {
+			return c, err
+		}
+	}
+	if c.CatalogMaxStale == 0 {
+		c.CatalogMaxStale = DefaultCatalogMaxStale
+	}
+	if c.RESTTimeout == 0 {
+		c.RESTTimeout = DefaultRESTTimeout
+	}
+	if c.MCPPageSize == 0 {
+		c.MCPPageSize = DefaultMCPPageSize
+	}
+	Resolve(dir, &c.Routes, &c.Internal.SigningKey)
 	if c.Internal.SigningKey == c.TLS.Key {
-		return c, sdkconfig.Invalid("internal_signer", "separate TLS and signing keys required")
+		return c, Invalid("internal_signer", "separate TLS and signing keys required")
 	}
 	for name, t := range c.Targets {
 		if name == "" {
-			return c, sdkconfig.Invalid("targets", "target name required")
+			return c, Invalid("targets", "target name required")
+		}
+		if err := validateForwardDeadline("targets", t.RESTTimeout); err != nil {
+			return c, err
+		}
+		if err := validateForwardDeadline("targets", t.MCPTimeout); err != nil {
+			return c, err
+		}
+		if t.Resilience != nil {
+			if t.Resilience.MaxConcurrentRequests != nil && *t.Resilience.MaxConcurrentRequests <= 0 {
+				return c, Invalid("targets", "target maxConcurrentRequests must be positive")
+			}
+			if err := validateCircuit("targets", t.Resilience.Circuit); err != nil {
+				return c, err
+			}
+			if err := validateRetryBudget("targets", t.Resilience.RetryBudget); err != nil {
+				return c, err
+			}
 		}
 		if t.Anonymous {
 			if strings.TrimSpace(t.Audience) != "" {
-				return c, sdkconfig.Invalid("targets", "anonymous target must not set audience")
+				return c, Invalid("targets", "anonymous target must not set audience")
 			}
 			continue
 		}
 		if strings.TrimSpace(t.Audience) == "" {
-			return c, sdkconfig.Invalid("targets", "target audience required")
+			return c, Invalid("targets", "target audience required")
 		}
 	}
 	if c.Mode == "local" {
 		c.Entra = nil
 		l := c.Local
-		if l == nil || l.Users == "" || l.Audience == "" || !l.Signing.valid() || !l.Verify.Valid() {
-			return c, sdkconfig.Invalid("local", "local mode requires users, audience, signing and verification settings")
+		if l == nil || l.Users == "" || l.Audience == "" || !l.Signing.valid() || !l.Verify.Valid() || l.MaxConcurrentLogins < 0 {
+			return c, Invalid("local", "local mode requires users, audience, signing and verification settings")
 		}
-		sdkconfig.Resolve(dir, &l.Users, &l.SigningKey, &l.Verify.PublicKey)
+		if l.MaxConcurrentLogins == 0 {
+			l.MaxConcurrentLogins = DefaultMaxConcurrentLogins()
+		}
+		Resolve(dir, &l.Users, &l.SigningKey, &l.Verify.PublicKey)
 		if l.Issuer == c.Internal.Issuer || l.SigningKey == c.Internal.SigningKey || l.SigningKey == c.TLS.Key {
-			return c, sdkconfig.Invalid("local_signer", "distinct issuers and signing keys required")
+			return c, Invalid("local_signer", "distinct issuers and signing keys required")
 		}
 	} else {
 		c.Local = nil
 		e := c.Entra
 		if e == nil || e.Tenant == "" || e.Application == "" || e.Scope == "" || strings.ContainsAny(e.Scope, " \t\r\n") {
-			return c, sdkconfig.Invalid("entra", "entra mode requires tenant, application and one delegated scope")
+			return c, Invalid("entra", "entra mode requires tenant, application and one delegated scope")
+		}
+		if e.MaxKeyAge != nil && *e.MaxKeyAge < MinEntraMaxKeyAge {
+			return c, Invalid("entra", "maxKeyAge must be at least 15m")
 		}
 		if o := e.OAuth; o != nil {
 			if err := o.ValidateClients(); err != nil {
-				return c, sdkconfig.Invalid("entra_oauth", err.Error())
+				return c, Invalid("entra_oauth", err.Error())
 			}
 			if !validHTTPSBaseURL(o.PublicURL) || o.ClientSecretFile == "" || o.StateKeyFile == "" {
-				return c, sdkconfig.Invalid("entra_oauth", "entra oauth requires https publicURL, clientSecretFile and stateKeyFile")
+				return c, Invalid("entra_oauth", "entra oauth requires https publicURL, clientSecretFile and stateKeyFile")
 			}
 			if o.IssuerURL == "" {
 				o.IssuerURL = o.PublicURL
 			} else if !validHTTPSBaseURL(o.IssuerURL) {
-				return c, sdkconfig.Invalid("entra_oauth", "entra oauth issuerURL must be a valid https base URL")
+				return c, Invalid("entra_oauth", "entra oauth issuerURL must be a valid https base URL")
 			}
 			for _, origin := range o.AllowedBrowserOrigins {
 				if !validHTTPSBaseURL(origin) {
-					return c, sdkconfig.Invalid("entra_oauth", "invalid browser origin")
+					return c, Invalid("entra_oauth", "invalid browser origin")
 				}
 			}
 			for _, u := range o.AllowedRedirectURIs {
 				if !validAllowedRedirectURI(u) {
-					return c, sdkconfig.Invalid("entra_oauth", "invalid allowedRedirectURI")
+					return c, Invalid("entra_oauth", "invalid allowedRedirectURI")
 				}
 			}
-			sdkconfig.Resolve(dir, &o.ClientSecretFile, &o.StateKeyFile)
+			Resolve(dir, &o.ClientSecretFile, &o.StateKeyFile)
 		}
 	}
 	return c, nil

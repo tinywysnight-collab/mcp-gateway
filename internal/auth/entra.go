@@ -18,24 +18,79 @@ import (
 	"time"
 
 	"example.com/mcp-gateway/internal/config"
-	"example.com/mcp-gateway/sdk/policy"
-	"example.com/mcp-gateway/sdk/refresh"
+	"example.com/mcp-gateway/internal/policy"
+	"example.com/mcp-gateway/internal/refresh"
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 )
+
+// EntraMetrics receives the age of the active Entra signing key set.
+type EntraMetrics interface {
+	SetEntraKeysAge(seconds float64)
+}
 
 type entraKeys struct {
 	keys   map[string]*rsa.PublicKey
 	raw    []byte
 	loaded time.Time
 }
+
+type entraRefresh struct {
+	done chan struct{}
+}
+
 type Entra struct {
-	cfg      config.Entra
-	issuer   string
-	client   *http.Client
-	current  atomic.Pointer[entraKeys]
-	mu       sync.Mutex
-	nextMiss time.Time
+	cfg          config.Entra
+	issuer       string
+	client       *http.Client
+	now          func() time.Time
+	metrics      atomic.Pointer[EntraMetrics]
+	events       atomic.Pointer[slog.Logger]
+	current      atomic.Pointer[entraKeys]
+	refreshMu    sync.Mutex
+	missMu       sync.Mutex
+	nextMiss     time.Time
+	missInflight *entraRefresh
+}
+
+func (e *Entra) clock() time.Time {
+	if e.now != nil {
+		return e.now()
+	}
+	return time.Now()
+}
+
+// SetMetrics registers a metrics sink for gateway_entra_keys_age_seconds.
+func (e *Entra) SetMetrics(m EntraMetrics) {
+	if m == nil {
+		e.metrics.Store(nil)
+		return
+	}
+	e.metrics.Store(&m)
+	if s := e.current.Load(); s != nil {
+		m.SetEntraKeysAge(e.clock().Sub(s.loaded).Seconds())
+	}
+}
+
+// SetEvents registers the structured event logger for background key refreshes.
+func (e *Entra) SetEvents(log *slog.Logger) {
+	e.events.Store(log)
+}
+
+func (e *Entra) eventLogger() *slog.Logger {
+	if l := e.events.Load(); l != nil {
+		return l
+	}
+	return slog.New(slog.DiscardHandler)
+}
+
+func (e *Entra) reportAge(s *entraKeys) {
+	if s == nil {
+		return
+	}
+	if mp := e.metrics.Load(); mp != nil && *mp != nil {
+		(*mp).SetEntraKeysAge(e.clock().Sub(s.loaded).Seconds())
+	}
 }
 
 var tenantID = regexp.MustCompile(`(?i)^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`)
@@ -78,9 +133,11 @@ func (e *Entra) read(ctx context.Context, address string) ([]byte, error) {
 }
 
 func (e *Entra) Reload(ctx context.Context) (bool, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.load(ctx)
+	e.refreshMu.Lock()
+	changed, err := e.load(ctx)
+	e.refreshMu.Unlock()
+	e.reportAge(e.current.Load())
+	return changed, err
 }
 func (e *Entra) load(ctx context.Context) (bool, error) {
 	b, err := e.read(ctx, e.issuer+"/.well-known/openid-configuration")
@@ -102,7 +159,7 @@ func (e *Entra) load(ctx context.Context) (bool, error) {
 	if json.Unmarshal(b, &set) != nil {
 		return false, errors.New("invalid Entra key set")
 	}
-	next := &entraKeys{keys: map[string]*rsa.PublicKey{}, raw: b, loaded: time.Now()}
+	next := &entraKeys{keys: map[string]*rsa.PublicKey{}, raw: b, loaded: e.clock()}
 	for _, item := range set.Keys {
 		var k jose.JSONWebKey
 		var meta struct {
@@ -136,26 +193,69 @@ func (e *Entra) Watch(ctx context.Context, log *slog.Logger) {
 }
 
 func (e *Entra) lookup(ctx context.Context, kid string) (*rsa.PublicKey, bool) {
-	if kid == "" {
+	if kid == "" || ctx.Err() != nil {
 		return nil, false
 	}
 	s := e.current.Load()
-	if s.keys[kid] == nil {
-		// Coalesce misses during rotation, including misses for different IDs.
-		e.mu.Lock()
-		if e.current.Load().keys[kid] == nil && time.Now().After(e.nextMiss) {
-			e.nextMiss = time.Now().Add(time.Minute)
-			changed, err := e.load(ctx)
-			if err != nil {
-				slog.Warn("key refresh failed", "event", "reload_rejected", "component", "entra_keys")
-			} else if changed {
-				slog.Info("keys refreshed", "event", "reload_completed", "component", "entra_keys")
-			}
+	if s != nil && s.keys[kid] == nil {
+		s = e.refreshOnMiss(ctx, kid)
+		if ctx.Err() != nil {
+			return nil, false
 		}
-		s = e.current.Load()
-		e.mu.Unlock()
 	}
-	return s.keys[kid], s.keys[kid] != nil && time.Since(s.loaded) < 30*time.Minute
+	now := e.clock()
+	e.reportAge(s)
+	if s == nil {
+		return nil, false
+	}
+	return s.keys[kid], s.keys[kid] != nil && now.Sub(s.loaded) < e.cfg.EffectiveMaxKeyAge()
+}
+
+func (e *Entra) refreshOnMiss(ctx context.Context, kid string) *entraKeys {
+	e.missMu.Lock()
+	if s := e.current.Load(); s != nil && s.keys[kid] != nil {
+		e.missMu.Unlock()
+		return s
+	}
+	inflight := e.missInflight
+	if inflight == nil {
+		now := e.clock()
+		if !now.After(e.nextMiss) {
+			s := e.current.Load()
+			e.missMu.Unlock()
+			return s
+		}
+		e.nextMiss = now.Add(time.Minute)
+		inflight = &entraRefresh{done: make(chan struct{})}
+		e.missInflight = inflight
+		go func(ref *entraRefresh) {
+			defer func() {
+				e.missMu.Lock()
+				if e.missInflight == ref {
+					e.missInflight = nil
+				}
+				close(ref.done)
+				e.missMu.Unlock()
+			}()
+			fetchCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			changed, err := e.Reload(fetchCtx)
+			log := e.eventLogger()
+			if err != nil {
+				log.Warn("key refresh failed", "event", "reload_rejected", "component", "entra_keys")
+			} else {
+				log.Info("keys refreshed", "event", "reload_completed", "component", "entra_keys", "changed", changed)
+			}
+		}(inflight)
+	}
+	e.missMu.Unlock()
+
+	select {
+	case <-ctx.Done():
+		return e.current.Load()
+	case <-inflight.done:
+		return e.current.Load()
+	}
 }
 
 type entraClaims struct {
@@ -227,7 +327,7 @@ func (e *Entra) Authenticate(ctx context.Context, raw string) (User, error) {
 	if err = t.Claims(key, &c); err != nil {
 		return User{}, ErrToken
 	}
-	return e.validate(&c, time.Now())
+	return e.validate(&c, e.clock())
 }
 
 func (e *Entra) validate(c *entraClaims, now time.Time) (User, error) {

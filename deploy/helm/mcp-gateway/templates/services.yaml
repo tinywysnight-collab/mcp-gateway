@@ -14,7 +14,7 @@ spec:
   ports:
     - {name: https, port: 8443, targetPort: https}
     - {name: metrics, port: 9090, targetPort: metrics}
-{{- range $name, $svc := dict "order" .Values.workloads.order "support" .Values.workloads.support }}
+{{- range $name, $svc := dict "mcp-notes" .Values.workloads.mcpNotes "mcp-projects" .Values.workloads.mcpProjects "rest-profile" .Values.workloads.restProfile "rest-reports" .Values.workloads.restReports }}
 {{- if $svc.enabled }}
 ---
 apiVersion: v1
@@ -31,7 +31,6 @@ spec:
     app.kubernetes.io/name: {{ $name }}
   ports:
     - {name: https, port: 8443, targetPort: https}
-    - {name: metrics, port: 9090, targetPort: metrics}
 {{- end }}
 {{- end }}
 {{- if .Values.workloads.a2ui.enabled }}

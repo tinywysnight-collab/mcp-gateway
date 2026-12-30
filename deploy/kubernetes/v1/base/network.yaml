@@ -6,7 +6,7 @@ metadata:
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/part-of: mcp-gateway
+      app.kubernetes.io/name: gateway
   policyTypes: [Ingress]
   ingress:
     - ports: [{protocol: TCP, port: metrics}]
@@ -43,7 +43,7 @@ metadata:
 spec:
   podSelector:
     matchExpressions:
-      - {key: app.kubernetes.io/name, operator: In, values: [order, support]}
+      - {key: app.kubernetes.io/name, operator: In, values: [mcp-notes, mcp-projects, rest-profile, rest-reports]}
   policyTypes: [Ingress]
   ingress:
     - ports: [{protocol: TCP, port: https}]

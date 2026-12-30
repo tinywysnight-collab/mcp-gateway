@@ -1,15 +1,27 @@
 version: v1
 roles:
-  OrderReader: [order.read]
-  SupportReader: [ticket.read]
+  NotesReader: [note.read]
+  ProjectsReader: [project.read]
+  ProfileReader: [profile.read]
+  ReportsReader: [report.read]
 services:
-  order:
+  mcp-notes:
     - caller: gateway.business.svc.cluster.local
       action: catalog.read
     - caller: gateway.business.svc.cluster.local
-      action: order.read
-  support:
+      action: note.read
+  mcp-projects:
     - caller: gateway.business.svc.cluster.local
       action: catalog.read
     - caller: gateway.business.svc.cluster.local
-      action: ticket.read
+      action: project.read
+  rest-profile:
+    - caller: gateway.business.svc.cluster.local
+      action: catalog.read
+    - caller: gateway.business.svc.cluster.local
+      action: profile.read
+  rest-reports:
+    - caller: gateway.business.svc.cluster.local
+      action: catalog.read
+    - caller: gateway.business.svc.cluster.local
+      action: report.read

@@ -20,6 +20,19 @@ data:
       companyDNS: {{ .Values.workloads.gateway.companyDNS }}
     routes: /etc/routes/routes.yaml
     discoveryInterval: {{ .Values.workloads.gateway.discoveryInterval }}
+    {{- if .Values.workloads.gateway.drainDelay }}
+    drainDelay: {{ .Values.workloads.gateway.drainDelay }}
+    {{- end }}
+    {{- if .Values.workloads.gateway.shutdownTimeout }}
+    shutdownTimeout: {{ .Values.workloads.gateway.shutdownTimeout }}
+    {{- end }}
+    {{- if .Values.workloads.gateway.trustedProxyHops }}
+    trustedProxyHops: {{ .Values.workloads.gateway.trustedProxyHops }}
+    {{- end }}
+    {{- with .Values.workloads.gateway.resilience }}
+    resilience:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
     internal:
       issuer: {{ .Values.jwt.internalIssuer }}
       kid: {{ .Values.jwt.internalKid }}
@@ -33,6 +46,16 @@ data:
         audience: {{ $target.audience }}
         {{- end }}
         serverName: {{ $target.serverName }}
+        {{- if $target.restTimeout }}
+        restTimeout: {{ $target.restTimeout }}
+        {{- end }}
+        {{- if $target.mcpTimeout }}
+        mcpTimeout: {{ $target.mcpTimeout }}
+        {{- end }}
+        {{- with $target.resilience }}
+        resilience:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
     {{- end }}
     {{- if and .Values.workloads.a2ui.enabled (not (hasKey .Values.workloads.gateway.targets "a2ui")) }}
       a2ui:
@@ -54,6 +77,9 @@ data:
       tenant: {{ .Values.entra.tenant | quote }}
       application: {{ .Values.entra.application | quote }}
       scope: {{ .Values.entra.scope | quote }}
+      {{- if .Values.entra.maxKeyAge }}
+      maxKeyAge: {{ .Values.entra.maxKeyAge }}
+      {{- end }}
       {{- if .Values.entra.oauth.enabled }}
       oauth:
         publicURL: {{ .Values.entra.oauth.publicURL | quote }}
@@ -76,65 +102,37 @@ data:
         {{- end }}
       {{- end }}
     {{- end }}
-{{- if .Values.workloads.order.enabled }}
+{{- range $name, $svc := dict "mcp-notes" .Values.workloads.mcpNotes "mcp-projects" .Values.workloads.mcpProjects "rest-profile" .Values.workloads.restProfile "rest-reports" .Values.workloads.restReports }}
+{{- if $svc.enabled }}
 ---
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: order-settings
-  namespace: {{ .Values.namespaces.business }}
+  name: {{ $name }}-settings
+  namespace: {{ $.Values.namespaces.business }}
   labels:
-    app.kubernetes.io/name: order
+    app.kubernetes.io/name: {{ $name }}
     app.kubernetes.io/part-of: mcp-gateway
 data:
   settings.yaml: |
     listen: ":8443"
-    metrics: ":9090"
+    healthListen: {{ $svc.healthListen | default ":8081" | quote }}
+    {{- if $svc.drainDelay }}
+    drainDelay: {{ $svc.drainDelay }}
+    {{- end }}
     permissions: /etc/permissions/permissions.yaml
     tls:
       cert: /etc/mtls/tls.crt
       key: /etc/mtls/tls.key
       ca: /etc/mtls/ca.crt
-      dns: {{ .Values.workloads.order.dns }}
-      companyDNS: {{ .Values.workloads.order.companyDNS }}
-    {{- with include "mcp-gateway.demoRecords" (dict "values" .Values "service" .Values.workloads.order) }}
-    {{- . | nindent 4 }}
-    {{- end }}
-    issuer: {{ .Values.jwt.internalIssuer }}
-    audience: {{ .Values.workloads.order.audience }}
+      dns: {{ $svc.dns }}
+      companyDNS: {{ $svc.companyDNS }}
+    issuer: {{ $.Values.jwt.internalIssuer }}
+    audience: {{ $svc.audience }}
     verify:
       publicKey: /etc/jwt/internal.pem
-      kid: {{ .Values.jwt.internalKid }}
+      kid: {{ $.Values.jwt.internalKid }}
 {{- end }}
-{{- if .Values.workloads.support.enabled }}
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: support-settings
-  namespace: {{ .Values.namespaces.business }}
-  labels:
-    app.kubernetes.io/name: support
-    app.kubernetes.io/part-of: mcp-gateway
-data:
-  settings.yaml: |
-    listen: ":8443"
-    metrics: ":9090"
-    permissions: /etc/permissions/permissions.yaml
-    tls:
-      cert: /etc/mtls/tls.crt
-      key: /etc/mtls/tls.key
-      ca: /etc/mtls/ca.crt
-      dns: {{ .Values.workloads.support.dns }}
-      companyDNS: {{ .Values.workloads.support.companyDNS }}
-    {{- with include "mcp-gateway.demoRecords" (dict "values" .Values "service" .Values.workloads.support) }}
-    {{- . | nindent 4 }}
-    {{- end }}
-    issuer: {{ .Values.jwt.internalIssuer }}
-    audience: {{ .Values.workloads.support.audience }}
-    verify:
-      publicKey: /etc/jwt/internal.pem
-      kid: {{ .Values.jwt.internalKid }}
 {{- end }}
 {{- if and (eq .Values.authMode "local") .Values.localAuth.usersConfigMap.create }}
 {{- if not .Values.localAuth.usersConfigMap.usersYAML }}

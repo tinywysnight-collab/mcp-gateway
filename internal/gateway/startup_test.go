@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"example.com/mcp-gateway/internal/auth"
 	"example.com/mcp-gateway/internal/config"
-	"example.com/mcp-gateway/sdk/testkit"
+	"example.com/mcp-gateway/internal/host"
+	"example.com/mcp-gateway/internal/testkit"
 )
 
 func TestDenyAuditAndIsolation(t *testing.T) {
@@ -20,7 +20,7 @@ func TestDenyAuditAndIsolation(t *testing.T) {
 	raw, external := l.token(t), e.token(t)
 	subject, err := l.g.local.Authenticate(raw)
 	testkit.Check(t, err)
-	internal, err := l.g.internal.Internal(subject, "order-fulfillment-api", auth.Scope{Action: "order.read", Operation: "get_order", ResourceID: "42"})
+	internal, err := l.g.internal.Internal(subject, "order-fulfillment-api", []string{"order.read"})
 	testkit.Check(t, err)
 	// A valid local token never enters the Entra verification pipeline as a fallback.
 	for _, tc := range []struct {
@@ -91,5 +91,16 @@ func TestReloadEvents(t *testing.T) {
 	}
 	if _, err := config.GatewayArgs([]string{"--auth-mode=local", "--config=" + bad.Routes}); err == nil {
 		t.Fatal("invalid startup accepted")
+	}
+}
+
+func TestLocalModeRequiresEnvOptIn(t *testing.T) {
+	t.Setenv(config.LocalAuthEnvVar, "")
+	err := Run(t.Context(), []string{"--auth-mode=local", "--config=" + filepath.Join(t.TempDir(), "gateway.yaml")})
+	if err == nil {
+		t.Fatal("expected local mode startup failure without env opt-in")
+	}
+	if comp := host.FailureComponent(err); comp != "auth-mode" {
+		t.Fatalf("expected failure component auth-mode, got %q (err=%v)", comp, err)
 	}
 }

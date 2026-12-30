@@ -25,7 +25,7 @@ import (
 	"time"
 
 	"example.com/mcp-gateway/internal/config"
-	"example.com/mcp-gateway/sdk/refresh"
+	"example.com/mcp-gateway/internal/refresh"
 )
 
 const (
@@ -661,10 +661,18 @@ func (b *OAuthBroker) Authenticate(ctx context.Context, raw, path string) (User,
 		return User{}, ErrToken
 	}
 	user, err := b.entra.Authenticate(ctx, at.Token)
-	if err == nil {
-		user.ClientID = "mcp-" + at.ClientHash
+	if err != nil {
+		return User{}, err
 	}
-	return user, err
+	outerExp := time.Unix(at.Exp, 0).UTC()
+	if user.Expires.IsZero() || outerExp.Before(user.Expires) {
+		user.Expires = outerExp
+	}
+	if !b.now().Before(user.Expires) {
+		return User{}, ErrToken
+	}
+	user.ClientID = "mcp-" + at.ClientHash
+	return user, nil
 }
 
 func (b *OAuthBroker) Token(ctx context.Context, form url.Values) (TokenResponse, User, error) {

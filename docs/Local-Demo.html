@@ -9,11 +9,14 @@
 </head>
 <body>
 <main>
-  <h1 data-lang="zh">本地三进程运行指南</h1>
-  <h1 data-lang="en">Run the three processes locally</h1>
+  <h1 data-lang="zh">本地五进程运行指南</h1>
+  <h1 data-lang="en">Run the five processes locally</h1>
 
-  <p data-lang="zh">需要 Go 1.25 或更高版本、Bash、<code>curl</code> 和 <code>jq</code>。在仓库根目录运行并确保下方 6 个本地端口空闲，关闭 shell 命令回显（不要开 <code>set -x</code>）。初始化工具会创建私有临时目录，内含 24 小时有效期的本地证书颁发机构（CA）、4 张证书、独立签名密钥和两份随机账号口令。客户端目录包含凭证，切勿提交到 Git、打印到终端或粘贴进工单。</p>
-  <p data-lang="en">Use Go 1.25 or newer, Bash, <code>curl</code> and <code>jq</code>. Start in the repository root with the six ports below free. Keep shell tracing off. The setup creates a private directory with a 24-hour certificate authority (CA), four certificates, separate signing keys and two random account passwords. The client files contain credentials. Keep them out of Git, terminal output and tickets.</p>
+  <p data-lang="zh">需要 Go 1.26 或更高版本、Bash、<code>curl</code> 和 <code>jq</code>。在仓库根目录运行并确保下方 6 个本地端口空闲，关闭 shell 命令回显（不要开 <code>set -x</code>）。初始化工具会创建私有临时目录，内含 24 小时有效期的本地证书颁发机构（CA）、6 张证书、独立 <code>ES256</code> 内部签名密钥和两份随机账号口令。客户端目录包含凭证，切勿提交到 Git、打印到终端或粘贴进工单。</p>
+  <p data-lang="en">Use Go 1.26 or newer, Bash, <code>curl</code> and <code>jq</code>. Start in the repository root with the six ports below free. Keep shell tracing off. The setup creates a private directory with a 24-hour certificate authority (CA), six certificates, an <code>ES256</code> internal signing key, and two random account passwords. The client files contain credentials. Keep them out of Git, terminal output and tickets.</p>
+
+  <p data-lang="zh">四个后端服务是<strong>零重型框架 SDK、完全独立</strong>的单协议开发模板：两个纯 MCP HTTP 服务（<code>demos/mcp-notes</code>、<code>demos/mcp-projects</code>，端口 9443/9444）和两个纯 REST API 服务（<code>demos/rest-profile</code>、<code>demos/rest-reports</code>，端口 9445/9446，其中 <code>rest-reports</code> 包含嵌套多参数路由 <code>GET /workspaces/{workspaceID}/reports/{reportID}</code>，两个 REST 服务均遵循 <a href="API-Responses.html">API 响应规范</a> 并在响应与访问日志中输出内部 JWT 里已验证的登录用户名）。它们零引用 Gateway <code>internal/</code> 包，仅使用仓库公开两文件薄中间件 <code>pkg/gwauth</code>、Go 标准库、<code>go-jose/v4</code>、官方 <code>go-sdk/mcp</code> 与官方 <code>go.opentelemetry.io/otel</code>（延续 <code>traceparent</code> 并生成独立子 <code>span_id</code>）。</p>
+  <p data-lang="en">The four backend servers are <strong>zero-framework-SDK, self-contained</strong> single-protocol starter guides: two pure MCP HTTP servers (<code>demos/mcp-notes</code>, <code>demos/mcp-projects</code> on ports 9443/9444) and two pure REST API servers (<code>demos/rest-profile</code>, <code>demos/rest-reports</code> on ports 9445/9446, with <code>rest-reports</code> demonstrating nested route <code>GET /workspaces/{workspaceID}/reports/{reportID}</code>; both REST demos follow <a href="API-Responses.html">the API response guide</a> and output the verified login username from the internal JWT). They import zero Gateway <code>internal/</code> packages, using only the standalone two-file <code>pkg/gwauth</code> middleware, Go stdlib, <code>go-jose/v4</code>, official <code>go-sdk/mcp</code>, and official <code>go.opentelemetry.io/otel</code> (continuing W3C <code>traceparent</code> as distinct server child spans).</p>
 
   <h2 id="build-and-start">
     <span data-lang="zh">构建与启动</span>
@@ -22,14 +25,18 @@
 <pre><code>umask 077
 DEMO=$(mktemp -d)
 go run ./cmd/demo-init --out "$DEMO"
-go build -o "$DEMO/bin/" ./cmd/gateway ./demos/orders ./demos/support</code></pre>
+go build -o "$DEMO/bin/" ./cmd/gateway ./demos/mcp-notes ./demos/mcp-projects ./demos/rest-profile ./demos/rest-reports</code></pre>
 
-  <p data-lang="zh">先启动两个业务服务，各自从当前工作目录读取配置文件，等待启动事件后再启动 Gateway。保持在同一个 shell 中以便复用变量和进程号。</p>
-  <p data-lang="en">Start the two business servers first. Each reads its own settings from its working directory. Wait for their startup events before starting the Gateway. Keep using this shell so the process IDs and paths stay available.</p>
-<pre><code>(cd "$DEMO/order" &amp;&amp; exec ../bin/orders) &gt; "$DEMO/order.jsonl" &amp;
-ORDER_PID=$!
-(cd "$DEMO/support" &amp;&amp; exec ../bin/support) &gt; "$DEMO/support.jsonl" &amp;
-SUPPORT_PID=$!
+  <p data-lang="zh">先启动四个业务服务，各自从当前工作目录读取配置文件，等待启动事件后再启动 Gateway。保持在同一个 shell 中以便复用变量和进程号。</p>
+  <p data-lang="en">Start the four backend servers first. Each reads its own settings from its working directory. Wait for their startup events before starting the Gateway. Keep using this shell so the process IDs and paths stay available.</p>
+<pre><code>(cd "$DEMO/mcp-notes"    &amp;&amp; exec ../bin/mcp-notes)    &gt; "$DEMO/mcp-notes.jsonl" &amp;
+NOTES_PID=$!
+(cd "$DEMO/mcp-projects" &amp;&amp; exec ../bin/mcp-projects) &gt; "$DEMO/mcp-projects.jsonl" &amp;
+PROJECTS_PID=$!
+(cd "$DEMO/rest-profile" &amp;&amp; exec ../bin/rest-profile) &gt; "$DEMO/rest-profile.jsonl" &amp;
+PROFILE_PID=$!
+(cd "$DEMO/rest-reports" &amp;&amp; exec ../bin/rest-reports) &gt; "$DEMO/rest-reports.jsonl" &amp;
+REPORTS_PID=$!
 wait_for_demo() {
   for attempt in {1..100}; do
     grep -q '"event":"started"' "$DEMO/$1.jsonl" &amp;&amp; return 0
@@ -38,17 +45,18 @@ wait_for_demo() {
   echo "$1 did not start. Check its event log." &gt;&amp;2
   return 1
 }
-wait_for_demo order &amp;&amp; wait_for_demo support
-(cd "$DEMO/gateway" &amp;&amp; exec ../bin/gateway --auth-mode=local) &gt; "$DEMO/gateway.jsonl" &amp;
+wait_for_demo mcp-notes &amp;&amp; wait_for_demo mcp-projects &amp;&amp; wait_for_demo rest-profile &amp;&amp; wait_for_demo rest-reports
+(cd "$DEMO/gateway" &amp;&amp; MCP_GATEWAY_LOCAL_AUTH=development exec ../bin/gateway --auth-mode=local) &gt; "$DEMO/gateway.jsonl" &amp;
 GATEWAY_PID=$!
 wait_for_demo gateway
-ps -p "$ORDER_PID,$SUPPORT_PID,$GATEWAY_PID" -o pid,comm</code></pre>
+ps -p "$NOTES_PID,$PROJECTS_PID,$PROFILE_PID,$REPORTS_PID,$GATEWAY_PID" -o pid,comm</code></pre>
 
   <div class="table-wrap">
     <table>
       <thead>
         <tr>
           <th><span data-lang="zh">进程</span><span data-lang="en">Process</span></th>
+          <th><span data-lang="zh">协议</span><span data-lang="en">Protocol</span></th>
           <th><span data-lang="zh">工作目录</span><span data-lang="en">Directory</span></th>
           <th><span data-lang="zh">HTTPS 端口</span><span data-lang="en">HTTPS port</span></th>
           <th><span data-lang="zh">监控端口</span><span data-lang="en">Metrics port</span></th>
@@ -56,9 +64,11 @@ ps -p "$ORDER_PID,$SUPPORT_PID,$GATEWAY_PID" -o pid,comm</code></pre>
         </tr>
       </thead>
       <tbody>
-        <tr><td>Gateway</td><td><code>gateway</code></td><td>8443</td><td>9090</td><td><code>gateway.business.svc.cluster.local</code></td></tr>
-        <tr><td>Orders</td><td><code>order</code></td><td>9441</td><td>9091</td><td><code>order.business.svc.cluster.local</code></td></tr>
-        <tr><td>Support</td><td><code>support</code></td><td>9442</td><td>9092</td><td><code>support.business.svc.cluster.local</code></td></tr>
+        <tr><td>Gateway</td><td>REST + MCP</td><td><code>gateway</code></td><td>8443</td><td>9090</td><td><code>gateway.business.svc.cluster.local</code></td></tr>
+        <tr><td>MCP Notes</td><td>MCP only</td><td><code>mcp-notes</code></td><td>9443</td><td>—</td><td><code>mcp-notes.business.svc.cluster.local</code></td></tr>
+        <tr><td>MCP Projects</td><td>MCP only</td><td><code>mcp-projects</code></td><td>9444</td><td>—</td><td><code>mcp-projects.business.svc.cluster.local</code></td></tr>
+        <tr><td>REST Profile</td><td>REST only</td><td><code>rest-profile</code></td><td>9445</td><td>—</td><td><code>rest-profile.business.svc.cluster.local</code></td></tr>
+        <tr><td>REST Reports</td><td>REST only</td><td><code>rest-reports</code></td><td>9446</td><td>—</td><td><code>rest-reports.business.svc.cluster.local</code></td></tr>
       </tbody>
     </table>
   </div>
@@ -67,11 +77,11 @@ ps -p "$ORDER_PID,$SUPPORT_PID,$GATEWAY_PID" -o pid,comm</code></pre>
   <p data-lang="en">All listeners use <code>127.0.0.1</code>. The Gateway pins the service names when it opens a mutual TLS (mTLS) connection. No hosts file changes are needed. The user entry point accepts HTTPS without a client certificate. Use <code>--config=/path/to/gateway.yaml</code> to choose another settings file. Relative file paths resolve from that file's directory.</p>
 
   <h2 id="login-and-read">
-    <span data-lang="zh">登录并查询记录</span>
-    <span data-lang="en">Log in and read a record</span>
+    <span data-lang="zh">登录并调用两个 REST API 服务</span>
+    <span data-lang="en">Log in and call both REST API servers</span>
   </h2>
-  <p data-lang="zh">登录返回 15 分钟有效的 Bearer 令牌。以下示例通过 stdin 传递请求头避免令牌落入进程参数，且只打印记录和 <code>traceId</code>。</p>
-  <p data-lang="en">The login response contains a bearer token valid for 15 minutes. This example keeps it out of command arguments and prints only the record and trace ID. Repeat the login after expiry.</p>
+  <p data-lang="zh">登录返回 15 分钟有效的 Bearer 令牌。以下示例通过 stdin 传递请求头避免令牌落入进程参数，验证 <code>rest-profile</code>、嵌套路由 <code>rest-reports</code>、归属拒绝与 <code>404 REPORT_NOT_FOUND</code> 原样透传。</p>
+  <p data-lang="en">The login response contains a bearer token valid for 15 minutes. This example keeps it out of command arguments and verifies <code>rest-profile</code>, the nested route on <code>rest-reports</code>, ownership denial, and unmodified <code>404 REPORT_NOT_FOUND</code> passthrough.</p>
 <pre><code>CLIENT="$DEMO/client"
 ROOT=https://127.0.0.1:8443
 demo_login() {
@@ -84,15 +94,17 @@ demo_request() {
     curl --noproxy '*' --cacert "$CLIENT/ca.crt" -sS --header @- "$@"
 }
 TOKEN=$(demo_login alex)
-demo_request "$ROOT/orders/42" | jq '{data,traceId:.meta.traceId}'
-demo_request "$ROOT/orders/77" | jq '{status,code,traceId}'</code></pre>
+demo_request "$ROOT/profile" | jq '{data,traceId:.meta.traceId}'
+demo_request "$ROOT/workspaces/ws-eng/reports/RPT-101" | jq '{data,traceId:.meta.traceId}'
+demo_request "$ROOT/workspaces/ws-ops/reports/RPT-202" | jq '{status,code,traceId}'
+demo_request "$ROOT/workspaces/ws-eng/reports/RPT-999" | jq '{status,code,traceId}'</code></pre>
 
-  <p data-lang="zh">Alex 拥有订单 42 与工单 T8；Sam 拥有订单 77 与工单 T9。Alex 访问订单 77 返回 HTTP 403，Sam 没有订单权限。MCP 工具会将 Alex 的记录显示为 <code>alex-42</code> 和 <code>alex-T8</code>（查询详情时支持带前缀或原始 ID）；REST 路径始终使用 <code>/orders/42</code> 与 <code>/tickets/T8</code>。</p>
-  <p data-lang="en">Alex owns order 42 and ticket T8. Sam owns order 77 and ticket T9. Alex receives HTTP 403 for order 77. Sam has no order permission. The tools show Alex's order as <code>alex-42</code> and ticket as <code>alex-T8</code>. Use <code>alex-42</code> or <code>42</code> with <code>get_order</code>, and <code>alex-T8</code> or <code>T8</code> with <code>get_ticket</code>. REST endpoints still use <code>/orders/42</code> and <code>/tickets/T8</code>. Each service checks ownership using the tenant and user ID.</p>
+  <p data-lang="zh">Alex 拥有笔记 <code>N-101</code>、项目 <code>PRJ-01</code> 与报表 <code>ws-eng/RPT-101</code>；Sam 拥有笔记 <code>N-202</code>（因缺少 <code>NotesReader</code> 角色而无法通过 Gateway 访问 <code>mcp-notes</code>）、项目 <code>PRJ-02</code> 与报表 <code>ws-ops/RPT-202</code>。Gateway 不改写业务 ID 或追加展示字段，而是将已验证的 <code>tid</code>、<code>sub</code>、<code>preferred_username</code> 与权限数组 <code>permissions</code> 签进 60 秒内部 JWT，由各服务自行验签并按 <code>(tid, sub)</code> 校验资源归属。</p>
+  <p data-lang="en">Alex owns note <code>N-101</code>, project <code>PRJ-01</code>, and report <code>ws-eng/RPT-101</code>. Sam owns note <code>N-202</code> (inaccessible through the Gateway because Sam lacks the <code>NotesReader</code> role), project <code>PRJ-02</code>, and report <code>ws-ops/RPT-202</code>. The Gateway never rewrites business IDs or injects display blocks: it signs a 60-second internal JWT with verified <code>tid</code>, <code>sub</code>, <code>preferred_username</code>, and <code>permissions</code>, and each backend verifies the token and enforces <code>(tid, sub)</code> ownership directly.</p>
 
   <h2 id="mcp-groups">
-    <span data-lang="zh">体验两个 MCP 工具分组</span>
-    <span data-lang="en">Try both Model Context Protocol (MCP) groups</span>
+    <span data-lang="zh">体验三个 MCP 工具分组</span>
+    <span data-lang="en">Try the three Model Context Protocol (MCP) groups</span>
   </h2>
   <p data-lang="zh">在 Streamable HTTP 客户端中信任 <code>$CLIENT/ca.crt</code>，并在每次请求携带 <code>Authorization: Bearer &lt;accessToken&gt;</code>。支持协议 <code>2026-07-28</code>（<code>server/discover</code>）与 <code>2025-11-25</code>（<code>initialize</code>），按 <code>nextCursor</code> 遍历全部分页。</p>
   <p data-lang="en">In a Streamable HTTP client, trust <code>$CLIENT/ca.crt</code> and set <code>Authorization: Bearer &lt;accessToken&gt;</code> on every request. Give each server its own URL. The client can use <code>server/discover</code> with version <code>2026-07-28</code> or initialize with <code>2025-11-25</code>. Follow <code>nextCursor</code> until it is empty.</p>
@@ -107,8 +119,9 @@ demo_request "$ROOT/orders/77" | jq '{status,code,traceId}'</code></pre>
         </tr>
       </thead>
       <tbody>
-        <tr><td><code>https://127.0.0.1:8443/mcp/orders</code></td><td><code>get_order</code>, <code>list_orders</code></td><td><span data-lang="zh">空</span><span data-lang="en">Empty</span></td></tr>
-        <tr><td><code>https://127.0.0.1:8443/mcp/support</code></td><td><code>get_order</code>, <code>get_ticket</code>, <code>list_tickets</code></td><td><code>get_ticket</code>, <code>list_tickets</code></td></tr>
+        <tr><td><code>https://127.0.0.1:8443/mcp/notes</code></td><td><code>get_note</code>, <code>list_notes</code></td><td><span data-lang="zh">空</span><span data-lang="en">Empty</span></td></tr>
+        <tr><td><code>https://127.0.0.1:8443/mcp/projects</code></td><td><code>get_project</code>, <code>list_projects</code></td><td><code>get_project</code>, <code>list_projects</code></td></tr>
+        <tr><td><code>https://127.0.0.1:8443/mcp/workspace</code></td><td><code>get_note</code>, <code>get_project</code>, <code>list_notes</code>, <code>list_projects</code></td><td><code>get_project</code>, <code>list_projects</code></td></tr>
       </tbody>
     </table>
   </div>
@@ -129,42 +142,41 @@ demo_list() {
     page=$(demo_rpc "$1" "$(jq -cn --arg c "$cursor" '{jsonrpc:"2.0",id:3,method:"tools/list",params:{cursor:$c}}')")
   done
 }
-demo_list orders
-demo_list support
-demo_rpc support '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_orders","arguments":{}}}' | jq '.error.code'
-demo_rpc orders '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_order","arguments":{"orderID":"77"}}}' | jq '.result.isError'
+demo_list notes
+demo_list workspace
+demo_rpc notes '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_note","arguments":{"noteID":"N-101"}}}' | jq '.result.content[0].text | fromjson'
+demo_rpc notes '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_note","arguments":{"noteID":"N-202"}}}' | jq '.result.isError'
 TOKEN=$(demo_login sam)
-demo_list orders
-demo_list support
-demo_request "$ROOT/tickets/T9" | jq '.data'
+demo_list notes
+demo_list workspace
+demo_rpc workspace '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_note","arguments":{"noteID":"N-101"}}}' | jq '.error.code'
+demo_request "$ROOT/workspaces/ws-ops/reports/RPT-202" | jq '.data'
 unset TOKEN</code></pre>
 
-  <p data-lang="zh">不可见工具会返回 JSON-RPC 错误；可见但无归属的订单调用会返回 <code>isError: true</code>。运行 <code>go test -race -count=1 -v ./demos/integration</code> 可一次性自动化验证协议版本、分页、资源归属、热更新、两种认证模式和 MCP Apps 转发。</p>
-  <p data-lang="en">The hidden tool returns a JSON-RPC error. The visible tool runs and reports <code>isError: true</code> for the unowned order. Run <code>go test -race -count=1 -v ./demos/integration</code> to check protocol versions, pagination, resource ownership, per-request authorization, discovery after restart, both authentication modes, and MCP Apps forwarding.</p>
+  <p data-lang="zh">不可见工具会返回 JSON-RPC 错误；可见但无归属的笔记调用会返回 <code>isError: true</code>。运行 <code>go test -race -count=1 -v ./e2e</code> 可一次性自动化验证协议版本、分页、资源归属、子 Span 追踪、热更新、两种认证模式和 MCP Apps 转发。</p>
+  <p data-lang="en">The hidden tool returns a JSON-RPC error. The visible tool runs and reports <code>isError: true</code> for an unowned note. Run <code>go test -race -count=1 -v ./e2e</code> to check protocol versions, pagination, resource ownership, child-span correlation, per-request authorization, discovery after restart, both authentication modes, and MCP Apps forwarding.</p>
 
   <h2 id="scrape">
-    <span data-lang="zh">抓取各进程指标</span>
-    <span data-lang="en">Scrape each process</span>
+    <span data-lang="zh">抓取 Gateway 指标并关联跨进程日志</span>
+    <span data-lang="en">Scrape Gateway metrics and correlate cross-process logs</span>
   </h2>
-  <p data-lang="zh">只有监控客户端证书拥有 <code>metrics.read</code> 权限，且请求必须验证真实服务证书名。指标标签与日志检索见 <a href="Observability.html">可观测性指南</a>。</p>
-  <p data-lang="en">Only the monitoring certificate has <code>metrics.read</code>. <code>curl</code> uses the real service name for server verification. See <a href="Observability.html">the metrics guide</a> for label meanings and log searches.</p>
-<pre><code>demo_scrape() {
-  name="$1.business.svc.cluster.local"
-  curl --noproxy '*' --resolve "$name:$2:127.0.0.1" --cacert "$CLIENT/ca.crt" \
-    --cert "$CLIENT/tls.crt" --key "$CLIENT/tls.key" -fsS "https://$name:$2/metrics" |
-    grep '^gateway_requests_total{'
-}
-demo_scrape gateway 9090
-demo_scrape order 9091
-demo_scrape support 9092
-cat "$DEMO/gateway.jsonl" "$DEMO/order.jsonl" "$DEMO/support.jsonl" &gt; "$DEMO/access.jsonl"</code></pre>
+  <p data-lang="zh">只有监控客户端证书拥有 <code>metrics.read</code> 权限，且请求必须验证 Gateway 的真实服务证书名。合并五个 JSONL 日志文件即可按 <code>trace_id</code> 看到 Gateway 与下游服务各自独立的 <code>span_id</code> 与耗时。详见 <a href="Observability.html">可观测性指南</a>。</p>
+  <p data-lang="en">Only the monitoring certificate has <code>metrics.read</code>. <code>curl</code> pins the real Gateway service name for TLS verification. Combining the five JSONL files lets you trace one <code>trace_id</code> across Gateway and downstream child <code>span_id</code>s. See <a href="Observability.html">the metrics guide</a> for label meanings and log searches.</p>
+<pre><code>curl --noproxy '*' --resolve gateway.business.svc.cluster.local:9090:127.0.0.1 \
+  --cacert "$CLIENT/ca.crt" --cert "$CLIENT/tls.crt" --key "$CLIENT/tls.key" \
+  -fsS "https://gateway.business.svc.cluster.local:9090/metrics" | grep '^gateway_requests_total{'
+
+cat "$DEMO/gateway.jsonl" "$DEMO/mcp-notes.jsonl" "$DEMO/mcp-projects.jsonl" \
+  "$DEMO/rest-profile.jsonl" "$DEMO/rest-reports.jsonl" &gt; "$DEMO/access.jsonl"
+
+jq -c 'select(.log_type=="access") | {service,trace_id,span_id,username,operation,decision,outcome,duration_ms}' "$DEMO/access.jsonl" | tail -n 10</code></pre>
 
   <h2 id="stop">
     <span data-lang="zh">停止与清理</span>
     <span data-lang="en">Stop</span>
   </h2>
-<pre><code>kill "$GATEWAY_PID" "$ORDER_PID" "$SUPPORT_PID"
-wait "$GATEWAY_PID" "$ORDER_PID" "$SUPPORT_PID"</code></pre>
+<pre><code>kill "$GATEWAY_PID" "$NOTES_PID" "$PROJECTS_PID" "$PROFILE_PID" "$REPORTS_PID"
+wait "$GATEWAY_PID" "$NOTES_PID" "$PROJECTS_PID" "$PROFILE_PID" "$REPORTS_PID"</code></pre>
   <p data-lang="zh">查看完日志后删除临时目录，切勿将演示凭证复制到生产集群。Entra 集群部署与回滚见 <a href="../deploy/kubernetes/v1/README.md">集群部署手册</a>。</p>
   <p data-lang="en">After reviewing the logs, delete the private temporary directory created for this run. Never copy these demo credentials to a production cluster. For Entra deployment and rollback see <a href="../deploy/kubernetes/v1/README.md">the cluster guide</a>.</p>
 </main>

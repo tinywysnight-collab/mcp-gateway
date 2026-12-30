@@ -7,32 +7,53 @@ import (
 	"errors"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"example.com/mcp-gateway/internal/auth"
 	"example.com/mcp-gateway/internal/catalog"
 	"example.com/mcp-gateway/internal/config"
+	"example.com/mcp-gateway/internal/host"
+	"example.com/mcp-gateway/internal/mtls"
+	"example.com/mcp-gateway/internal/resilience"
+	"example.com/mcp-gateway/internal/restresponse"
 	"example.com/mcp-gateway/internal/retry"
 	"example.com/mcp-gateway/internal/routes"
-	"example.com/mcp-gateway/sdk/host"
-	"example.com/mcp-gateway/sdk/restresponse"
-	"example.com/mcp-gateway/sdk/telemetry"
+	"example.com/mcp-gateway/internal/telemetry"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type Gateway struct {
 	*host.Host
-	cfg       config.Gateway
-	directory catalog.Catalog
-	routes    *routes.Gateway
-	local     *auth.Local
-	entra     *auth.Entra
-	oauth     *auth.OAuthBroker
-	internal  *auth.Signer
-	mu        sync.Mutex
-	clients   map[string]*http.Client
+	cfg            config.Gateway
+	directory      catalog.Catalog
+	routes         *routes.Gateway
+	local          *auth.Local
+	entra          *auth.Entra
+	oauth          *auth.OAuthBroker
+	internal       *auth.Signer
+	loginSem       chan struct{}
+	globalSem      *resilience.Semaphore
+	readyMu        sync.Mutex
+	draining       bool
+	ready          atomic.Bool
+	mu             sync.Mutex
+	clients        map[string]*http.Client
+	forwardClients map[string]*http.Client
+	targetSems     map[string]*resilience.Semaphore
+	breakers       map[string]*resilience.Breaker
+	budgets        map[string]*resilience.RetryBudget
+	mcpMu          sync.Mutex
+	mcpCtx         context.Context
+	mcpCancel      context.CancelFunc
+	mcpClosed      bool
+	mcpSessions    map[mcpEndpoint]*mcp.ClientSession
+	mcpInflight    map[mcpEndpoint]*mcpDial
+	mcpCache       *mcpHandlerCache
 }
 
 func Run(ctx context.Context, args []string) error {
@@ -48,8 +69,28 @@ func Run(ctx context.Context, args []string) error {
 	}
 	defer g.Close()
 	defer stop()
-	g.Watch(ctx)
-	return g.Host.Run(ctx, g.Handler())
+
+	mainLn, err := net.Listen("tcp", g.Settings.Listen)
+	if err != nil {
+		return err
+	}
+	defer mainLn.Close()
+	metricsLn, err := net.Listen("tcp", g.Settings.Metrics)
+	if err != nil {
+		return err
+	}
+	defer metricsLn.Close()
+
+	var watchWG sync.WaitGroup
+	watchWG.Add(1)
+	go func() {
+		defer watchWG.Done()
+		g.Watch(ctx)
+	}()
+	err = g.Host.Serve(ctx, g.Handler(), mainLn, metricsLn)
+	stop()
+	watchWG.Wait()
+	return err
 }
 
 // identityTransport is nil in production. Local tests use it to route only
@@ -74,12 +115,112 @@ func New(ctx context.Context, c config.Gateway, out io.Writer, identityTransport
 		return nil, err
 	}
 	h.EntryTLS = true
-	g := &Gateway{Host: h, cfg: c, clients: make(map[string]*http.Client)}
+	h.Monitor.SetTrustedProxyHops(c.TrustedProxyHops)
+	h.WriteTimeout = max(45*time.Second, c.MaxEffectiveForwardTimeout()+10*time.Second)
+	h.DrainDelay = c.EffectiveDrainDelay()
+	h.ShutdownTimeout = c.EffectiveShutdownTimeout()
+
+	mcpCtx, mcpCancel := context.WithCancel(context.Background())
+	g := &Gateway{
+		Host:           h,
+		cfg:            c,
+		globalSem:      resilience.NewSemaphore(c.EffectiveMaxInflightRequests()),
+		clients:        make(map[string]*http.Client),
+		forwardClients: make(map[string]*http.Client),
+		targetSems:     make(map[string]*resilience.Semaphore),
+		breakers:       make(map[string]*resilience.Breaker),
+		budgets:        make(map[string]*resilience.RetryBudget),
+		mcpCtx:         mcpCtx,
+		mcpCancel:      mcpCancel,
+		mcpSessions:    make(map[mcpEndpoint]*mcp.ClientSession),
+		mcpInflight:    make(map[mcpEndpoint]*mcpDial),
+		mcpCache:       newMCPHandlerCache(256),
+	}
+	h.OnDrain = g.markDraining
+	g.directory.SetMetrics(h.Monitor)
+	if c.CatalogMaxStale > 0 {
+		g.directory.SetMaxStale(c.CatalogMaxStale)
+	}
+	if c.Mode == "local" {
+		limit := c.Local.MaxConcurrentLogins
+		if limit <= 0 {
+			limit = config.DefaultMaxConcurrentLogins()
+		}
+		g.loginSem = make(chan struct{}, limit)
+	}
+	for name := range c.Targets {
+		g.Monitor.InitToolTarget(name)
+		g.initTargetResilience(name)
+	}
 	if err = g.load(ctx, identityTransport); err != nil {
+		mcpCancel()
 		h.Close()
 		return nil, err
 	}
 	return g, nil
+}
+
+func (g *Gateway) initTargetResilience(name string) {
+	eff := g.cfg.EffectiveTargetResilience(name)
+	g.targetSems[name] = resilience.NewSemaphore(eff.MaxConcurrentRequests)
+	g.Monitor.SetCircuitState(name, int(resilience.StateClosed))
+	targetName := name
+	g.breakers[name] = resilience.NewBreaker(resilience.BreakerConfig{
+		ConsecutiveFailures: eff.Circuit.ConsecutiveFailures,
+		FailureRatio:        eff.Circuit.FailureRatio,
+		MinRequests:         eff.Circuit.MinRequests,
+		Window:              eff.Circuit.Window,
+		OpenDuration:        eff.Circuit.OpenDuration,
+		HalfOpenProbes:      eff.Circuit.HalfOpenProbes,
+		OnStateChange: func(from, to resilience.State) {
+			g.Monitor.SetCircuitState(targetName, int(to))
+			event := "circuit_closed"
+			switch to {
+			case resilience.StateOpen:
+				event = "circuit_opened"
+			case resilience.StateHalfOpen:
+				event = "circuit_half_open"
+			}
+			g.Monitor.Events().Warn("upstream circuit state changed",
+				"event", event, "component", "resilience", "target", targetName,
+				"from_state", from.String(), "to_state", to.String())
+		},
+	})
+	g.budgets[name] = resilience.NewRetryBudget(resilience.RetryBudgetConfig{
+		Ratio:      eff.RetryBudget.Ratio,
+		MinRetries: eff.RetryBudget.MinRetries,
+		Window:     eff.RetryBudget.Window,
+	})
+}
+
+func (g *Gateway) targetSemaphore(name string) *resilience.Semaphore {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if s := g.targetSems[name]; s != nil {
+		return s
+	}
+	g.initTargetResilience(name)
+	return g.targetSems[name]
+}
+
+func (g *Gateway) targetBreaker(name string) *resilience.Breaker {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if b := g.breakers[name]; b != nil {
+		return b
+	}
+	g.initTargetResilience(name)
+	return g.breakers[name]
+}
+
+func (g *Gateway) targetBudget(name string) *resilience.RetryBudget {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if b := g.budgets[name]; b != nil {
+		return b
+	}
+	g.initTargetResilience(name)
+	return g.budgets[name]
 }
 
 func (g *Gateway) load(ctx context.Context, identityTransport http.RoundTripper) error {
@@ -112,6 +253,8 @@ func (g *Gateway) load(ctx context.Context, identityTransport http.RoundTripper)
 		if err != nil {
 			return host.Fail("entra", err)
 		}
+		g.entra.SetMetrics(g.Monitor)
+		g.entra.SetEvents(g.Monitor.Events())
 		if g.cfg.Entra.OAuth != nil {
 			g.oauth, err = auth.NewOAuthBroker(g.entra, *g.cfg.Entra.OAuth)
 			if err != nil {
@@ -122,6 +265,27 @@ func (g *Gateway) load(ctx context.Context, identityTransport http.RoundTripper)
 	return nil
 }
 
+func (g *Gateway) isActiveHTTPService(name, address string) bool {
+	if g.routes == nil {
+		return true
+	}
+	return g.routes.HasServiceAddress(name, address)
+}
+
+func (g *Gateway) buildBaseClientLocked(name string, s routes.Service) *http.Client {
+	maxConns := g.cfg.EffectiveTargetResilience(name).MaxConcurrentRequests
+	t := g.TLS.TransportForWithOptions(s.Address, g.cfg.Targets[name].ServerName, mtls.PoolOptions{
+		MaxIdleConnsPerHost: maxConns,
+		MaxConnsPerHost:     maxConns,
+		DisableCompression:  true,
+	})
+	return &http.Client{
+		Transport:     t,
+		Timeout:       5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
 func (g *Gateway) client(name string, s routes.Service) *http.Client {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -129,12 +293,90 @@ func (g *Gateway) client(name string, s routes.Service) *http.Client {
 	if c := g.clients[key]; c != nil {
 		return c
 	}
-	t := g.TLS.TransportFor(s.Address, g.cfg.Targets[name].ServerName)
-	c := &http.Client{Transport: t, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	g.clients[key] = c
+	c := g.buildBaseClientLocked(name, s)
+	if g.isActiveHTTPService(name, s.Address) {
+		g.clients[key] = c
+	}
 	return c
 }
+
+// acquireForwardClient shares the service's pooled mTLS transport without the
+// fixed 5-second discovery client timeout so the per-request context deadline
+// governs outbound REST forwarding end-to-end. If routes.yaml retired this
+// endpoint after the request snapshotted its route view, the returned client is
+// not inserted into the cache and cleanup closes its idle pool after the call.
+func (g *Gateway) acquireForwardClient(name string, s routes.Service) (*http.Client, func()) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	key := name + " " + s.Address
+	if fc := g.forwardClients[key]; fc != nil {
+		return fc, func() {}
+	}
+	active := g.isActiveHTTPService(name, s.Address)
+	base := g.clients[key]
+	if base == nil {
+		base = g.buildBaseClientLocked(name, s)
+		if active {
+			g.clients[key] = base
+		}
+	}
+	fc := &http.Client{Transport: base.Transport, CheckRedirect: base.CheckRedirect}
+	if active {
+		g.forwardClients[key] = fc
+		return fc, func() {}
+	}
+	return fc, fc.CloseIdleConnections
+}
+
+func (g *Gateway) forwardClient(name string, s routes.Service) *http.Client {
+	fc, _ := g.acquireForwardClient(name, s)
+	return fc
+}
+
+func (g *Gateway) markDraining() {
+	g.readyMu.Lock()
+	g.draining = true
+	g.ready.Store(false)
+	g.readyMu.Unlock()
+}
+
+func (g *Gateway) markReadyIfActive(ctx context.Context) {
+	g.readyMu.Lock()
+	if ctx.Err() == nil && !g.draining {
+		g.ready.Store(true)
+	}
+	g.readyMu.Unlock()
+}
+
+func (g *Gateway) pruneEndpoints(active map[string]routes.Service) {
+	var staleClients []*http.Client
+	g.mu.Lock()
+	for key, c := range g.clients {
+		name, _, ok := strings.Cut(key, " ")
+		svc, exists := active[name]
+		if !ok || !exists || key != name+" "+svc.Address {
+			staleClients = append(staleClients, c)
+			delete(g.clients, key)
+			delete(g.forwardClients, key)
+		}
+	}
+	for key := range g.forwardClients {
+		name, _, ok := strings.Cut(key, " ")
+		svc, exists := active[name]
+		if !ok || !exists || key != name+" "+svc.Address {
+			delete(g.forwardClients, key)
+		}
+	}
+	g.mu.Unlock()
+	for _, c := range staleClients {
+		c.CloseIdleConnections()
+	}
+	g.pruneMCPSessions(active)
+}
+
 func (g *Gateway) Close() {
+	g.markDraining()
+	g.closeMCPSessions()
 	g.mu.Lock()
 	for _, c := range g.clients {
 		c.CloseIdleConnections()
@@ -145,7 +387,7 @@ func (g *Gateway) Close() {
 
 func (g *Gateway) Watch(ctx context.Context) {
 	log := g.Monitor.Events()
-	go g.routes.Watch(ctx, log)
+	go g.routes.WatchWithHook(ctx, log, g.pruneEndpoints)
 	if g.local != nil {
 		go g.local.Accounts.Watch(ctx, log)
 		go g.local.Keys.Watch(ctx, log)
@@ -156,6 +398,8 @@ func (g *Gateway) Watch(ctx context.Context) {
 		}
 	}
 	g.directory.Start(ctx, g.routes, g.client, g.cfg.DiscoveryInterval, log)
+	g.pruneEndpoints(g.routes.Services())
+	g.markReadyIfActive(ctx)
 }
 
 // Only the local Gateway registers this action. The independent login contract
@@ -205,7 +449,55 @@ func reject(w http.ResponseWriter, r *http.Request, a *telemetry.Access, status 
 	_ = restresponse.Fail(r.Context(), w, status, code, detail)
 }
 
+func (g *Gateway) handleHealth(w http.ResponseWriter, r *http.Request, a *telemetry.Access) {
+	a.Protocol = "REST"
+	a.Caller = "anonymous"
+	if r.Method != http.MethodGet {
+		a.Operation = "health"
+		a.Decision = "deny"
+		a.Outcome = "denied"
+		a.Reason = "method_not_allowed"
+		w.Header().Set("Allow", http.MethodGet)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	a.Operation = http.MethodGet + " " + r.URL.Path
+	a.Decision = "allow"
+	if r.URL.Path == "/readyz" && !g.ready.Load() {
+		a.Outcome = "error"
+		a.Reason = "not_ready"
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
 func (g *Gateway) handle(w http.ResponseWriter, r *http.Request, a *telemetry.Access) {
+	if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
+		g.handleHealth(w, r, a)
+		return
+	}
+	releaseGlobal, ok := g.globalSem.TryAcquire()
+	if !ok {
+		g.Monitor.IncRequestShed("global", "none")
+		w.Header().Set("Retry-After", "1")
+		a.Decision = "deny"
+		a.Outcome = "denied"
+		a.Reason = "overloaded"
+		if a.Protocol == "MCP" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_ = restresponse.Fail(r.Context(), w, http.StatusServiceUnavailable, "OVERLOADED", "Gateway is temporarily overloaded.")
+		return
+	}
+	defer releaseGlobal()
+
+	if a.Protocol == "MCP" {
+		if group, ok := strings.CutPrefix(r.URL.Path, "/mcp/"); ok && g.routes.HasGroup(group) {
+			a.ToolGroup = group
+		}
+	}
 	if g.browserRequest(w, r, a) || g.handleOAuth(w, r, a) {
 		return
 	}
@@ -249,11 +541,17 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request, a *telemetry.Ac
 	a.PolicyVersion = grants.Version
 	view := g.routes.For(grants)
 	if u.GroupIssue != "" {
-		defer func() { a.Reason = u.GroupIssue }()
+		defer func() {
+			if a.Reason == "permission_missing" || a.Reason == "access_denied" ||
+				(a.Reason == "" && (a.Operation == "tools/list" || a.Operation == "resources/list")) {
+				a.Reason = u.GroupIssue
+			}
+		}()
 	}
 	if a.Protocol == "MCP" {
 		group, ok := strings.CutPrefix(r.URL.Path, "/mcp/")
 		if !ok || !view.HasGroup(group) {
+			a.ToolGroup = ""
 			g.reject(w, r, a, 404, "NOT_FOUND", "No such group.")
 			return
 		}
@@ -277,8 +575,22 @@ func (g *Gateway) signIn(w http.ResponseWriter, r *http.Request, a *telemetry.Ac
 		reject(w, r, a, 400, "INVALID_REQUEST", "Expected a username and password.")
 		return
 	}
+	if g.loginSem != nil {
+		select {
+		case g.loginSem <- struct{}{}:
+			defer func() { <-g.loginSem }()
+		default:
+			reject(w, r, a, 503, "SERVICE_UNAVAILABLE", "Sign-in is temporarily unavailable.")
+			a.Reason = "login_concurrency_limit"
+			return
+		}
+	}
 	token, user, err := g.local.Login(in.Username, in.Password)
 	if err != nil {
+		if errors.Is(err, auth.ErrSigningUnavailable) {
+			reject(w, r, a, 503, "SERVICE_UNAVAILABLE", "Sign-in is temporarily unavailable.")
+			return
+		}
 		reject(w, r, a, 401, "INVALID_CREDENTIALS", "Sign-in failed.")
 		return
 	}

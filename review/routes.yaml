@@ -1,40 +1,46 @@
 version: v1
 services:
-  order:
-    address: order.business.svc.cluster.local:8443
-    openapi: /openapi.json
+  mcp-notes:
+    address: mcp-notes.business.svc.cluster.local:8443
     mcp: /mcp
-  support:
-    address: support.business.svc.cluster.local:8443
-    openapi: /openapi.json
+  mcp-projects:
+    address: mcp-projects.business.svc.cluster.local:8443
     mcp: /mcp
+  rest-profile:
+    address: rest-profile.business.svc.cluster.local:8443
+    openapi: /openapi.json
+  rest-reports:
+    address: rest-reports.business.svc.cluster.local:8443
+    openapi: /openapi.json
 routes:
+  - tool: list_notes
+    target: mcp-notes
+    permission: note.read
+  - tool: get_note
+    resourceParam: noteID
+    target: mcp-notes
+    permission: note.read
+  - tool: list_projects
+    target: mcp-projects
+    permission: project.read
+  - tool: get_project
+    resourceParam: projectID
+    target: mcp-projects
+    permission: project.read
   - method: GET
-    path: /orders/{orderID}
-    tool: get_order
-    loginPrefixedID: orderID
-    target: order
-    permission: order.read
+    path: /profile
+    target: rest-profile
+    permission: profile.read
   - method: GET
-    path: /orders
-    tool: list_orders
-    loginPrefixedID: orderID
-    includeLogin: true
-    target: order
-    permission: order.read
+    path: /reports
+    target: rest-reports
+    permission: report.read
   - method: GET
-    path: /tickets/{ticketID}
-    tool: get_ticket
-    loginPrefixedID: ticketID
-    target: support
-    permission: ticket.read
-  - method: GET
-    path: /tickets
-    tool: list_tickets
-    loginPrefixedID: ticketID
-    target: support
-    permission: ticket.read
+    path: /workspaces/{workspaceID}/reports/{reportID}
+    resourceParam: reportID
+    target: rest-reports
+    permission: report.read
 toolGroups:
-  all: [get_order, list_orders, get_ticket, list_tickets]
-  orders: [get_order, list_orders]
-  support: [get_order, get_ticket, list_tickets]
+  notes: [get_note, list_notes]
+  projects: [get_project, list_projects]
+  workspace: [get_note, list_notes, get_project, list_projects]
