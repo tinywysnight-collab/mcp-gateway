@@ -339,14 +339,21 @@ func (t *mcpDiscoveryStatusTransport) RoundTrip(req *http.Request) (*http.Respon
 	return res, err
 }
 
-func wrapMCPDiscoveryErr(t *mcpDiscoveryStatusTransport, err error) error {
+type mcpDiscoveryError struct {
+	step string
+	error
+}
+
+func (e mcpDiscoveryError) Unwrap() error { return e.error }
+
+func wrapMCPDiscoveryErr(t *mcpDiscoveryStatusTransport, step string, err error) error {
 	if err == nil || t == nil {
 		return err
 	}
 	if cause := t.failure.Load(); cause != nil {
-		return *cause
+		err = *cause
 	}
-	return err
+	return mcpDiscoveryError{step, err}
 }
 
 func readService(ctx context.Context, c *http.Client, s Endpoint, anonymous bool, warn func(string), quarantineInvalid bool) (ServiceCatalog, []Quarantine, bool, error) {
@@ -395,7 +402,7 @@ func readService(ctx context.Context, c *http.Client, s Endpoint, anonymous bool
 		client := mcp.NewClient(&mcp.Implementation{Name: "gateway-catalog", Version: "1.0"}, &mcp.ClientOptions{Logger: slog.New(slog.DiscardHandler)})
 		session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: base + s.MCP, HTTPClient: &mcpHTTPClient, DisableStandaloneSSE: true}, nil)
 		if err != nil {
-			return ServiceCatalog{}, nil, false, wrapMCPDiscoveryErr(statusTransport, err)
+			return ServiceCatalog{}, nil, false, wrapMCPDiscoveryErr(statusTransport, "mcp_connect", err)
 		}
 		defer session.Close()
 		stateful = session.ID() != ""
@@ -408,7 +415,7 @@ func readService(ctx context.Context, c *http.Client, s Endpoint, anonymous bool
 		dupTools := map[string]bool{}
 		for tool, err := range session.Tools(ctx, nil) {
 			if err != nil {
-				return ServiceCatalog{}, nil, stateful, wrapMCPDiscoveryErr(statusTransport, err)
+				return ServiceCatalog{}, nil, stateful, wrapMCPDiscoveryErr(statusTransport, "tools/list", err)
 			}
 			opName := "MCP " + tool.Name
 			permission, _ := tool.Meta[MetaKey].(string)
@@ -456,7 +463,7 @@ func readService(ctx context.Context, c *http.Client, s Endpoint, anonymous bool
 			resList := []*mcp.Resource{}
 			for res, err := range session.Resources(ctx, nil) {
 				if err != nil {
-					return ServiceCatalog{}, nil, stateful, wrapMCPDiscoveryErr(statusTransport, err)
+					return ServiceCatalog{}, nil, stateful, wrapMCPDiscoveryErr(statusTransport, "resources/list", err)
 				}
 				if res == nil || strings.TrimSpace(res.URI) == "" {
 					if !quarantineInvalid {

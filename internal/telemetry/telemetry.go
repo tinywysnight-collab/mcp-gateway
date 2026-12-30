@@ -245,6 +245,10 @@ type Access struct {
 	ResourceType, ResourceID, PolicyVersion         string
 	Decision, Outcome, Reason, ClientIP             string
 	HTTPStatus, MCPError, RetryCount                int
+	UpstreamError, UpstreamConnection               string
+	UpstreamStatus                                  int
+	RetryReasons                                    []string
+	RetrySuppressed                                 string
 }
 
 // Begin starts a new root at ingress. Internal services accept trace context
@@ -270,6 +274,7 @@ func (m *Monitor) Begin(ctx context.Context, trustedParent http.Header) (context
 		if a.Outcome == "" {
 			a.Outcome = "error"
 		}
+		a.completeReason()
 		target := a.TargetService
 		if target == "" {
 			target = "none"
@@ -295,7 +300,23 @@ func (m *Monitor) Begin(ctx context.Context, trustedParent http.Header) (context
 			m.retries.WithLabelValues(a.Protocol, a.Operation, target).Add(float64(a.RetryCount))
 		}
 		sc := span.SpanContext()
-		m.log.InfoContext(ctx, "request completed", "log_type", "access", "event", "request_completed", "trace_id", sc.TraceID().String(), "span_id", sc.SpanID().String(),
+		log := m.log
+		if len(a.RetryReasons) > 0 {
+			log = log.With("retry_reasons", a.RetryReasons)
+		}
+		if a.RetrySuppressed != "" {
+			log = log.With("retry_suppressed", a.RetrySuppressed)
+		}
+		if a.UpstreamError != "" {
+			log = log.With("upstream_error", a.UpstreamError)
+			if a.UpstreamConnection != "" {
+				log = log.With("upstream_connection", a.UpstreamConnection)
+			}
+		}
+		if a.UpstreamStatus >= 400 {
+			log = log.With("upstream_status", a.UpstreamStatus)
+		}
+		log.InfoContext(ctx, "request completed", "log_type", "access", "event", "request_completed", "trace_id", sc.TraceID().String(), "span_id", sc.SpanID().String(),
 			"tenant_id", a.TenantID, "user_id", a.UserID, "username", a.Username, "client_id", a.ClientID, "client_ip", a.ClientIP,
 			"caller", a.Caller, "target_service", a.TargetService, "target", a.Target, "protocol", a.Protocol, "tool_group", a.ToolGroup, "operation", a.Operation,
 			"resource_type", a.ResourceType, "resource_id", a.ResourceID, "permission", a.Permission,

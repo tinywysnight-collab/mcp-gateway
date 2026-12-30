@@ -532,6 +532,10 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request, a *telemetry.Ac
 			g.reject(w, r, a, 403, "INSUFFICIENT_SCOPE", "Access denied.")
 		} else {
 			g.reject(w, r, a, 401, "UNAUTHENTICATED", "A valid access token is required.")
+			a.Reason = "invalid_token"
+			if r.Header.Get("Authorization") == "" {
+				a.Reason = "missing_token"
+			}
 		}
 		return
 	}
@@ -589,6 +593,7 @@ func (g *Gateway) signIn(w http.ResponseWriter, r *http.Request, a *telemetry.Ac
 	if err != nil {
 		if errors.Is(err, auth.ErrSigningUnavailable) {
 			reject(w, r, a, 503, "SERVICE_UNAVAILABLE", "Sign-in is temporarily unavailable.")
+			a.Reason = "signing_unavailable"
 			return
 		}
 		reject(w, r, a, 401, "INVALID_CREDENTIALS", "Sign-in failed.")

@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -18,7 +19,8 @@ func EventLogger(service string, out io.Writer) *slog.Logger {
 
 type statusWriter struct {
 	http.ResponseWriter
-	status int
+	status      int
+	writeFailed bool
 }
 
 func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -32,13 +34,19 @@ func (w *statusWriter) Write(p []byte) (int, error) {
 	if w.status == 0 {
 		w.WriteHeader(http.StatusOK)
 	}
-	return w.ResponseWriter.Write(p)
+	n, err := w.ResponseWriter.Write(p)
+	if err != nil || n != len(p) {
+		w.writeFailed = true
+	}
+	return n, err
 }
 func (w *statusWriter) Flush() {
 	if w.status == 0 {
 		w.WriteHeader(http.StatusOK)
 	}
-	_ = http.NewResponseController(w.ResponseWriter).Flush()
+	if err := http.NewResponseController(w.ResponseWriter).Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		w.writeFailed = true
+	}
 }
 
 type requestKey struct{}
@@ -105,8 +113,23 @@ func (m *Monitor) HTTP(internal bool, next func(http.ResponseWriter, *http.Reque
 		sw := &statusWriter{ResponseWriter: w}
 		w.Header().Set("X-Trace-Id", trace.SpanContextFromContext(ctx).TraceID().String())
 		defer func() {
+			p := recover()
+			switch {
+			case p == http.ErrAbortHandler:
+				a.Outcome = "error"
+				if a.Reason == "" {
+					a.Reason = "aborted"
+				}
+			case p != nil:
+				a.Outcome, a.Reason = "error", "handler_panic"
+			case sw.writeFailed && (a.Outcome == "" || a.Outcome == "success"):
+				a.Outcome, a.Reason = "error", "client_write_error"
+				if r.Context().Err() != nil {
+					a.Reason = "canceled"
+				}
+			}
 			a.HTTPStatus = sw.status
-			if a.HTTPStatus == 0 && !(a.Protocol == "MCP" && a.Reason == "canceled") {
+			if sw.status == 0 && p == nil && a.Reason != "canceled" {
 				a.HTTPStatus = 200
 			}
 			if a.Decision == "" {
@@ -123,6 +146,9 @@ func (m *Monitor) HTTP(internal bool, next func(http.ResponseWriter, *http.Reque
 				}
 			}
 			finish(a)
+			if p != nil {
+				panic(p)
+			}
 		}()
 		next(sw, r.WithContext(context.WithValue(ctx, requestKey{}, &a)), &a)
 	})

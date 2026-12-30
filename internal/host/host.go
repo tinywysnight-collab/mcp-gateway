@@ -18,6 +18,7 @@ import (
 	"example.com/mcp-gateway/internal/config"
 	"example.com/mcp-gateway/internal/mtls"
 	"example.com/mcp-gateway/internal/policy"
+	"example.com/mcp-gateway/internal/refresh"
 	"example.com/mcp-gateway/internal/telemetry"
 )
 
@@ -59,8 +60,8 @@ func New(ctx context.Context, name string, c config.Server, tenant string, out i
 func (h *Host) Close() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if h.Monitor.Shutdown(ctx) != nil {
-		h.Monitor.Events().Warn("trace flush failed", "event", "trace_flush_failed")
+	if err := h.Monitor.Shutdown(ctx); err != nil {
+		h.Monitor.Events().Warn("trace flush failed", "event", "trace_flush_failed", "component", "telemetry", "reason", telemetry.TransportError(err))
 	}
 }
 
@@ -126,23 +127,33 @@ func (h *Host) Serve(ctx context.Context, app http.Handler, main, metrics net.Li
 	if shutdownTimeout <= 0 {
 		shutdownTimeout = 5 * time.Second
 	}
+	reason := "shutdown_requested"
+	if !ctxShutdown {
+		reason = "listener_exit"
+	}
+	events.Info("stopping listeners", "event", "shutdown_started", "component", "listener", "reason", reason, "shutdown_timeout_ms", shutdownTimeout.Milliseconds())
+	start := time.Now()
 	stop, release := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer release()
-	timedOut := false
+	forced, timedOut := false, false
 	for _, srv := range []*http.Server{business, monitoring} {
 		if shutdown := srv.Shutdown(stop); shutdown != nil {
+			forced = true
 			_ = srv.Close()
-			if ctxShutdown {
+			if errors.Is(shutdown, context.DeadlineExceeded) {
 				timedOut = true
 			} else {
+				events.Warn("listener shutdown failed", "event", "shutdown_failed", "component", "listener", "reason", "listener_error")
+			}
+			if !ctxShutdown {
 				err = errors.Join(err, shutdown)
 			}
 		}
 	}
 	if timedOut {
-		events.Warn("graceful shutdown timed out", "event", "shutdown_timeout", "shutdown_timeout_ms", shutdownTimeout.Milliseconds())
+		events.Warn("graceful shutdown timed out", "event", "shutdown_timeout", "component", "listener", "reason", "deadline_exceeded", "shutdown_timeout_ms", shutdownTimeout.Milliseconds())
 	}
-	events.Info("listeners stopped", "event", "stopped")
+	events.Info("listeners stopped", "event", "stopped", "forced_close", forced, "shutdown_duration_ms", time.Since(start).Milliseconds())
 	return err
 }
 
@@ -154,8 +165,23 @@ func Main(name string, run func(context.Context, []string) error) {
 	log := telemetry.EventLogger(name, os.Stdout)
 	slog.SetDefault(log)
 	if err := run(ctx, os.Args[1:]); err != nil {
-		log.Error("could not run service", "event", "startup_failed", "component", FailureComponent(err))
+		log.Error("could not run service", "event", "startup_failed", "component", FailureComponent(err), "reason", startupReason(err))
 		os.Exit(1)
+	}
+}
+
+func startupReason(err error) string {
+	var f failure
+	if errors.As(err, &f) {
+		return refresh.FailureReason(f.error)
+	}
+	switch {
+	case errors.Is(err, syscall.EADDRINUSE):
+		return "address_in_use"
+	case errors.Is(err, os.ErrPermission):
+		return "permission_denied"
+	default:
+		return "listener_error"
 	}
 }
 

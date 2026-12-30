@@ -442,6 +442,7 @@ func (g *Gateway) buildMCPHandler(group string, view routes.View, pageSize int) 
 				var err error
 				raw, err = g.issue(callCtx.user, callCtx.view, routes.Route{Service: svcName, Target: svc.Address, Permission: perm}, a, nil, nil)
 				if err != nil {
+					a.Reason = "token_issue_failed"
 					return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "Resource read failed."}
 				}
 			}
@@ -467,6 +468,7 @@ func (g *Gateway) buildMCPHandler(group string, view routes.View, pageSize int) 
 				return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: "Resource read failed."}
 			}
 			if res.NeedsInput() && !supportsMCPInput(req.Session) {
+				a.Reason = "unsupported_input_version"
 				return nil, &jsonrpc.Error{Code: jsonrpc.CodeInternalError, Message: inputVersionMessage}
 			}
 			return res, nil
@@ -613,10 +615,12 @@ type mcpCallAuthKey struct{}
 // upstream HTTP status, and single-send guard to a single outbound tools/call
 // or resources/read request.
 type mcpCallAuth struct {
-	token      string
-	trace      context.Context
-	sent       atomic.Bool
-	httpStatus atomic.Int32
+	token          string
+	trace          context.Context
+	sent           atomic.Bool
+	httpStatus     atomic.Int32
+	connection     upstreamConnection
+	transportError atomic.Value // safe code, never the SDK error text
 }
 
 type mcpHandshakeStatusError struct {
@@ -911,7 +915,28 @@ func forwardMCP[T any](g *Gateway, ctx, traceCtx context.Context, access *teleme
 	opAuth := &mcpCallAuth{token: token, trace: traceCtx}
 	callCtx, cancel := context.WithTimeout(context.WithValue(ctx, mcpCallAuthKey{}, opAuth), g.cfg.EffectiveMCPTimeout(service))
 	defer cancel()
-	defer func() { done(classifyMCPOutcome(int(opAuth.httpStatus.Load()), err)) }()
+	defer func() {
+		status := int(opAuth.httpStatus.Load())
+		done(classifyMCPOutcome(status, err))
+		if err == nil || access == nil || errors.Is(err, context.Canceled) {
+			return
+		}
+		access.UpstreamStatus = status
+		access.UpstreamConnection = opAuth.connection.observed()
+		cause, _ := opAuth.transportError.Load().(string)
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			access.SetUpstreamError("timeout")
+		case cause != "":
+			access.SetUpstreamError(cause)
+		case status >= 400:
+			access.Reason = "upstream_http_error"
+		case !opAuth.sent.Load():
+			access.Reason, access.UpstreamError = "upstream_handshake_failed", telemetry.TransportError(err)
+		default:
+			access.Reason = "upstream_failure"
+		}
+	}()
 
 	for attempt := 0; ; attempt++ {
 		session, shared, dialErr := g.acquireMCPSession(callCtx, service, svc)
@@ -970,6 +995,7 @@ func (c *callTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 				return nil, errors.New("operation already sent")
 			}
 			activeCall = call
+			req = req.WithContext(call.connection.trace(req.Context()))
 			if call.token != "" {
 				req.Header.Set("Authorization", "Bearer "+call.token)
 			}
@@ -979,6 +1005,9 @@ func (c *callTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 	}
 	res, err := c.next.RoundTrip(req)
+	if activeCall != nil && err != nil {
+		activeCall.transportError.Store(telemetry.TransportError(err))
+	}
 	if res != nil {
 		if res.StatusCode >= 200 && res.StatusCode < 300 {
 			c.lastStatus.Store(0)
@@ -987,7 +1016,25 @@ func (c *callTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 		if activeCall != nil {
 			activeCall.httpStatus.Store(int32(res.StatusCode))
+			if res.Body != nil && res.StatusCode >= 200 && res.StatusCode < 300 {
+				res.Body = &mcpResponseBody{ReadCloser: res.Body, call: activeCall}
+			}
 		}
 	}
 	return res, err
+}
+
+// The SDK converts body read errors to text. Keep the original classification
+// on this operation only, even when many callers share the session.
+type mcpResponseBody struct {
+	io.ReadCloser
+	call *mcpCallAuth
+}
+
+func (b *mcpResponseBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && err != io.EOF {
+		b.call.transportError.Store(telemetry.TransportError(err))
+	}
+	return n, err
 }

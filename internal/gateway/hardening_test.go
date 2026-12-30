@@ -668,6 +668,9 @@ func TestRESTMidBodyTruncationBreakerAndClientCancel(t *testing.T) {
 		if matched == nil || matched["decision"] != "allow" || matched["outcome"] != "error" || matched["reason"] != wantReason {
 			t.Fatalf("mode %s: access log = %+v, want allow/error/%s", m, matched, wantReason)
 		}
+		if matched["http_status"] != float64(200) || matched["upstream_error"] != map[string]string{"truncate": "unexpected_eof", "stall": "timeout"}[m] {
+			t.Fatalf("mode %s: missing upstream transfer diagnosis: %+v", m, matched)
+		}
 	}
 
 	// 2) Upstream mid-body truncation + mid-body timeout MUST record allow/error and open breaker.

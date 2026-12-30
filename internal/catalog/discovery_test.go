@@ -146,7 +146,10 @@ func TestOpenAPIRefreshInterruptedTransfer(t *testing.T) {
 			}
 			now = now.Add(30 * time.Second)
 			c.Refresh(t.Context(), services, clientFor, log)
-			if (len(c.ForService("orders")) > 0) != tc.retain || !strings.Contains(events.String(), `"reason":"`+tc.reason+`"`) {
+			if (len(c.ForService("orders")) > 0) != tc.retain || !strings.Contains(events.String(), `"reason":"`+tc.reason+`"`) ||
+				!strings.Contains(events.String(), `"discovery_step":"openapi"`) ||
+				(tc.name == "short response" && !strings.Contains(events.String(), `"upstream_error":"unexpected_eof"`)) ||
+				(!tc.retain && strings.Contains(events.String(), `"upstream_error"`)) {
 				t.Fatalf("want retained=%t reason=%s, got %s", tc.retain, tc.reason, events.String())
 			}
 			now = now.Add(31 * time.Second)
@@ -535,7 +538,11 @@ func TestMCPPagination503RetentionAndReadTimeExpiration(t *testing.T) {
 	// 2) At t0 + 60s, page 2 of MCP tools/list returns HTTP 503 -> transient, MUST retain previous catalog.
 	now = now.Add(30 * time.Second)
 	failPageStatus.Store(http.StatusServiceUnavailable)
+	events.Reset()
 	c.Refresh(t.Context(), services, clientFor, log)
+	if !strings.Contains(events.String(), `"discovery_step":"tools/list"`) || !strings.Contains(events.String(), `"reason":"http_503"`) {
+		t.Fatalf("missing failed page diagnostics: %s", events.String())
+	}
 	if _, ok := c.Lookup("paged", services["paged"], "MCP tool_b"); !ok {
 		t.Fatalf("MCP pagination 503 evicted catalog prematurely; events=%s", events.String())
 	}

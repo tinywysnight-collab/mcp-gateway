@@ -8,7 +8,6 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -95,7 +94,7 @@ func (v *Verifier) open(ctx context.Context) (io.ReadCloser, error) {
 	}
 	if res.StatusCode != http.StatusOK {
 		res.Body.Close()
-		return nil, fmt.Errorf("key endpoint returned HTTP %d", res.StatusCode)
+		return nil, refresh.HTTPStatus(res.StatusCode)
 	}
 	return res.Body, nil
 }

@@ -210,6 +210,11 @@ func exerciseBroker(t *testing.T, direct bool, path string) {
 	if failed.StatusCode != 502 || !strings.Contains(logs.String(), "oauth_exchange_failed") || !strings.Contains(logs.String(), `"outcome":"error"`) {
 		t.Fatal("upstream failure must be distinguishable from invalid grant")
 	}
+	id := failed.Header.Get("X-Trace-Id")
+	if id == "" || strings.Count(logs.String(), `"trace_id":"`+id+`"`) != 2 ||
+		!strings.Contains(logs.String(), `"component":"entra_oauth"`) || oauthFailureReason("upstream_private-marker") != "oauth_error" {
+		t.Fatal("OAuth failure must log a safe event and access record sharing one trace")
+	}
 	upstreamFailure.Store(false)
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/oauth/token", strings.NewReader(form.Encode()))
 	testkit.Check(t, err)

@@ -674,7 +674,8 @@ func TestRetryBreakerTripInterruptsWaitAndOpenDenialsDoNotInflateBudget(t *testi
 	holdDone := make(chan struct{})
 	qReq, _ := http.NewRequestWithContext(qCtx, http.MethodGet, srvQueue.URL, http.NoBody)
 	qRes, qRetries, qErr := DoWithOptions(qClient, qReq, IdempotentGET(1), Options{
-		Budget: qBudget,
+		Budget:  qBudget,
+		OnRetry: func(int, error) { t.Error("reported a retry canceled in the connection queue") },
 		Jitter: func(time.Duration) time.Duration {
 			go func() {
 				defer close(holdDone)

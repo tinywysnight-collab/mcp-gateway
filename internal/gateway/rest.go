@@ -160,6 +160,7 @@ func (g *Gateway) rest(w http.ResponseWriter, r *http.Request, a *telemetry.Acce
 			reject(w, r, a, 400, "INVALID_REQUEST", "Invalid resource.")
 		case errors.Is(err, auth.ErrTokenExpired):
 			reject(w, r, a, 401, "UNAUTHENTICATED", "User token unavailable.")
+			a.Reason = "token_expired"
 		default:
 			a.Outcome = "error"
 			a.Reason = "token_issue_failed"
@@ -182,7 +183,8 @@ func (g *Gateway) rest(w http.ResponseWriter, r *http.Request, a *telemetry.Acce
 	defer cancel()
 	// Build a fresh request. Never copy caller identity, cookies or forwarding headers.
 	target := url.URL{Scheme: "https", Host: svc.Address, Path: r.URL.Path, RawQuery: r.URL.RawQuery}
-	next, err := http.NewRequestWithContext(ctx, route.Method, target.String(), r.Body)
+	var connection upstreamConnection
+	next, err := http.NewRequestWithContext(connection.trace(ctx), route.Method, target.String(), r.Body)
 	if err != nil {
 		reject(w, r, a, 400, "INVALID_REQUEST", "Invalid request.")
 		return
@@ -202,10 +204,19 @@ func (g *Gateway) rest(w http.ResponseWriter, r *http.Request, a *telemetry.Acce
 		Breaker:             g.targetBreaker(route.Service),
 		Budget:              g.targetBudget(route.Service),
 		DeferBodySettlement: true,
-		OnBudgetExhausted:   func() { g.Monitor.IncRetrySuppressed(route.Service) },
-		OnCircuitRejected:   func() { g.Monitor.IncCircuitRejection(route.Service, "REST") },
+		OnRetry: func(status int, err error) {
+			reason := telemetry.TransportError(err)
+			if err == nil {
+				reason = "http_" + strconv.Itoa(status)
+			}
+			a.RetryReasons = append(a.RetryReasons, reason)
+		},
+		OnRetryStop:       func(reason string) { a.RetrySuppressed = reason },
+		OnBudgetExhausted: func() { g.Monitor.IncRetrySuppressed(route.Service) },
+		OnCircuitRejected: func() { g.Monitor.IncCircuitRejection(route.Service, "REST") },
 	})
 	a.RetryCount = n
+	a.UpstreamConnection = connection.observed()
 	if err != nil {
 		var openErr *retry.CircuitOpenError
 		if errors.As(err, &openErr) {
@@ -217,9 +228,13 @@ func (g *Gateway) rest(w http.ResponseWriter, r *http.Request, a *telemetry.Acce
 			return
 		}
 		status, code := http.StatusBadGateway, "BAD_GATEWAY"
+		a.SetUpstreamError(telemetry.TransportError(err))
 		var timeout interface{ Timeout() bool }
 		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &timeout) && timeout.Timeout()) {
 			status, code = http.StatusGatewayTimeout, "UPSTREAM_TIMEOUT"
+		}
+		if errors.Is(r.Context().Err(), context.Canceled) {
+			a.Reason, a.UpstreamError = "canceled", ""
 		}
 		gatewayError(ctx, w, status, code)
 		return
@@ -290,18 +305,24 @@ func forward(ctx context.Context, w http.ResponseWriter, res *http.Response) {
 
 func forwardStream(ctx, callerCtx context.Context, w http.ResponseWriter, res *http.Response, a *telemetry.Access) {
 	status := res.StatusCode
+	if status >= 400 && status < 600 {
+		a.Reason, a.UpstreamStatus = "upstream_http_error", status
+	}
 	if status >= 300 && status < 400 && status != http.StatusNotModified {
+		a.Reason = "upstream_redirect"
 		retry.SettleResponse(res, resilience.OutcomeSuccess)
 		gatewayError(ctx, w, http.StatusBadGateway, "BAD_GATEWAY")
 		return
 	}
 	if status < 200 || status >= 600 {
+		a.Reason = "invalid_upstream_status"
 		retry.SettleResponse(res, resilience.OutcomeFailure)
 		gatewayError(ctx, w, http.StatusBadGateway, "BAD_GATEWAY")
 		return
 	}
 	if locs := res.Header.Values("Location"); len(locs) > 0 {
 		if len(locs) != 1 || !safeRelativeLocation(locs[0]) {
+			a.Reason = "unsafe_upstream_location"
 			retry.SettleResponse(res, resilience.OutcomeSuccess)
 			gatewayError(ctx, w, http.StatusBadGateway, "BAD_GATEWAY")
 			return
@@ -369,11 +390,9 @@ func forwardStream(ctx, callerCtx context.Context, w http.ResponseWriter, res *h
 			retry.SettleResponse(res, resilience.OutcomeFailure)
 			_ = res.Body.Close()
 			a.Outcome = "error"
-			var timeout interface{ Timeout() bool }
-			if errors.Is(rerr, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) || (errors.As(rerr, &timeout) && timeout.Timeout()) {
-				a.Reason = "upstream_timeout"
-			} else {
-				a.Reason = "upstream_stream_error"
+			a.Reason, a.UpstreamError = "upstream_stream_error", telemetry.TransportError(rerr)
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) || a.UpstreamError == "timeout" {
+				a.Reason, a.UpstreamError = "upstream_timeout", "timeout"
 			}
 			panic(http.ErrAbortHandler)
 		}

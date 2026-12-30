@@ -121,15 +121,33 @@ func (e *Entra) read(ctx context.Context, address string) ([]byte, error) {
 	}
 	res, err := e.client.Do(req)
 	if err != nil {
-		return nil, errors.New("Entra metadata unavailable")
+		return nil, providerReadFailure(err)
 	}
 	defer res.Body.Close()
 	const limit = 1 << 20
 	b, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
-	if err != nil || len(b) > limit || res.StatusCode != 200 {
+	if res.StatusCode != 200 {
+		return nil, refresh.HTTPStatus(res.StatusCode)
+	}
+	if err != nil {
+		return nil, providerReadFailure(err)
+	}
+	if len(b) > limit {
 		return nil, errors.New("invalid Entra metadata response")
 	}
 	return b, nil
+}
+
+// A URL error can contain provider-controlled metadata. Preserve only its class.
+func providerReadFailure(err error) error {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return context.DeadlineExceeded
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	default:
+		return refresh.ErrUnavailable
+	}
 }
 
 func (e *Entra) Reload(ctx context.Context) (bool, error) {
@@ -242,7 +260,7 @@ func (e *Entra) refreshOnMiss(ctx context.Context, kid string) *entraKeys {
 			changed, err := e.Reload(fetchCtx)
 			log := e.eventLogger()
 			if err != nil {
-				log.Warn("key refresh failed", "event", "reload_rejected", "component", "entra_keys")
+				log.Warn("key refresh failed", "event", "reload_rejected", "component", "entra_keys", "reason", refresh.FailureReason(err), "retained", true)
 			} else {
 				log.Info("keys refreshed", "event", "reload_completed", "component", "entra_keys", "changed", changed)
 			}

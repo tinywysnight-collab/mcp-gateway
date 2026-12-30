@@ -90,14 +90,14 @@ func Run(ctx context.Context, paths []string, poll time.Duration, log *slog.Logg
 				failures = nil
 				continue
 			}
-			log.Warn("watch error", "event", "watch_failed")
+			log.Warn("watch error", "event", "watch_failed", "reason", "watcher_error")
 		case <-ticker.C:
 		case <-timer.C:
 		}
 		if changed, err := reload(); err != nil {
 			d, ok := digestPaths(paths)
 			if !ok || !hasRejected || d != lastRejected {
-				log.Error("reload rejected", "event", "reload_rejected", "reason", "load_or_validation_failed")
+				log.Error("reload rejected", "event", "reload_rejected", "reason", FailureReason(err), "retained", true)
 				if ok {
 					hasRejected = true
 					lastRejected = d

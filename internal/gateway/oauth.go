@@ -24,8 +24,22 @@ func writeOAuthJSON(w http.ResponseWriter, status int, body any) {
 	_ = json.NewEncoder(w).Encode(body)
 }
 
+// Broker errors can originate in a provider exchange. Only known protocol
+// codes may be used as access or event reasons.
+func oauthFailureReason(code string) string {
+	switch code {
+	case "invalid_client", "invalid_client_metadata", "invalid_grant", "invalid_redirect_uri",
+		"invalid_request", "invalid_scope", "invalid_state", "invalid_target", "server_error",
+		"unsupported_response_type", "unsupported_grant_type", "upstream_invalid", "upstream_invalid_token",
+		"upstream_rejected", "upstream_request", "upstream_unavailable":
+		return code
+	default:
+		return "oauth_error"
+	}
+}
+
 func writeOAuthError(w http.ResponseWriter, a *telemetry.Access, status int, errCode string) {
-	a.Decision, a.Outcome, a.Reason = "deny", "denied", errCode
+	a.Decision, a.Outcome, a.Reason = "deny", "denied", oauthFailureReason(errCode)
 	if strings.HasPrefix(errCode, "upstream_") {
 		status = http.StatusBadGateway
 		errCode = "temporarily_unavailable"
@@ -323,7 +337,7 @@ func (g *Gateway) token(w http.ResponseWriter, r *http.Request, a *telemetry.Acc
 	tok, user, err := g.oauth.Token(r.Context(), form)
 	if err != nil {
 		if strings.HasPrefix(err.Error(), "upstream_") {
-			g.Monitor.Events().Error("identity provider exchange failed", "event", "oauth_exchange_failed", "reason", err.Error())
+			g.Monitor.Events().Error("identity provider exchange failed", "event", "oauth_exchange_failed", "component", "entra_oauth", "trace_id", w.Header().Get("X-Trace-Id"), "reason", oauthFailureReason(err.Error()))
 		}
 		writeOAuthError(w, a, 400, err.Error())
 		return

@@ -395,8 +395,9 @@ func (g *Guard) PermissionMetaKey() string { return g.metaPrefix + "/permission"
 func (g *Guard) RetryMetaKey() string { return g.metaPrefix + "/retry" }
 
 type reloadFailure struct {
-	err    error
-	digest [32]byte
+	unreadable bool
+	err        error
+	digest     [32]byte
 }
 
 func (e *reloadFailure) Error() string { return e.err.Error() }
@@ -434,6 +435,15 @@ func (g *Guard) shouldLogRejection(slot *rejectedState, err error) bool {
 	return true
 }
 
+func (g *Guard) logRejection(component string, err error) {
+	reason := "validation_failed"
+	var failure *reloadFailure
+	if errors.As(err, &failure) && failure.unreadable {
+		reason = "file_read_failed"
+	}
+	g.logger.Error("reload rejected", "log_type", "event", "event", "reload_rejected", "component", component, "reason", reason, "retained", true)
+}
+
 func (g *Guard) clearRejection(slot *rejectedState) {
 	g.reloadMu.Lock()
 	slot.active = false
@@ -462,7 +472,7 @@ func (g *Guard) Watch(ctx context.Context) {
 				ver, changed, err := g.ReloadPermissions()
 				if err != nil {
 					if g.shouldLogRejection(&g.rejectedPerm, err) {
-						g.logger.Error("reload rejected", "log_type", "event", "event", "reload_rejected", "component", "policy")
+						g.logRejection("policy", err)
 					}
 				} else {
 					g.clearRejection(&g.rejectedPerm)
@@ -475,7 +485,7 @@ func (g *Guard) Watch(ctx context.Context) {
 				changed, err := g.ReloadKeys()
 				if err != nil {
 					if g.shouldLogRejection(&g.rejectedKeys, err) {
-						g.logger.Error("reload rejected", "log_type", "event", "event", "reload_rejected", "component", "jwtkeys")
+						g.logRejection("jwtkeys", err)
 					}
 				} else {
 					g.clearRejection(&g.rejectedKeys)
@@ -488,7 +498,7 @@ func (g *Guard) Watch(ctx context.Context) {
 				changed, err := g.ReloadTLS()
 				if err != nil {
 					if g.shouldLogRejection(&g.rejectedTLS, err) {
-						g.logger.Error("reload rejected", "log_type", "event", "event", "reload_rejected", "component", "tls")
+						g.logRejection("tls", err)
 					}
 				} else {
 					g.clearRejection(&g.rejectedTLS)
@@ -513,7 +523,7 @@ func (g *Guard) ReloadPermissions() (version string, changed bool, err error) {
 
 	raw, err := os.ReadFile(g.permFile)
 	if err != nil {
-		return "", false, &reloadFailure{err: errors.New("gwauth: permissions file unreadable"), digest: hashInputs([]byte("io-err"))}
+		return "", false, &reloadFailure{unreadable: true, err: errors.New("gwauth: permissions file unreadable"), digest: hashInputs([]byte("io-err"))}
 	}
 	if prev := g.policy.Load(); prev != nil && bytes.Equal(prev.raw, raw) {
 		return prev.version, false, nil
@@ -587,7 +597,7 @@ func (g *Guard) ReloadKeys() (changed bool, err error) {
 
 	raw, err := os.ReadFile(g.pubKeyFile)
 	if err != nil {
-		return false, &reloadFailure{err: errors.New("gwauth: JWT key file unreadable"), digest: hashInputs([]byte("io-err"))}
+		return false, &reloadFailure{unreadable: true, err: errors.New("gwauth: JWT key file unreadable"), digest: hashInputs([]byte("io-err"))}
 	}
 	if prev := g.verifier.Load(); prev != nil && bytes.Equal(prev.raw, raw) {
 		return false, nil
@@ -615,7 +625,7 @@ func (g *Guard) ReloadTLS() (changed bool, err error) {
 	caRaw, err3 := os.ReadFile(g.mtlsFiles.CAFile)
 	if err1 != nil || err2 != nil || err3 != nil {
 		tag := []byte{boolByte(err1 != nil), boolByte(err2 != nil), boolByte(err3 != nil)}
-		return false, &reloadFailure{err: errors.New("gwauth: mTLS file unreadable"), digest: hashInputs(tag, certRaw, keyRaw, caRaw)}
+		return false, &reloadFailure{unreadable: true, err: errors.New("gwauth: mTLS file unreadable"), digest: hashInputs(tag, certRaw, keyRaw, caRaw)}
 	}
 	if prev := g.tlsSnap.Load(); prev != nil &&
 		bytes.Equal(prev.certRaw, certRaw) &&
@@ -863,6 +873,14 @@ type accessRecord struct {
 }
 
 func (g *Guard) logAccess(ctx context.Context, msg string, rec accessRecord) {
+	if rec.reason == "" {
+		switch rec.outcome {
+		case "denied":
+			rec.reason = "access_denied"
+		case "error":
+			rec.reason = "request_failed"
+		}
+	}
 	attrs := []any{
 		"log_type", "access", "event", "request_completed",
 		"trace_id", rec.traceID, "span_id", rec.spanID,
@@ -1107,11 +1125,10 @@ func (g *Guard) requireWithPlaceholders(op, permission, resourceParam string, pl
 				}
 				return
 			}
-			decision, outcome := "allow", "success"
+			decision := "allow"
+			outcome, reason := rec.outcome(reqCtx)
 			if rec.status == http.StatusForbidden {
-				decision, outcome = "deny", "denied"
-			} else if rec.status >= 400 {
-				outcome = "error"
+				decision, outcome, reason = "deny", "denied", "handler_forbidden"
 			}
 			dur := finishSpan(span, start, "REST", op, decision, outcome)
 			g.logAccess(reqCtx, "request completed", accessRecord{
@@ -1119,7 +1136,7 @@ func (g *Guard) requireWithPlaceholders(op, permission, resourceParam string, pl
 				protocol: "REST", operation: op, permission: permission, policyVersion: polVer,
 				resourceType: logResType, resourceID: logResID,
 				tenantID: user.Tenant, userID: user.ID, username: user.Username,
-				decision: decision, outcome: outcome, httpStatus: rec.status, durationMS: dur,
+				decision: decision, outcome: outcome, reason: reason, httpStatus: rec.status, durationMS: dur,
 			})
 		}()
 
@@ -1156,18 +1173,29 @@ func (g *Guard) CatalogOnly(op string, next http.HandlerFunc) http.Handler {
 		reqCtx := context.WithValue(spanCtx, traceIDCtxKey{}, traceID)
 		reqCtx = context.WithValue(reqCtx, spanIDCtxKey{}, spanID)
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		defer func() {
+			p := recover()
+			outcome, reason := rec.outcome(reqCtx)
+			if p != nil {
+				outcome, reason = "error", "handler_panic"
+				if p == http.ErrAbortHandler {
+					reason = "aborted"
+				}
+				if !rec.wroteHeader {
+					rec.status = 0
+				}
+			}
+			dur := finishSpan(span, start, "REST", op, "allow", outcome)
+			g.logAccess(reqCtx, "request completed", accessRecord{
+				traceID: traceID, spanID: spanID, caller: caller,
+				protocol: "REST", operation: op, permission: CatalogReadAction, policyVersion: polVer,
+				decision: "allow", outcome: outcome, reason: reason, httpStatus: rec.status, durationMS: dur,
+			})
+			if p != nil {
+				panic(p)
+			}
+		}()
 		next(rec, r.WithContext(reqCtx))
-
-		outcome := "success"
-		if rec.status >= 400 {
-			outcome = "error"
-		}
-		dur := finishSpan(span, start, "REST", op, "allow", outcome)
-		g.logAccess(reqCtx, "request completed", accessRecord{
-			traceID: traceID, spanID: spanID, caller: caller,
-			protocol: "REST", operation: op, permission: CatalogReadAction, policyVersion: polVer,
-			decision: "allow", outcome: outcome, httpStatus: rec.status, durationMS: dur,
-		})
 	})
 }
 
@@ -1598,15 +1626,27 @@ func ServeWithDrainHealth(ctx context.Context, ln, healthLn net.Listener, tlsCfg
 	case err = <-serveErr:
 	}
 
+	if logger != nil {
+		reason := "shutdown_requested"
+		if !ctxShutdown {
+			reason = "listener_exit"
+		}
+		logger.Info("stopping listeners", "log_type", "event", "event", "shutdown_started", "component", "listener", "reason", reason, "shutdown_timeout_ms", shutdownTimeout.Milliseconds())
+	}
+	start := time.Now()
 	shutCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
-	timedOut := false
+	forced, timedOut := false, false
 	for _, s := range servers {
 		if shutErr := s.Shutdown(shutCtx); shutErr != nil {
+			forced = true
 			_ = s.Close()
-			if ctxShutdown {
+			if errors.Is(shutErr, context.DeadlineExceeded) {
 				timedOut = true
-			} else {
+			} else if logger != nil {
+				logger.Warn("listener shutdown failed", "log_type", "event", "event", "shutdown_failed", "component", "listener", "reason", "listener_error")
+			}
+			if !ctxShutdown {
 				err = errors.Join(err, shutErr)
 			}
 		}
@@ -1615,10 +1655,10 @@ func ServeWithDrainHealth(ctx context.Context, ln, healthLn net.Listener, tlsCfg
 		err = nil
 	}
 	if timedOut && logger != nil {
-		logger.Warn("graceful shutdown timed out", "log_type", "event", "event", "shutdown_timeout", "shutdown_timeout_ms", shutdownTimeout.Milliseconds())
+		logger.Warn("graceful shutdown timed out", "log_type", "event", "event", "shutdown_timeout", "component", "listener", "reason", "deadline_exceeded", "shutdown_timeout_ms", shutdownTimeout.Milliseconds())
 	}
 	if logger != nil {
-		logger.Info("listeners stopped", "log_type", "event", "event", "stopped")
+		logger.Info("listeners stopped", "log_type", "event", "event", "stopped", "forced_close", forced, "shutdown_duration_ms", time.Since(start).Milliseconds())
 	}
 	return err
 }
@@ -1762,6 +1802,20 @@ type statusRecorder struct {
 	http.ResponseWriter
 	status      int
 	wroteHeader bool
+	writeFailed bool
+}
+
+func (s *statusRecorder) outcome(ctx context.Context) (string, string) {
+	switch {
+	case s.writeFailed && ctx.Err() != nil:
+		return "error", "canceled"
+	case s.writeFailed:
+		return "error", "client_write_error"
+	case s.status >= 400:
+		return "error", "handler_http_error"
+	default:
+		return "success", ""
+	}
 }
 
 func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
@@ -1778,11 +1832,18 @@ func (s *statusRecorder) Write(b []byte) (int, error) {
 	if !s.wroteHeader {
 		s.wroteHeader = true
 	}
-	return s.ResponseWriter.Write(b)
+	n, err := s.ResponseWriter.Write(b)
+	if err != nil || n != len(b) {
+		s.writeFailed = true
+	}
+	return n, err
 }
 
 func (s *statusRecorder) FlushError() error {
 	err := http.NewResponseController(s.ResponseWriter).Flush()
+	if err != nil && !errors.Is(err, http.ErrNotSupported) {
+		s.writeFailed = true
+	}
 	if err == nil && !s.wroteHeader {
 		s.status = http.StatusOK
 		s.wroteHeader = true

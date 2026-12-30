@@ -171,7 +171,9 @@ services:
 		t.Fatal("Serve did not finish draining")
 	}
 	out := logs.String()
-	if !strings.Contains(out, `"event":"draining"`) || !strings.Contains(out, `"event":"stopped"`) {
+	if !strings.Contains(out, `"event":"draining"`) || !strings.Contains(out, `"event":"stopped"`) ||
+		!strings.Contains(out, `"event":"shutdown_started"`) || !strings.Contains(out, `"reason":"shutdown_requested"`) ||
+		!strings.Contains(out, `"forced_close":false`) || !strings.Contains(out, `"shutdown_duration_ms":`) {
 		t.Fatalf("missing draining/stopped events:\n%s", out)
 	}
 }
@@ -233,7 +235,8 @@ services:
 			t.Fatal("Serve did not terminate after ShutdownTimeout")
 		}
 		out := logs.String()
-		if !strings.Contains(out, `"event":"shutdown_timeout"`) || strings.Contains(out, `"event":"startup_failed"`) {
+		if !strings.Contains(out, `"event":"shutdown_timeout"`) || !strings.Contains(out, `"reason":"deadline_exceeded"`) ||
+			!strings.Contains(out, `"forced_close":true`) || strings.Contains(out, `"event":"startup_failed"`) {
 			t.Fatalf("expected shutdown_timeout event without startup_failed, got:\n%s", out)
 		}
 	})

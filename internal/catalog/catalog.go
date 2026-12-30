@@ -21,6 +21,7 @@ import (
 
 	"example.com/mcp-gateway/internal/retry"
 	"example.com/mcp-gateway/internal/routes"
+	"example.com/mcp-gateway/internal/telemetry"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -238,14 +239,15 @@ func serviceFingerprint(source routes.Service, sc ServiceCatalog) [32]byte {
 }
 
 type fetchOutcome struct {
-	catalog        ServiceCatalog
-	quarantined    []Quarantine
-	stateful       bool
-	invalidRetries []string
-	failReason     string
-	transient      bool
-	attempted      bool
-	ok             bool
+	catalog              ServiceCatalog
+	quarantined          []Quarantine
+	stateful             bool
+	invalidRetries       []string
+	failReason           string
+	step, transportError string
+	transient            bool
+	attempted            bool
+	ok                   bool
 }
 
 func (c *Catalog) Refresh(ctx context.Context, services map[string]routes.Service, clientFor ClientFor, log *slog.Logger) {
@@ -283,7 +285,15 @@ func (c *Catalog) discoverPass(ctx context.Context, services map[string]routes.S
 		})
 		if err != nil {
 			reason, again := discoveryFailure(err)
-			return fetchOutcome{invalidRetries: invalid, failReason: reason, transient: again, stateful: stateful, attempted: true}
+			failure := fetchOutcome{invalidRetries: invalid, failReason: reason, transient: again, stateful: stateful, attempted: true, step: "openapi"}
+			var mcpErr mcpDiscoveryError
+			if errors.As(err, &mcpErr) {
+				failure.step = mcpErr.step
+			}
+			if detail := telemetry.TransportError(err); detail != "other" && (reason != "catalog_read" || detail == "tls") {
+				failure.transportError = detail
+			}
+			return failure
 		}
 		return fetchOutcome{catalog: sc, quarantined: quarantined, stateful: stateful, invalidRetries: invalid, attempted: true, ok: true}
 	}
@@ -363,9 +373,10 @@ func (c *Catalog) discoverPass(ctx context.Context, services map[string]routes.S
 	}
 
 	type failureLog struct {
-		target   string
-		reason   string
-		retained bool
+		target               string
+		reason               string
+		retained             bool
+		step, transportError string
 	}
 	type quarantineLog struct {
 		target    string
@@ -441,7 +452,7 @@ func (c *Catalog) discoverPass(ctx context.Context, services map[string]routes.S
 			quarantineCount[name] = 0
 			statefulReport[name] = false
 		}
-		failures = append(failures, failureLog{target: name, reason: out.failReason, retained: retained})
+		failures = append(failures, failureLog{target: name, reason: out.failReason, retained: retained, step: out.step, transportError: out.transportError})
 	}
 
 	changed := len(nextFingerprints) != len(c.fingerprints)
@@ -481,7 +492,11 @@ func (c *Catalog) discoverPass(ctx context.Context, services map[string]routes.S
 		}
 	}
 	for _, f := range failures {
-		log.Warn("catalog unavailable", "event", "catalog_unavailable", "component", "catalog", "target", f.target, "reason", f.reason, "retained", f.retained)
+		event := log.With("discovery_step", f.step)
+		if f.transportError != "" {
+			event = event.With("upstream_error", f.transportError)
+		}
+		event.Warn("catalog unavailable", "event", "catalog_unavailable", "component", "catalog", "target", f.target, "reason", f.reason, "retained", f.retained)
 	}
 	for _, q := range newQuarantines {
 		log.Warn("operation quarantined", "event", "operation_quarantined", "component", "catalog", "target", q.target, "operation", q.operation, "reason", q.reason)

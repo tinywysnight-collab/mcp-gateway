@@ -161,12 +161,16 @@ type Options struct {
 	Breaker             *resilience.Breaker
 	Budget              *resilience.RetryBudget
 	DeferBodySettlement bool
-	OnBudgetExhausted   func()
-	OnCircuitRejected   func()
-	Now                 func() time.Time
-	BaseDelay           time.Duration
-	MaxDelay            time.Duration
-	Jitter              func(capDelay time.Duration) time.Duration
+	// OnRetry receives the preceding failure only after another attempt
+	// counted toward the retry total. Canceled waits do not count.
+	OnRetry           func(status int, err error)
+	OnRetryStop       func(reason string)
+	OnBudgetExhausted func()
+	OnCircuitRejected func()
+	Now               func() time.Time
+	BaseDelay         time.Duration
+	MaxDelay          time.Duration
+	Jitter            func(capDelay time.Duration) time.Duration
 }
 
 // Do returns the final response and the number of retries sent after the first
@@ -219,6 +223,13 @@ func DoWithOptions(client *http.Client, req *http.Request, p Policy, opts Option
 
 	ctx := req.Context()
 
+	reportStop := func(reason string) {
+		if opts.OnRetryStop != nil {
+			opts.OnRetryStop(reason)
+		}
+	}
+	var previousStatus int
+	var previousError error
 	var pendingRefund func()
 	var rollbackInitialReq func()
 	for count := 0; ; count++ {
@@ -395,8 +406,25 @@ func DoWithOptions(client *http.Client, req *http.Request, p Policy, opts Option
 		}
 		rollbackInitialReq = nil
 		pendingRefund = nil
+		if count > 0 && opts.OnRetry != nil {
+			opts.OnRetry(previousStatus, previousError)
+		}
 
-		if count >= p.MaxRetries || ctx.Err() != nil || !retryable(res, err, wroteAny.Load()) {
+		wrote := wroteAny.Load()
+		canRetry := retryable(res, err, wrote)
+		if count >= p.MaxRetries || ctx.Err() != nil || !canRetry {
+			// Only explain transport errors and potentially retryable HTTP
+			// responses. Successful calls and ordinary 4xx need no extra field.
+			if ctx.Err() == nil && (err != nil || canRetry) {
+				switch {
+				case !p.Allowed:
+					reportStop("policy_disabled")
+				case count >= p.MaxRetries:
+					reportStop("max_retries")
+				case wrote:
+					reportStop("request_started")
+				}
+			}
 			return finalizeFinalResponse()
 		}
 		if done != nil {
@@ -408,6 +436,7 @@ func DoWithOptions(client *http.Client, req *http.Request, p Policy, opts Option
 			var st resilience.State
 			tripCh, _, st = opts.Breaker.TripNotify()
 			if st == resilience.StateOpen {
+				reportStop("circuit_open")
 				wrapResponseBodyLifecycle(res, cancelAttempt, nil, attemptOut)
 				return res, count, err
 			}
@@ -423,6 +452,7 @@ func DoWithOptions(client *http.Client, req *http.Request, p Policy, opts Option
 		if res != nil && (res.StatusCode == http.StatusBadGateway || res.StatusCode == http.StatusServiceUnavailable) {
 			if ra, ok := parseRetryAfter(res.Header.Get("Retry-After"), now); ok {
 				if deadline, hasDeadline := ctx.Deadline(); hasDeadline && now.Add(ra).After(deadline) {
+					reportStop("deadline")
 					wrapResponseBodyLifecycle(res, cancelAttempt, nil, attemptOut)
 					return res, count, err
 				}
@@ -432,6 +462,7 @@ func DoWithOptions(client *http.Client, req *http.Request, p Policy, opts Option
 			}
 		}
 		if deadline, hasDeadline := ctx.Deadline(); hasDeadline && now.Add(delay).After(deadline) {
+			reportStop("deadline")
 			wrapResponseBodyLifecycle(res, cancelAttempt, nil, attemptOut)
 			return res, count, err
 		}
@@ -440,6 +471,7 @@ func DoWithOptions(client *http.Client, req *http.Request, p Policy, opts Option
 			var ok bool
 			pendingRefund, ok = opts.Budget.ReserveRetry()
 			if !ok {
+				reportStop("budget_exhausted")
 				if opts.OnBudgetExhausted != nil {
 					opts.OnBudgetExhausted()
 				}
@@ -528,6 +560,10 @@ func DoWithOptions(client *http.Client, req *http.Request, p Policy, opts Option
 				pendingRefund = nil
 			}
 			return nil, count, ctx.Err()
+		}
+		previousStatus, previousError = 0, err
+		if res != nil {
+			previousStatus = res.StatusCode
 		}
 	}
 }

@@ -275,6 +275,21 @@ func (s *stack) walkthrough(t *testing.T) {
 	} else {
 		s.reloadEntra(t, notes, workspace)
 	}
+	for name, proc := range s.apps {
+		for _, line := range strings.Split(proc.logs(t), "\n") {
+			if !strings.Contains(line, `"log_type":"access"`) {
+				continue
+			}
+			var rec struct {
+				Outcome, Reason, Operation string
+				TraceID                    string `json:"trace_id"`
+			}
+			testkit.Check(t, json.Unmarshal([]byte(line), &rec))
+			if rec.Outcome != "success" && rec.Reason == "" {
+				t.Errorf("%s: missing %s reason for %s (trace %s)", name, rec.Outcome, rec.Operation, rec.TraceID)
+			}
+		}
+	}
 }
 
 func (s *stack) checkHiddenCalls(t *testing.T) {

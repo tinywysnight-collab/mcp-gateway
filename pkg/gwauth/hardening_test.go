@@ -272,11 +272,27 @@ entraGroupRoles:
 	rejected := 0
 	for _, ev := range events {
 		if ev["event"] == "reload_rejected" && ev["component"] == "policy" {
+			if ev["reason"] != "validation_failed" || ev["retained"] != true {
+				t.Fatalf("invalid reload diagnostics: %+v", ev)
+			}
 			rejected++
 		}
 	}
 	if rejected != 1 {
 		t.Fatalf("Watch emitted %d reload_rejected logs for unchanged invalid file, want 1", rejected)
+	}
+	if err := os.Rename(permFile, permFile+".old"); err != nil {
+		t.Fatal(err)
+	}
+	logBuf.Reset()
+	_, changed, err := guard.ReloadPermissions()
+	if err == nil || changed {
+		t.Fatal("missing policy replaced the valid configuration")
+	}
+	guard.logRejection("policy", err)
+	events = parseGWAuthLogs(t, logBuf.String(), "event")
+	if len(events) != 1 || events[0]["reason"] != "file_read_failed" || events[0]["retained"] != true || strings.Contains(logBuf.String(), permFile) {
+		t.Fatalf("unexpected unreadable file record: %+v", events)
 	}
 }
 
@@ -421,6 +437,29 @@ func TestAccessLogsOnAllEarlyReturnsAndCatalog(t *testing.T) {
 		}
 	}, "allow", "success", "GET /openapi.json", "")
 
+	expectOneAccess("REST catalog abort", func() {
+		req := httptest.NewRequest(http.MethodGet, "https://svc/openapi.json", nil)
+		req.TLS = readerTLS
+		defer func() {
+			if recover() != http.ErrAbortHandler {
+				t.Fatal("catalog abort not propagated")
+			}
+		}()
+		h := guard.CatalogOnly("GET /openapi.json", func(http.ResponseWriter, *http.Request) {
+			panic(http.ErrAbortHandler)
+		})
+		h.ServeHTTP(httptest.NewRecorder(), req)
+	}, "allow", "error", "GET /openapi.json", "aborted")
+
+	expectOneAccess("REST catalog send failure", func() {
+		req := httptest.NewRequest(http.MethodGet, "https://svc/openapi.json", nil)
+		req.TLS = readerTLS
+		h := guard.CatalogOnly("GET /openapi.json", func(w http.ResponseWriter, _ *http.Request) {
+			_ = http.NewResponseController(w).Flush()
+		})
+		h.ServeHTTP(&failingFlushWriter{header: make(http.Header), err: io.ErrClosedPipe}, req)
+	}, "allow", "error", "GET /openapi.json", "client_write_error")
+
 	expectOneAccess("REST CatalogOnly deny", func() {
 		req := httptest.NewRequest(http.MethodGet, "https://svc/openapi.json", nil)
 		req.TLS = gwTLS // gateway.test lacks catalog.read in this test
@@ -442,6 +481,25 @@ func TestAccessLogsOnAllEarlyReturnsAndCatalog(t *testing.T) {
 		}
 	}, "deny", "denied", "GET /items/{itemID}", "invalid_resource")
 
+	for _, tc := range []struct {
+		status                    int
+		decision, outcome, reason string
+	}{
+		{403, "deny", "denied", "handler_forbidden"},
+		{409, "allow", "error", "handler_http_error"},
+		{500, "allow", "error", "handler_http_error"},
+	} {
+		expectOneAccess("business rejection", func() {
+			req := httptest.NewRequest("GET", "https://svc/items", nil)
+			req.TLS = gwTLS
+			req.Header.Set("Authorization", "Bearer "+signInternalJWT(t, priv, "k1", "gw", "audit-api", []string{"item.read"}))
+			h := guard.Require("GET /items", "item.read", "", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, "private-failure-text", tc.status)
+			}))
+			h.ServeHTTP(httptest.NewRecorder(), req)
+		}, tc.decision, tc.outcome, "GET /items", tc.reason)
+	}
+
 	// 2. MCP early returns: unverified HTTP peer, unmatched HTTP path, catalog-denied tools/list,
 	// missing/invalid tool resourceParam, and unknown tool / unknown resource.
 	mcpSrv := mcp.NewServer(&mcp.Implementation{Name: "audit-svc", Version: "1"}, nil)
@@ -453,6 +511,14 @@ func TestAccessLogsOnAllEarlyReturnsAndCatalog(t *testing.T) {
 	}, "item.read", "itemID", func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
 	})
+	mcpReg.AddTool(mcpSrv, &mcp.Tool{Name: "fail_item", InputSchema: map[string]any{"type": "object"}}, "item.read", "",
+		func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "private-failure-text"}}}, nil
+		})
+	mcpReg.AddResource(mcpSrv, &mcp.Resource{URI: "item://summary", Name: "summary"}, "item.read",
+		func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+			return nil, errors.New("private-failure-text")
+		})
 	mcpHTTP := mcpReg.HTTPHandler(mcpSrv, "/mcp")
 
 	expectOneAccess("MCP unverified peer", func() {
@@ -483,6 +549,17 @@ func TestAccessLogsOnAllEarlyReturnsAndCatalog(t *testing.T) {
 		rec := httptest.NewRecorder()
 		mcpHTTP.ServeHTTP(rec, req)
 		return rec
+	}
+
+	expectOneAccess("MCP tool business failure", func() {
+		_ = postMCP(gwTLS, `{"jsonrpc":"2.0","id":71,"method":"tools/call","params":{"name":"fail_item","arguments":{}}}`)
+	}, "allow", "error", "fail_item", "tool_error")
+
+	expectOneAccess("MCP resource failure", func() {
+		_ = postMCP(gwTLS, `{"jsonrpc":"2.0","id":72,"method":"resources/read","params":{"uri":"item://summary"}}`)
+	}, "allow", "error", "resources/read", "handler_error")
+	if strings.Contains(logBuf.String(), "private-failure-text") {
+		t.Fatal("raw service failure leaked")
 	}
 
 	expectOneAccess("MCP catalog-denied tools/list", func() {
@@ -742,7 +819,8 @@ func TestServeWithDrainShutdownTimeout(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("ServeWithDrain did not stop after shutdownTimeout")
 	}
-	if !strings.Contains(logBuf.String(), `"event":"shutdown_timeout"`) {
+	if !strings.Contains(logBuf.String(), `"event":"shutdown_timeout"`) || !strings.Contains(logBuf.String(), `"reason":"deadline_exceeded"`) ||
+		!strings.Contains(logBuf.String(), `"event":"shutdown_started"`) || !strings.Contains(logBuf.String(), `"forced_close":true`) {
 		t.Fatalf("expected shutdown_timeout event, got:\n%s", logBuf.String())
 	}
 }

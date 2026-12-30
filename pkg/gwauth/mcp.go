@@ -284,9 +284,10 @@ func (s *rpcStreamScanner) feed(p []byte) {
 
 type mcpStatusCapture struct {
 	http.ResponseWriter
-	status  int
-	wrote   bool
-	scanner rpcStreamScanner
+	status      int
+	wrote       bool
+	scanner     rpcStreamScanner
+	writeFailed bool
 }
 
 func (w *mcpStatusCapture) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -305,7 +306,27 @@ func (w *mcpStatusCapture) Write(p []byte) (int, error) {
 		w.wrote = true
 	}
 	w.scanner.feed(p)
-	return w.ResponseWriter.Write(p)
+	n, err := w.ResponseWriter.Write(p)
+	if err != nil || n != len(p) {
+		w.writeFailed = true
+	}
+	return n, err
+}
+
+// Classify handler failures without logging RPC messages, arguments or results.
+func mcpHandlerOutcome(err error) (string, string) {
+	switch {
+	case err == nil:
+		return "success", ""
+	case errors.Is(err, context.Canceled):
+		return "error", "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "error", "handler_timeout"
+	case mcpErrorCode(err) == int(jsonrpc.CodeInvalidParams):
+		return "error", "invalid_params"
+	default:
+		return "error", "handler_error"
+	}
 }
 
 func mcpErrorCode(err error) int {
@@ -630,19 +651,16 @@ func (r *MCPRegistry) Middleware() mcp.Middleware {
 					return nil, rpcErr
 				}
 				res, err := next(spanCtx, method, req)
-				outcome := "success"
+				outcome, reason := mcpHandlerOutcome(err)
 				code := 0
-				if err != nil {
-					outcome = "error"
-					if !isNotif {
-						code = mcpErrorCode(err)
-					}
+				if !isNotif {
+					code = mcpErrorCode(err)
 				}
 				dur := finishSpan(span, start, "MCP", method, "allow", outcome)
 				r.emitAccess(spanCtx, "request completed", accessRecord{
 					traceID: traceID, spanID: spanID, caller: caller,
 					protocol: "MCP", operation: method, permission: CatalogReadAction, policyVersion: polVer,
-					decision: "allow", outcome: outcome,
+					decision: "allow", outcome: outcome, reason: reason,
 					httpStatus: http.StatusOK, mcpError: code, durationMS: dur,
 				}, err != nil && !isNotif, !isNotif)
 				return res, err
@@ -851,13 +869,9 @@ func (r *MCPRegistry) dispatchTool(
 		toolRes = nil
 	}
 
-	outcome := "success"
-	code := 0
-	if err != nil {
-		outcome = "error"
-		code = mcpErrorCode(err)
-	} else if toolRes != nil && toolRes.IsError {
-		outcome = "error"
+	outcome, reason := mcpHandlerOutcome(err)
+	if err == nil && toolRes != nil && toolRes.IsError {
+		outcome, reason = "error", "tool_error"
 	}
 	dur := finishSpan(span, start, "MCP", spec.Name, "allow", outcome)
 	r.emitAccess(callCtx, "request completed", accessRecord{
@@ -865,8 +879,8 @@ func (r *MCPRegistry) dispatchTool(
 		protocol: "MCP", operation: spec.Name, permission: spec.Permission, policyVersion: polVer,
 		resourceType: logResType, resourceID: logResID,
 		tenantID: user.Tenant, userID: user.ID, username: user.Username,
-		decision: "allow", outcome: outcome,
-		httpStatus: http.StatusOK, mcpError: code, durationMS: dur,
+		decision: "allow", outcome: outcome, reason: reason,
+		httpStatus: http.StatusOK, mcpError: mcpErrorCode(err), durationMS: dur,
 	}, err != nil, true)
 	return toolRes, err
 }
@@ -989,19 +1003,14 @@ func (r *MCPRegistry) dispatchResource(
 		out = nil
 	}
 
-	outcome := "success"
-	code := 0
-	if err != nil {
-		outcome = "error"
-		code = mcpErrorCode(err)
-	}
+	outcome, reason := mcpHandlerOutcome(err)
 	dur := finishSpan(span, start, "MCP", "resources/read", "allow", outcome)
 	r.emitAccess(callCtx, "request completed", accessRecord{
 		traceID: traceID, spanID: spanID, caller: caller,
 		protocol: "MCP", operation: "resources/read", permission: spec.Permission, policyVersion: polVer,
 		tenantID: user.Tenant, userID: user.ID, username: user.Username,
-		decision: "allow", outcome: outcome,
-		httpStatus: http.StatusOK, mcpError: code, durationMS: dur,
+		decision: "allow", outcome: outcome, reason: reason,
+		httpStatus: http.StatusOK, mcpError: mcpErrorCode(err), durationMS: dur,
 	}, err != nil, true)
 	return out, err
 }
@@ -1313,6 +1322,12 @@ func (r *MCPRegistry) HTTPHandler(srv *mcp.Server, path string) http.Handler {
 
 		for _, item := range records {
 			item.rec.httpStatus = cap.status
+			if cap.writeFailed && item.expectsWireResponse && item.rec.outcome == "success" {
+				item.rec.outcome, item.rec.reason = "error", "client_write_error"
+				if req.Context().Err() != nil {
+					item.rec.reason = "canceled"
+				}
+			}
 			r.guard.logAccess(item.ctx, item.msg, item.rec)
 		}
 
