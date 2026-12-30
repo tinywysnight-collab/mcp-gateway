@@ -419,6 +419,18 @@ func TestQuarantineGenerationAndStatefulUpstream(t *testing.T) {
 	if metrics.quarantined["mcp-notes"] != 0 {
 		t.Fatalf("quarantine gauge not cleared: %+v", metrics.quarantined)
 	}
+
+	// Removing a service must clear its previous gauges on the same pass.
+	brokenGet.Store(true)
+	clientFor := func(string, routes.Service) *http.Client { return ts.Client() }
+	c.Refresh(t.Context(), services, clientFor, log)
+	if metrics.quarantined["mcp-notes"] != 1 || !metrics.stateful["stateful"] {
+		t.Fatal("missing pre-removal metrics")
+	}
+	c.Refresh(t.Context(), map[string]routes.Service{}, clientFor, log)
+	if metrics.quarantined["mcp-notes"] != 0 || metrics.stateful["stateful"] {
+		t.Fatal("removed services retained stale discovery metrics")
+	}
 }
 
 func TestMCPPagination503RetentionAndReadTimeExpiration(t *testing.T) {

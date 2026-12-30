@@ -158,6 +158,28 @@ func TestToolGroups(t *testing.T) {
 	if _, ok := g.Tool("orders", "get_order", roles, &telemetry.Access{}); !ok {
 		t.Fatal("unrelated group lost access")
 	}
+	if len(g.DiscoveryChanges()) != 0 {
+		t.Fatal("group-only edit scheduled redundant discovery")
+	}
+	invalid := strings.Replace(updated, "order.business.svc.cluster.local:8443", "missing-port", 1)
+	if err := os.WriteFile(file, []byte(invalid), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.Reload(); err == nil || len(g.DiscoveryChanges()) != 0 {
+		t.Fatal("invalid source was accepted or scheduled discovery")
+	}
+	for _, path := range []string{"/mcp-v2", "/mcp-v3"} {
+		edit := strings.Replace(updated, "mcp: /mcp", "mcp: "+path, 1)
+		if err := os.WriteFile(file, []byte(edit), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := g.Reload(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(g.DiscoveryChanges()) != 1 || g.Services()["order"].MCP != "/mcp-v3" {
+		t.Fatal("consecutive source changes should queue one refresh of the latest snapshot")
+	}
 }
 
 func TestTrustedTargetAndReservedPaths(t *testing.T) {

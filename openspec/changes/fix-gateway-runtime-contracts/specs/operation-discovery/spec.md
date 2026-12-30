@@ -19,7 +19,13 @@ A closed connection, truncated HTTP transfer or timeout during OpenAPI or MCP di
 
 ### Requirement: Refresh discovery when service sources change
 
-The Gateway SHALL schedule discovery as soon as a validated routes reload adds, removes or changes a service source. It MUST NOT use a retired endpoint's catalog for its replacement. Discovery SHALL apply the latest source set without overlapping periodic and change-driven passes. Route-only edits with identical sources MUST NOT trigger extra discovery.
+The Gateway SHALL schedule discovery when a validated reload changes the service set, changes a discovery source or binds a new operation to a target. It MUST NOT use a retired endpoint's catalog for its replacement. Discovery SHALL apply the latest source set without overlapping scheduled and change-driven passes. Group-only edits MUST NOT trigger extra discovery.
+
+#### Scenario: Introduce a new API alongside a working API
+
+- **WHEN** a service adds an operation and the operator adds its route while keeping existing routes and service addresses unchanged
+- **THEN** the existing authorized operations remain available during discovery
+- **AND** the new operation becomes available after validation without waiting for the next periodic poll
 
 #### Scenario: Switch to a healthy replacement
 

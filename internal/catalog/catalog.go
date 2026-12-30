@@ -453,6 +453,12 @@ func (c *Catalog) discoverPass(ctx context.Context, services map[string]routes.S
 			}
 		}
 	}
+	for name := range c.sources {
+		if _, active := services[name]; !active {
+			quarantineCount[name] = 0
+			statefulReport[name] = false
+		}
+	}
 	c.services = next
 	c.sources = maps.Clone(services)
 	c.updated = nextUpdated
@@ -506,8 +512,10 @@ func (c *Catalog) watch(ctx context.Context, g *routes.Gateway, clientFor Client
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			c.discoverPass(ctx, g.Services(), clientFor, closeClient, log, false)
+		case <-g.DiscoveryChanges():
 		}
+		// Keep scheduled and reload-driven discovery serialized.
+		c.discoverPass(ctx, g.Services(), clientFor, closeClient, log, false)
 	}
 }
 

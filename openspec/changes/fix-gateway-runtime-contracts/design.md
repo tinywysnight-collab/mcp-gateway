@@ -13,7 +13,7 @@ Preserve one operation per authorized request, use the existing discovery loop a
 1. **#3** Suppress positive lifetimes at the shared client's cache decision. Restore the original lifetime from request-local state before responding. A session per user would multiply connections and retain credentials longer.
 2. **#4** Read OpenAPI within its existing 8 MiB limit before parsing. Capture transport failures below the MCP decoder. Keep the original timestamp, endpoint equality check and policy enforcement. Treating every parse error as transient would keep invalid catalogs active.
 3. **#5** Disable automatic input handling on the upstream client. Forward only input capabilities, state and answers. Reject unsupported continuations before the legacy SDK can replay the handler. Passing arbitrary client metadata upstream would overwrite the Gateway's own protocol identity.
-4. **#6** Signal the existing catalog watcher after a validated service map changes. Coalesce signals while discovery is busy and read the latest snapshot. Parallel refreshes could publish stale results last. Clear the two gauges for retired services.
+4. **#6** Signal the existing catalog watcher when a validated service map changes or an operation gains a new destination. Keep serving validated existing operations while discovery runs. Coalesce signals and read the latest snapshot. Parallel refreshes could publish stale results last. Clear the two gauges for retired services.
 5. **#7** Set the business listener's write limit to the 300-second forwarding ceiling plus ten seconds of margin. Keep the separate health listener unchanged. This avoids a new public configuration option and keeps the two-file package independent.
 
 ## Risks / Trade-offs

@@ -65,6 +65,7 @@ type Gateway struct {
 	mu          sync.Mutex
 	nextGen     uint64
 	current     atomic.Pointer[table]
+	changes     chan struct{}
 }
 
 func New(file string, permissions *policy.Store) (*Gateway, error) {
@@ -90,7 +91,7 @@ func NewWithTargets(file string, permissions *policy.Store, targets map[string]T
 	if permissions == nil {
 		return nil, errors.New("permissions required")
 	}
-	g := &Gateway{file: file, permissions: permissions, targets: maps.Clone(targets)}
+	g := &Gateway{file: file, permissions: permissions, targets: maps.Clone(targets), changes: make(chan struct{}, 1)}
 	if _, err := g.Reload(); err != nil {
 		return nil, err
 	}
@@ -134,7 +135,8 @@ func (g *Gateway) Reload() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if prev := g.current.Load(); prev != nil && bytes.Equal(prev.raw, b) {
+	prev := g.current.Load()
+	if prev != nil && bytes.Equal(prev.raw, b) {
 		return false, nil
 	}
 	var doc struct {
@@ -293,7 +295,26 @@ func (g *Gateway) Reload() (bool, error) {
 	g.nextGen++
 	t.gen = g.nextGen
 	g.current.Store(t)
+	if prev != nil && (!maps.Equal(prev.services, t.services) ||
+		addedDestination(prev.http, t.http) || addedDestination(prev.tools, t.tools)) {
+		// Discovery reads the latest snapshot. One queued wakeup covers a
+		// burst of changes without blocking route publication on network I/O.
+		select {
+		case g.changes <- struct{}{}:
+		default:
+		}
+	}
 	return true, nil
+}
+
+// A service can publish a new operation at the same address between polls.
+func addedDestination(previous, current map[string]Route) bool {
+	for op, route := range current {
+		if previous[op].Service != route.Service {
+			return true
+		}
+	}
+	return false
 }
 
 func (g *Gateway) Watch(ctx context.Context, log *slog.Logger) {
@@ -491,6 +512,9 @@ func (v View) check(route Route, a *telemetry.Access) (Route, bool) {
 
 // Services returns configured destinations, including services without a public route.
 func (g *Gateway) Services() map[string]Service { return maps.Clone(g.current.Load().services) }
+
+// DiscoveryChanges wakes the catalog watcher after a source or binding change.
+func (g *Gateway) DiscoveryChanges() <-chan struct{} { return g.changes }
 
 // HasServiceAddress reports whether name is currently routed to address.
 func (g *Gateway) HasServiceAddress(name, address string) bool {

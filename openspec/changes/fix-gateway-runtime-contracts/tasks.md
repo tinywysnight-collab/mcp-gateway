@@ -14,7 +14,7 @@
 
 ## 4. Refresh changed services
 
-- [ ] 4.1 Fix #6 and test a live route file switch with a one-minute poll, removal of stale gauges and no discovery wakeup on unchanged or invalid sources.
+- [x] 4.1 Fix #6 and test an additive rollout with continuous access to old APIs, a live address switch with a one-minute poll, removal of stale gauges and no discovery wakeup on group-only or invalid edits.
 
 ## 5. Align service deadlines
 

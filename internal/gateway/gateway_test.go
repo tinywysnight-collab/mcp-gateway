@@ -1219,6 +1219,97 @@ func TestMCPLegacyClientDoesNotReplayStateOnlyResult(t *testing.T) {
 	}
 }
 
+func TestRouteAdditionKeepsExistingAPIsAvailable(t *testing.T) {
+	f := setup(t, "local")
+	f.g.cfg.DiscoveryInterval = time.Minute
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	f.g.Watch(ctx)
+	token := f.token(t)
+	session := testkit.Session(t, f.c, f.url+"/mcp/orders", token, "")
+	const newTool = "list_orders_v2"
+	f.upstream.server.AddTool(&mcp.Tool{
+		Name: newTool, Description: "Order list v2", InputSchema: map[string]any{"type": "object"},
+		Meta: mcp.Meta{catalog.MetaKey: "order.read", catalog.RetryKey: retry.Policy{}},
+	}, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if _, err := auth.VerifyInternal(f.upstream.keys, auth.Bearer(req.Extra.Header), "order.read"); err != nil {
+			return nil, err
+		}
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "v2"}}}, nil
+	})
+	if slices.Contains(testkit.Tools(t, session), newTool) {
+		t.Fatal("unconfigured tool was visible")
+	}
+
+	// Add a route without changing a Service name, port, or existing route.
+	file := filepath.Join(f.dir, "gateway/routes.yaml")
+	doc := string(testkit.Read(t, file))
+	doc = strings.Replace(doc, "toolGroups:", "  - {tool: list_orders_v2, target: order, permission: order.read}\ntoolGroups:", 1)
+	doc = strings.Replace(doc, "orders: [get_order, list_orders]", "orders: [get_order, list_orders, list_orders_v2]", 1)
+	testkit.Write(t, file, []byte(doc))
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(25 * time.Millisecond) {
+		testkit.Request(t, f.c, http.MethodGet, f.url+"/orders/42", token, nil, http.StatusOK)
+		names := testkit.Tools(t, session)
+		if !slices.Contains(names, "get_order") || !slices.Contains(names, "list_orders") {
+			t.Fatal("an existing tool disappeared during rollout")
+		}
+		if slices.Contains(names, newTool) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("new tool did not become available before the scheduled poll")
+		}
+	}
+	res, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: newTool})
+	testkit.Check(t, err)
+	if res.IsError || len(res.Content) != 1 || res.Content[0].(*mcp.TextContent).Text != "v2" {
+		t.Fatal("new tool did not reach the service")
+	}
+}
+
+func TestRouteAddressReloadRefreshesCatalogBeforeNextPoll(t *testing.T) {
+	f := setup(t, "local")
+	f.g.cfg.DiscoveryInterval = time.Minute
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	f.g.Watch(ctx)
+	token := f.token(t)
+
+	next := &fakeOrder{keys: f.upstream.keys}
+	server := httptest.NewUnstartedServer(next.handler(t))
+	cfg, err := config.ServiceArgs("mcp-notes", []string{"--config=" + filepath.Join(f.dir, "mcp-notes/mcp-notes.yaml")})
+	testkit.Check(t, err)
+	id, err := cfg.Identity()
+	testkit.Check(t, err)
+	server.TLS = id.ServerTLS(func(*x509.Certificate) bool { return true })
+	server.StartTLS()
+	defer server.Close()
+
+	addr := server.Listener.Addr().String()
+	testkit.Write(t, filepath.Join(f.dir, "gateway/routes.yaml"), []byte(testOrderRoutes(addr)))
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		svc := f.g.routes.Services()["order"]
+		if svc.Address == addr {
+			if _, ok := f.g.directory.Lookup("order", svc, "MCP list_orders"); ok {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("catalog did not follow address reload before the next poll (routes updated=%v)", svc.Address == addr)
+		}
+	}
+	headers, _ := testkit.Request(t, f.c, "GET", f.url+"/orders/42", token, nil, http.StatusOK)
+	if id := headers.Get("X-Trace-Id"); id == "" || !strings.Contains(f.out.Text(), `"trace_id":"`+id+`"`) {
+		t.Fatal("replacement endpoint response did not match a Gateway access log")
+	}
+	session := testkit.Session(t, f.c, f.url+"/mcp/orders", token, "")
+	result, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "list_orders"})
+	testkit.Check(t, err)
+	if result.IsError || next.rest.Load() != 1 || next.calls.Load() != 1 {
+		t.Fatalf("new endpoint got REST=%d MCP=%d calls", next.rest.Load(), next.calls.Load())
+	}
+}
+
 func TestMCPResourcePerResourcePermissionAndCacheIsolation(t *testing.T) {
 	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
 	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "")
