@@ -187,8 +187,8 @@ services:
   <p data-lang="zh">需要分开管的工具应拆权限。比如只有一个应用能导出笔记，就单独定义 <code>note.export</code>。改一个角色会影响引用它的所有服务调用方、员工组和应用。即使权限文件没改，新增路由也可能扩大现有用户的访问范围。</p>
 
   <h2 id="approval"><span data-lang="en">Review a service before publication</span><span data-lang="zh">发布前逐个审核服务</span></h2>
-  <p data-lang="en">Run the read-only command from the repository root with access to the Gateway settings and mutual TLS credentials. It needs catalog access. Omit <code>--service</code> to review every configured target. Use <code>--auth-mode=local</code> only in local development with <code>MCP_GATEWAY_LOCAL_AUTH=development</code>.</p>
-  <p data-lang="zh">在仓库根目录运行只读命令，需要可读的 Gateway 设置、双向 TLS 证书及目录访问权限。省略 <code>--service</code> 可查看全部配置目标。仅本地开发使用 <code>--auth-mode=local</code>，并先设置 <code>MCP_GATEWAY_LOCAL_AUTH=development</code>。</p>
+  <p data-lang="en">Run the read-only command from the repository root with access to the Gateway settings and mutual TLS credentials. It needs catalog access. Omit <code>--service</code> to review all targets together and detect conflicts between services. The command returns no digest if any selected route is invalid. Use <code>--auth-mode=local</code> only in local development with <code>MCP_GATEWAY_LOCAL_AUTH=development</code>.</p>
+  <p data-lang="zh">在仓库根目录运行只读命令，需要可读的 Gateway 设置、双向 TLS 证书及目录访问权限。省略 <code>--service</code> 可一起检查全部目标，发现服务之间的路由和工具冲突。所选路由有误时命令不会输出摘要。仅本地开发使用 <code>--auth-mode=local</code>，并先设置 <code>MCP_GATEWAY_LOCAL_AUTH=development</code>。</p>
 <pre><code>go run ./cmd/review-metadata --auth-mode=entra --config=gateway.yaml --service=mcp-notes</code></pre>
   <ol>
     <li><span data-lang="en">Compare the printed operations, permissions, retry rules, caller modes, resource parameters, groups, schemas and instructions with the intended release. The SHA-256 digest binds the service name and normalized contract. Review private entries too. Never copy the digest automatically.</span><span data-lang="zh">对照发布计划审查操作、权限、重试、调用模式、资源参数、工具组、参数结构和指令。SHA-256 摘要绑定服务名和规范化的契约，内部方法也要核对。不要自动填入摘要。</span></li>

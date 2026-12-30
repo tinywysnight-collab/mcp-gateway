@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"example.com/mcp-gateway/internal/routes"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -73,5 +74,38 @@ func TestRejectInvalidPublication(t *testing.T) {
 		if _, err := toolPublication(&mcp.Tool{Meta: meta}); err == nil {
 			t.Errorf("accepted %v", meta)
 		}
+	}
+}
+
+func TestRejectUnpublishableToolCandidates(t *testing.T) {
+	services := map[string]routes.Service{
+		"internal": {Address: "orders:8443", MCP: "/mcp"},
+		"other":    {Address: "another:8443", MCP: "/mcp"},
+		"public":   {Address: "renderer:8443", MCP: "/mcp", Anonymous: true},
+	}
+	settings := map[string]routes.ToolGroupSettings{"public": {Auth: "none"}}
+	tool := func(group, resource string) ServiceCatalog {
+		return ServiceCatalog{Operations: Operations{
+			"MCP list": {ID: "list", Permission: "order.read", Tool: &mcp.Tool{Name: "list"},
+				Publication: Publication{Expose: true, Groups: []string{group}, ResourceParam: resource, Modes: []string{"user"}}},
+		}}
+	}
+	private := tool("orders", "")
+	public := tool("public", "")
+	for name, selected := range map[string]map[string]ServiceCatalog{
+		"duplicate name across services":  {"internal": private, "other": private},
+		"private tool in anonymous group": {"internal": public},
+		"public tool in required group":   {"public": private},
+		"public tool with resource":       {"public": tool("public", "id")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if candidates, err := ReviewCandidates(services, selected, settings); err == nil || len(candidates) != 0 {
+				t.Fatalf("returned invalid candidates: %v", candidates)
+			}
+		})
+	}
+	valid, err := ReviewCandidates(services, map[string]ServiceCatalog{"public": public}, settings)
+	if err != nil || len(valid) != 1 || services["public"].ApprovedDigest != "" {
+		t.Fatalf("invalid read-only review: %v", err)
 	}
 }

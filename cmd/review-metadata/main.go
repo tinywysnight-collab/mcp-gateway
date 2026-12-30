@@ -57,7 +57,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return errors.New("invalid Gateway mTLS credentials")
 	}
-	reviews := make([]catalog.Review, 0, len(names))
+	selected := make(map[string]catalog.ServiceCatalog, len(names))
 	for _, name := range names {
 		svc := subjects[name]
 		client := &http.Client{
@@ -71,11 +71,11 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		if err != nil || len(q) != 0 {
 			return fmt.Errorf("target %s: discovery failed or metadata incomplete, no approval generated", name)
 		}
-		review, err := catalog.ReviewService(name, sc)
-		if err != nil {
-			return fmt.Errorf("target %s: invalid contract", name)
-		}
-		reviews = append(reviews, review)
+		selected[name] = sc
+	}
+	reviews, err := catalog.ReviewCandidates(subjects, selected, cfg.ToolGroupSettings)
+	if err != nil {
+		return fmt.Errorf("invalid publication, no approval generated: %w", err)
 	}
 	encoder := json.NewEncoder(out)
 	encoder.SetIndent("", "  ")

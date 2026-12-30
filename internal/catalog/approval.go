@@ -159,3 +159,27 @@ func ReviewService(name string, sc ServiceCatalog) (Review, error) {
 	hash := sha256.Sum256(data)
 	return Review{Contract: c, ApprovedDigest: "sha256:" + hex.EncodeToString(hash[:])}, nil
 }
+
+// ReviewCandidates validates the selected services together, including route
+// collisions. Candidate digests exist only in this private copy of the targets.
+func ReviewCandidates(services map[string]routes.Service, selected map[string]ServiceCatalog, settings map[string]routes.ToolGroupSettings) ([]Review, error) {
+	candidates := make(map[string]routes.Service, len(selected))
+	reviews := make([]Review, 0, len(selected))
+	for _, name := range slices.Sorted(maps.Keys(selected)) {
+		svc, ok := services[name]
+		if !ok {
+			return nil, errors.New("unknown review target")
+		}
+		review, err := ReviewService(name, selected[name])
+		if err != nil {
+			return nil, errors.New("invalid contract for " + name)
+		}
+		svc.ApprovedDigest = review.ApprovedDigest
+		candidates[name] = svc
+		reviews = append(reviews, review)
+	}
+	if err := routes.ValidateCandidates(candidates, bindings(selected), settings); err != nil {
+		return nil, err
+	}
+	return reviews, nil
+}

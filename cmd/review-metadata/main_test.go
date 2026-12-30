@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"example.com/mcp-gateway/internal/catalog"
@@ -21,11 +22,13 @@ func TestReviewReadOnly(t *testing.T) {
 	creds := testkit.NewTLS(t, dir, "orders", "gateway")
 	tls, err := mtls.New(mtls.Files{Certificate: creds.Cert, PrivateKey: creds.Key, TrustBundle: creds.CA}, creds.DNS)
 	testkit.Check(t, err)
+	var route atomic.Value
+	route.Store("/orders")
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" || r.URL.Path != "/openapi.json" || r.Header.Get("Authorization") != "" {
 			t.Errorf("unexpected request to %s", r.URL.Path)
 		}
-		fmt.Fprint(w, `{"openapi":"3.1.0","paths":{"/orders":{"get":{"operationId":"list","x-permission":"order.read","x-gateway-expose":true,"x-retry":{"allowed":false,"maxRetries":0}}}}}`)
+		fmt.Fprintf(w, `{"openapi":"3.1.0","paths":{%q:{"get":{"operationId":"list","x-permission":"order.read","x-gateway-expose":true,"x-retry":{"allowed":false,"maxRetries":0}}}}}`, route.Load())
 	}))
 	server.TLS = tls.ServerTLS(func(cert *x509.Certificate) bool { return cert.VerifyHostname("gateway.test") == nil })
 	server.StartTLS()
@@ -52,6 +55,23 @@ entra: {tenant: tenant, application: api, scope: gateway.access}
 	if !bytes.Equal(cfg, testkit.Read(t, file)) {
 		t.Fatal("review edited settings")
 	}
+	for _, path := range []string{"/healthz", "/openapi.json", "/orders/{id}/lines/{lineID}"} {
+		route.Store(path)
+		out.Reset()
+		if run(t.Context(), args, &out) == nil || out.Len() != 0 {
+			t.Fatalf("candidate returned for invalid route %s", path)
+		}
+	}
+	route.Store("/orders")
+	// Two complete, individually valid contracts cannot own the same GET path.
+	secondService := fmt.Sprintf("  another: {protocols: [rest], serverName: orders.test, address: %s}\n", server.Listener.Addr())
+	testkit.Write(t, file, bytes.Replace(cfg, []byte("targets:\n"), []byte("targets:\n"+secondService), 1))
+	out.Reset()
+	if run(t.Context(), args[:2], &out) == nil || out.Len() != 0 {
+		t.Fatal("conflicting services returned a candidate")
+	}
+	out.Reset()
+	testkit.Check(t, run(t.Context(), args, &out))
 	for _, bad := range []string{"--service=other", "--auth-mode=invalid"} {
 		out.Reset()
 		if run(t.Context(), append(args, bad), &out) == nil || out.Len() != 0 {

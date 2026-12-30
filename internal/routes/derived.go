@@ -31,6 +31,14 @@ func NewDerived(permissions *policy.Store, targets map[string]Target, services m
 	return g, nil
 }
 
+// ValidateCandidates applies the publication rules to the selected review
+// packet. It does not install a route table or change a running Gateway.
+func ValidateCandidates(services map[string]Service, bindings map[string][]Binding, settings map[string]ToolGroupSettings) error {
+	g := Gateway{groupSettings: settings}
+	_, err := g.derivedTable(services, bindings, slices.Sorted(maps.Keys(bindings)))
+	return err
+}
+
 func (g *Gateway) derivedTable(services map[string]Service, bindings map[string][]Binding, names []string) (*table, error) {
 	doc := document{Services: services, Groups: map[string][]string{}, GroupSettings: map[string]ToolGroupSettings{}}
 	for _, name := range names {
