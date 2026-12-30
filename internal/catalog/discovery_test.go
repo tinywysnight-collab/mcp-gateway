@@ -102,6 +102,61 @@ func TestStartupDiscovery(t *testing.T) {
 	}
 }
 
+func TestOpenAPIRefreshInterruptedTransfer(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		retain       bool
+	}{
+		{"closed before headers", "network", true},
+		{"short response", "network", true},
+		{"body timeout", "timeout", true},
+		{"invalid document", "catalog_read", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if requests.Add(1) == 1 {
+					fmt.Fprint(w, orderDoc)
+					return
+				}
+				switch tc.name {
+				case "closed before headers":
+					panic(http.ErrAbortHandler)
+				case "short response":
+					w.Header().Set("Content-Length", fmt.Sprint(len(orderDoc)))
+				}
+				fmt.Fprint(w, orderDoc[:len(orderDoc)/2])
+				if tc.name == "body timeout" {
+					w.(http.Flusher).Flush()
+					<-r.Context().Done()
+				}
+			}))
+			defer srv.Close()
+			svc := routes.Service{Address: strings.TrimPrefix(srv.URL, "https://"), OpenAPI: "/openapi.json"}
+			services := map[string]routes.Service{"orders": svc}
+			client := &http.Client{Transport: srv.Client().Transport, Timeout: 500 * time.Millisecond}
+			clientFor := func(string, routes.Service) *http.Client { return client }
+			now := time.Now()
+			c := Catalog{now: func() time.Time { return now }, maxStale: time.Minute}
+			var events bytes.Buffer
+			log := slog.New(slog.NewJSONHandler(&events, nil))
+			c.Refresh(t.Context(), services, clientFor, log)
+			if len(c.ForService("orders")) == 0 {
+				t.Fatal("initial catalog missing")
+			}
+			now = now.Add(30 * time.Second)
+			c.Refresh(t.Context(), services, clientFor, log)
+			if (len(c.ForService("orders")) > 0) != tc.retain || !strings.Contains(events.String(), `"reason":"`+tc.reason+`"`) {
+				t.Fatalf("want retained=%t reason=%s, got %s", tc.retain, tc.reason, events.String())
+			}
+			now = now.Add(31 * time.Second)
+			if len(c.ForService("orders")) != 0 {
+				t.Fatal("interrupted response extended the last successful refresh time")
+			}
+		})
+	}
+}
+
 func TestDiscoveryFailures(t *testing.T) {
 	for _, tc := range []struct {
 		err     error
@@ -389,13 +444,24 @@ func TestMCPPagination503RetentionAndReadTimeExpiration(t *testing.T) {
 		JSONResponse: true,
 	})
 
-	var failPageStatus atomic.Int32 // 0 = healthy, 503 = fail page 2, 403 = forbidden page 2
+	var failPageStatus atomic.Int32 // 0 = healthy, 200 = interrupted body, 503/403 = error on page 2
+	var stallBody atomic.Bool
 	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if code := int(failPageStatus.Load()); code != 0 {
 			var buf bytes.Buffer
 			_, _ = buf.ReadFrom(r.Body)
 			r.Body = nopReadCloser{bytes.NewReader(buf.Bytes())}
 			if strings.Contains(buf.String(), `"cursor"`) {
+				if code == http.StatusOK {
+					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set("Content-Length", "128")
+					fmt.Fprint(w, `{"jsonrpc":"2.0",`)
+					if stallBody.Load() {
+						w.(http.Flusher).Flush()
+						<-r.Context().Done()
+					}
+					return
+				}
 				http.Error(w, "page error", code)
 				return
 			}
@@ -415,7 +481,7 @@ func TestMCPPagination503RetentionAndReadTimeExpiration(t *testing.T) {
 	}
 	clientFor := func(name string, _ routes.Service) *http.Client {
 		if name == "paged" {
-			return ts.Client()
+			return &http.Client{Transport: ts.Client().Transport, Timeout: 500 * time.Millisecond}
 		}
 		return healthySrv.Client()
 	}
@@ -442,8 +508,20 @@ func TestMCPPagination503RetentionAndReadTimeExpiration(t *testing.T) {
 	c.Refresh(t.Context(), services, clientFor, log)
 	genHealthy := c.Generation()
 
+	// An interrupted page must not replace a complete multi-page catalog.
+	failPageStatus.Store(http.StatusOK)
+	for _, reason := range []string{"network", "timeout"} {
+		now = now.Add(15 * time.Second)
+		stallBody.Store(reason == "timeout")
+		c.Refresh(t.Context(), services, clientFor, log)
+		if _, ok := c.Lookup("paged", services["paged"], "MCP tool_b"); !ok || c.Generation() != genHealthy ||
+			!strings.Contains(events.String(), `"reason":"`+reason+`","retained":true`) {
+			t.Fatalf("interrupted MCP pagination (%s) changed the catalog: %s", reason, events.String())
+		}
+	}
+
 	// 2) At t0 + 60s, page 2 of MCP tools/list returns HTTP 503 -> transient, MUST retain previous catalog.
-	now = now.Add(60 * time.Second)
+	now = now.Add(30 * time.Second)
 	failPageStatus.Store(http.StatusServiceUnavailable)
 	c.Refresh(t.Context(), services, clientFor, log)
 	if _, ok := c.Lookup("paged", services["paged"], "MCP tool_b"); !ok {

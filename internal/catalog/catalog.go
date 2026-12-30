@@ -13,6 +13,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -198,12 +199,16 @@ func discoveryFailure(err error) (reason string, transient bool) {
 	var status OpenAPIStatus
 	var dns *net.DNSError
 	var op *net.OpError
+	var request *url.Error
 	switch {
 	case errors.As(err, &status):
 		return fmt.Sprintf("http_%d", status), status == 502 || status == 503 || status == 504
 	case errors.As(err, &dns):
 		return "dns", true
-	case errors.As(err, &op):
+	case errors.As(err, &op), errors.Is(err, io.ErrUnexpectedEOF):
+		return "network", true
+	case errors.As(err, &request) && errors.Is(request.Err, io.EOF):
+		// The peer closed before sending HTTP response headers.
 		return "network", true
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout", true

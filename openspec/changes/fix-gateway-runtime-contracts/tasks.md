@@ -6,7 +6,7 @@
 
 ## 2. Preserve validated discovery state
 
-- [ ] 2.1 Fix #4 and test interrupted OpenAPI and paged MCP transfers, original stale expiry, complete invalid documents and HTTP 403 eviction.
+- [x] 2.1 Fix #4 and test interrupted OpenAPI and paged MCP transfers, original stale expiry, complete invalid documents and HTTP 403 eviction.
 
 ## 3. Support client continuations
 

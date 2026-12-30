@@ -3,6 +3,7 @@
 package catalog
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"example.com/mcp-gateway/internal/retry"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -292,8 +294,30 @@ func ReadServiceRuntime(ctx context.Context, c *http.Client, s Endpoint, anonymo
 }
 
 type mcpDiscoveryStatusTransport struct {
-	next       http.RoundTripper
-	lastStatus atomic.Int32
+	next    http.RoundTripper
+	failure atomic.Pointer[error]
+}
+
+// The SDK converts JSON response read errors to text. Preserve the transport
+// cause so an interrupted page is distinct from a malformed, complete page.
+type mcpDiscoveryBody struct {
+	io.ReadCloser
+	transport *mcpDiscoveryStatusTransport
+	deadline  time.Time
+}
+
+func (b *mcpDiscoveryBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && err != io.EOF {
+		cause := err
+		// net/http may report a plain request-canceled error here before
+		// http.Client wraps the body read as a timeout.
+		if !b.deadline.IsZero() && !time.Now().Before(b.deadline) {
+			cause = context.DeadlineExceeded
+		}
+		b.transport.failure.Store(&cause)
+	}
+	return n, err
 }
 
 func (t *mcpDiscoveryStatusTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -302,11 +326,14 @@ func (t *mcpDiscoveryStatusTransport) RoundTrip(req *http.Request) (*http.Respon
 		base = http.DefaultTransport
 	}
 	res, err := base.RoundTrip(req)
+	t.failure.Store(nil)
 	if res != nil {
-		if res.StatusCode >= 200 && res.StatusCode < 300 {
-			t.lastStatus.Store(0)
-		} else {
-			t.lastStatus.Store(int32(res.StatusCode))
+		if res.StatusCode >= 400 {
+			var cause error = OpenAPIStatus(res.StatusCode)
+			t.failure.Store(&cause)
+		} else if res.Body != nil {
+			deadline, _ := req.Context().Deadline()
+			res.Body = &mcpDiscoveryBody{ReadCloser: res.Body, transport: t, deadline: deadline}
 		}
 	}
 	return res, err
@@ -316,8 +343,8 @@ func wrapMCPDiscoveryErr(t *mcpDiscoveryStatusTransport, err error) error {
 	if err == nil || t == nil {
 		return err
 	}
-	if code := int(t.lastStatus.Load()); code >= 400 {
-		return OpenAPIStatus(code)
+	if cause := t.failure.Load(); cause != nil {
+		return *cause
 	}
 	return err
 }
@@ -345,7 +372,17 @@ func readService(ctx context.Context, c *http.Client, s Endpoint, anonymous bool
 		if res.StatusCode != http.StatusOK {
 			return ServiceCatalog{}, nil, false, OpenAPIStatus(res.StatusCode)
 		}
-		q, err := readDocument(io.LimitReader(res.Body, 8<<20), ops, warn, quarantineInvalid)
+		// The YAML decoder turns transport errors into parse errors. Finish a
+		// bounded read first so an interrupted refresh keeps its real cause.
+		const maxDocumentSize = 8 << 20
+		body, err := io.ReadAll(io.LimitReader(res.Body, maxDocumentSize+1))
+		if err != nil {
+			return ServiceCatalog{}, nil, false, err
+		}
+		if len(body) > maxDocumentSize {
+			return ServiceCatalog{}, nil, false, errors.New("OpenAPI document exceeds 8 MiB")
+		}
+		q, err := readDocument(bytes.NewReader(body), ops, warn, quarantineInvalid)
 		if err != nil {
 			return ServiceCatalog{}, nil, false, err
 		}
