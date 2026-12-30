@@ -4,6 +4,7 @@ metadata:
   name: gateway
   namespace: business
 spec:
+  replicas: 2
   selector:
     matchLabels:
       app.kubernetes.io/name: gateway

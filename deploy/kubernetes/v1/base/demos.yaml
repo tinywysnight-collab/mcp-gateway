@@ -4,6 +4,7 @@ metadata:
   name: mcp-notes
   namespace: business
 spec:
+  replicas: 2
   selector:
     matchLabels:
       app.kubernetes.io/name: mcp-notes
@@ -84,6 +85,7 @@ metadata:
   name: mcp-projects
   namespace: business
 spec:
+  replicas: 2
   selector:
     matchLabels:
       app.kubernetes.io/name: mcp-projects
@@ -164,6 +166,7 @@ metadata:
   name: rest-profile
   namespace: business
 spec:
+  replicas: 2
   selector:
     matchLabels:
       app.kubernetes.io/name: rest-profile
@@ -244,6 +247,7 @@ metadata:
   name: rest-reports
   namespace: business
 spec:
+  replicas: 2
   selector:
     matchLabels:
       app.kubernetes.io/name: rest-reports

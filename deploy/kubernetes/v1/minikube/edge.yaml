@@ -63,6 +63,7 @@ metadata:
   name: mcp-traefik
   namespace: mcp-edge
 spec:
+  replicas: 2
   selector:
     matchLabels: {app.kubernetes.io/name: mcp-traefik}
   template:

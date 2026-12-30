@@ -48,25 +48,31 @@ workloads:
       pullPolicy: IfNotPresent
   mcpNotes:
     enabled: true
+    replicas: 2
     image:
       repository: 123456789012.dkr.ecr.us-east-1.amazonaws.com/mcp-gateway/mcp-notes
       tag: v1
       pullPolicy: IfNotPresent
   mcpProjects:
     enabled: true
+    replicas: 2
     image:
       repository: 123456789012.dkr.ecr.us-east-1.amazonaws.com/mcp-gateway/mcp-projects
       tag: v1
       pullPolicy: IfNotPresent
   restProfile:
     enabled: true
+    replicas: 2
     image:
       repository: 123456789012.dkr.ecr.us-east-1.amazonaws.com/mcp-gateway/rest-profile
       tag: v1
       pullPolicy: IfNotPresent
   restReports:
     enabled: true
+    replicas: 2
     image:
       repository: 123456789012.dkr.ecr.us-east-1.amazonaws.com/mcp-gateway/rest-reports
       tag: v1
       pullPolicy: IfNotPresent
+  a2ui:
+    replicas: 2
