@@ -27,6 +27,10 @@ routes:
     resourceParam: projectID
     target: mcp-projects
     permission: project.read
+  - tool: get_project_metrics
+    resourceParam: projectID
+    target: mcp-projects
+    permission: project.read
   - method: GET
     path: /profile
     target: rest-profile
@@ -42,5 +46,5 @@ routes:
     permission: report.read
 toolGroups:
   notes: [get_note, list_notes]
-  projects: [get_project, list_projects]
-  workspace: [get_note, list_notes, get_project, list_projects]
+  projects: [get_project, get_project_metrics, list_projects]
+  workspace: [get_note, list_notes, get_project, get_project_metrics, list_projects]

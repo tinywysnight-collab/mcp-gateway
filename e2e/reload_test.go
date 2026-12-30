@@ -16,14 +16,14 @@ func (s *stack) outage(t *testing.T, notes, workspace *mcp.ClientSession) {
 	gw := s.apps["gateway"]
 	gw.waitFor(t, `"event":"catalog_unavailable"`)
 	waitFor(t, "loss of mcp-notes metadata", func() bool { return len(testkit.Tools(t, notes)) == 0 })
-	expectTools(t, workspace, "get_project", "list_projects")
+	expectTools(t, workspace, "get_project", "get_project_metrics", "list_projects")
 	call(t, notes, "get_note", "noteID", "N-101", "hidden")
 	call(t, workspace, "get_project", "projectID", "PRJ-01", "success")
 	s.get(t, s.alex, "/profile", 200)
 
 	s.start(t, "mcp-notes")
 	waitFor(t, "mcp-notes recovery", func() bool { return len(testkit.Tools(t, notes)) == 2 })
-	expectTools(t, workspace, "get_note", "get_project", "list_notes", "list_projects")
+	expectTools(t, workspace, "get_note", "get_project", "get_project_metrics", "list_notes", "list_projects")
 }
 
 func (p *process) update(t *testing.T, name, version string, body []byte) {
@@ -50,7 +50,7 @@ func (s *stack) reloadLocal(t *testing.T, notes, workspace *mcp.ClientSession) {
 	routes := testkit.Read(t, filepath.Join(gw.dir, "routes.yaml"))
 	changed := replace(t, routes, "workspace:\n        - get_note\n", "workspace:\n")
 	gw.update(t, "routes", "group-removed", changed)
-	expectTools(t, workspace, "get_project", "list_notes", "list_projects")
+	expectTools(t, workspace, "get_project", "get_project_metrics", "list_notes", "list_projects")
 	n := notesApp.businessCount(t)
 	call(t, workspace, "get_note", "noteID", "N-101", "hidden")
 	if notesApp.businessCount(t) != n {
@@ -72,7 +72,7 @@ func (s *stack) reloadLocal(t *testing.T, notes, workspace *mcp.ClientSession) {
 	users := testkit.Read(t, filepath.Join(gw.dir, "users.yaml"))
 	gw.update(t, "users", "role-removed", replace(t, users, "            - NotesReader\n", ""))
 	expectTools(t, notes)
-	expectTools(t, workspace, "get_project", "list_projects")
+	expectTools(t, workspace, "get_project", "get_project_metrics", "list_projects")
 	// Restoring a valid caller policy must not re-grant a revoked user role.
 	notesApp.update(t, "permissions", "caller-restored", rules)
 	n = notesApp.businessCount(t)

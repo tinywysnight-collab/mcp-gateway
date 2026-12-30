@@ -350,9 +350,44 @@ func TestAuthorizationAndOwnership(t *testing.T) {
 		t.Fatalf("foreign project leaked: res=%+v err=%v", res, err)
 	}
 
+	res, err = sess.CallTool(t.Context(), &mcp.CallToolParams{Name: "get_project_metrics", Arguments: map[string]any{"projectID": "PRJ-02"}})
+	if err != nil || res.IsError || len(res.Content) != 1 {
+		t.Fatalf("get_project_metrics failed: res=%+v err=%v", res, err)
+	}
+	var gotMetrics projectMetrics
+	if err := json.Unmarshal([]byte(res.Content[0].(*mcp.TextContent).Text), &gotMetrics); err != nil {
+		t.Fatal(err)
+	}
+	if gotMetrics.ProjectID != "PRJ-02" || gotMetrics.OwnerUsername != "sam" || gotMetrics.Period != "6m" ||
+		len(gotMetrics.MonthlyTrend.Labels) != 6 || len(gotMetrics.MonthlyTrend.Series) != 3 ||
+		len(gotMetrics.BudgetComparison.Categories) != 5 || len(gotMetrics.BudgetComparison.Series) != 2 ||
+		len(gotMetrics.TaskDistribution.Items) != 4 {
+		t.Fatalf("unexpected project metrics: %+v", gotMetrics)
+	}
+
+	res, err = sess.CallTool(t.Context(), &mcp.CallToolParams{Name: "get_project_metrics", Arguments: map[string]any{"projectID": "PRJ-02", "period": "quarter"}})
+	if err != nil || res.IsError || len(res.Content) != 1 {
+		t.Fatalf("get_project_metrics quarter failed: res=%+v err=%v", res, err)
+	}
+	var quarterMetrics projectMetrics
+	if err := json.Unmarshal([]byte(res.Content[0].(*mcp.TextContent).Text), &quarterMetrics); err != nil {
+		t.Fatal(err)
+	}
+	if quarterMetrics.Period != "quarter" || len(quarterMetrics.MonthlyTrend.Labels) != 3 || len(quarterMetrics.MonthlyTrend.Series[0].Values) != 3 {
+		t.Fatalf("unexpected quarter metrics: %+v", quarterMetrics)
+	}
+
+	res, err = sess.CallTool(t.Context(), &mcp.CallToolParams{Name: "get_project_metrics", Arguments: map[string]any{"projectID": "PRJ-01"}})
+	if err != nil || !res.IsError || strings.Contains(res.Content[0].(*mcp.TextContent).Text, "Gateway Platform") {
+		t.Fatalf("foreign project metrics leaked: res=%+v err=%v", res, err)
+	}
+
 	badSess := connectMCP(t, gw, url+"/mcp", sign("local", "u-23", "sam", []string{"note.read"}))
 	if _, err := badSess.CallTool(t.Context(), &mcp.CallToolParams{Name: "get_project", Arguments: map[string]any{"projectID": "PRJ-02"}}); err == nil {
 		t.Fatal("token without project.read was accepted")
+	}
+	if _, err := badSess.CallTool(t.Context(), &mcp.CallToolParams{Name: "get_project_metrics", Arguments: map[string]any{"projectID": "PRJ-02"}}); err == nil {
+		t.Fatal("token without project.read was accepted for get_project_metrics")
 	}
 }
 

@@ -55,6 +55,158 @@ type project struct {
 	OwnerUsername string `json:"ownerUsername,omitempty"`
 }
 
+type chartSeries struct {
+	Name   string    `json:"name"`
+	Values []float64 `json:"values"`
+}
+
+type timeSeriesChart struct {
+	Title  string        `json:"title"`
+	Unit   string        `json:"unit"`
+	Labels []string      `json:"labels"`
+	Series []chartSeries `json:"series"`
+}
+
+type categoryComparisonChart struct {
+	Title      string        `json:"title"`
+	Unit       string        `json:"unit"`
+	Categories []string      `json:"categories"`
+	Series     []chartSeries `json:"series"`
+}
+
+type distributionSlice struct {
+	Label      string  `json:"label"`
+	Value      float64 `json:"value"`
+	Percentage float64 `json:"percentage"`
+}
+
+type distributionChart struct {
+	Title string              `json:"title"`
+	Unit  string              `json:"unit"`
+	Total float64             `json:"total"`
+	Items []distributionSlice `json:"items"`
+}
+
+type metricsSummary struct {
+	TotalRequestsK float64 `json:"totalRequestsK"`
+	AvgLatencyMs   float64 `json:"avgLatencyMs"`
+	ErrorRatePct   float64 `json:"errorRatePct"`
+	BudgetUsedPct  float64 `json:"budgetUsedPct"`
+	TasksCompleted int     `json:"tasksCompleted"`
+}
+
+type projectMetrics struct {
+	ProjectID        string                  `json:"projectID"`
+	ProjectName      string                  `json:"projectName"`
+	OwnerUsername    string                  `json:"ownerUsername,omitempty"`
+	Period           string                  `json:"period"`
+	Summary          metricsSummary          `json:"summary"`
+	MonthlyTrend     timeSeriesChart         `json:"monthlyTrend"`
+	BudgetComparison categoryComparisonChart `json:"budgetComparison"`
+	TaskDistribution distributionChart       `json:"taskDistribution"`
+}
+
+func metricsForProject(rec project, period string) projectMetrics {
+	allLabels := []string{"2026-07", "2026-08", "2026-09", "2026-10", "2026-11", "2026-12"}
+	var m projectMetrics
+	if rec.ProjectID == "PRJ-02" {
+		m = projectMetrics{
+			ProjectID:     rec.ProjectID,
+			ProjectName:   rec.Name,
+			OwnerUsername: rec.OwnerUsername,
+			Period:        period,
+			Summary: metricsSummary{
+				TotalRequestsK: 486.2,
+				AvgLatencyMs:   38.4,
+				ErrorRatePct:   0.32,
+				BudgetUsedPct:  78.5,
+				TasksCompleted: 84,
+			},
+			MonthlyTrend: timeSeriesChart{
+				Title:  "Monthly Ticket & Tool Volume",
+				Unit:   "k requests",
+				Labels: allLabels,
+				Series: []chartSeries{
+					{Name: "REST Requests", Values: []float64{52.4, 58.1, 63.8, 69.2, 74.5, 81.0}},
+					{Name: "MCP Tool Calls", Values: []float64{24.0, 29.6, 35.2, 41.8, 48.9, 56.4}},
+					{Name: "Target Capacity", Values: []float64{90.0, 90.0, 95.0, 95.0, 100.0, 105.0}},
+				},
+			},
+			BudgetComparison: categoryComparisonChart{
+				Title:      "Quarterly Budget: Planned vs Actual",
+				Unit:       "USD (k)",
+				Categories: []string{"Compute", "Observability", "Security", "Storage", "Support"},
+				Series: []chartSeries{
+					{Name: "Planned", Values: []float64{42, 18, 20, 12, 28}},
+					{Name: "Actual", Values: []float64{39, 16, 21, 11, 24}},
+				},
+			},
+			TaskDistribution: distributionChart{
+				Title: "Task Status Breakdown",
+				Unit:  "tasks",
+				Total: 120,
+				Items: []distributionSlice{
+					{Label: "Completed", Value: 84, Percentage: 70.0},
+					{Label: "In Progress", Value: 18, Percentage: 15.0},
+					{Label: "In Review", Value: 12, Percentage: 10.0},
+					{Label: "Blocked", Value: 6, Percentage: 5.0},
+				},
+			},
+		}
+	} else {
+		m = projectMetrics{
+			ProjectID:     rec.ProjectID,
+			ProjectName:   rec.Name,
+			OwnerUsername: rec.OwnerUsername,
+			Period:        period,
+			Summary: metricsSummary{
+				TotalRequestsK: 942.8,
+				AvgLatencyMs:   24.6,
+				ErrorRatePct:   0.18,
+				BudgetUsedPct:  84.2,
+				TasksCompleted: 112,
+			},
+			MonthlyTrend: timeSeriesChart{
+				Title:  "Monthly Gateway Traffic",
+				Unit:   "k requests",
+				Labels: allLabels,
+				Series: []chartSeries{
+					{Name: "REST Requests", Values: []float64{118.5, 132.0, 146.4, 159.8, 178.2, 207.9}},
+					{Name: "MCP Tool Calls", Values: []float64{64.2, 79.5, 98.0, 119.4, 145.6, 176.8}},
+					{Name: "Target Capacity", Values: []float64{210.0, 210.0, 220.0, 230.0, 240.0, 250.0}},
+				},
+			},
+			BudgetComparison: categoryComparisonChart{
+				Title:      "Quarterly Budget: Planned vs Actual",
+				Unit:       "USD (k)",
+				Categories: []string{"Compute", "Observability", "Security", "Storage", "Support"},
+				Series: []chartSeries{
+					{Name: "Planned", Values: []float64{85, 32, 40, 24, 19}},
+					{Name: "Actual", Values: []float64{79, 35, 38, 21, 16}},
+				},
+			},
+			TaskDistribution: distributionChart{
+				Title: "Task Status Breakdown",
+				Unit:  "tasks",
+				Total: 160,
+				Items: []distributionSlice{
+					{Label: "Completed", Value: 112, Percentage: 70.0},
+					{Label: "In Progress", Value: 28, Percentage: 17.5},
+					{Label: "In Review", Value: 14, Percentage: 8.75},
+					{Label: "Blocked", Value: 6, Percentage: 3.75},
+				},
+			},
+		}
+	}
+	if period == "quarter" {
+		m.MonthlyTrend.Labels = m.MonthlyTrend.Labels[3:]
+		for i := range m.MonthlyTrend.Series {
+			m.MonthlyTrend.Series[i].Values = m.MonthlyTrend.Series[i].Values[3:]
+		}
+	}
+	return m
+}
+
 type principal struct{ tenant, id string }
 
 var sampleProjects = map[principal]project{
@@ -132,6 +284,56 @@ func buildServer(guard *gwauth.Guard) (http.Handler, *gwauth.MCPRegistry) {
 		projectID := gwauth.ResourceIDFromContext(ctx)
 		if rec, ok := projectForUser(user); ok && rec.ProjectID == projectID {
 			raw, err := json.Marshal(rec)
+			if err != nil {
+				return nil, err
+			}
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(raw)}}}, nil
+		}
+		if knownProjectIDs[projectID] {
+			return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "Access denied."}}}, nil
+		}
+		return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "Project not found."}}}, nil
+	})
+
+	reg.AddTool(srv, &mcp.Tool{
+		Name:        "get_project_metrics",
+		Title:       "Get Project Metrics",
+		Description: "Return chart-ready time-series trends (line/area), planned-vs-actual budget comparisons (bar), and task status breakdowns (pie/donut) for a project owned by the authenticated user.",
+		Annotations: readOnly("Get Project Metrics"),
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"projectID": map[string]any{"type": "string", "minLength": 1, "description": "Project identifier."},
+				"period": map[string]any{
+					"type":        "string",
+					"enum":        []string{"6m", "quarter"},
+					"description": "Time window for trend series: 6m (default, 6 months) or quarter (last 3 months).",
+				},
+			},
+			"required":             []string{"projectID"},
+			"additionalProperties": false,
+		},
+	}, "project.read", "projectID", func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		user, _ := gwauth.UserFromContext(ctx)
+		projectID := gwauth.ResourceIDFromContext(ctx)
+		var args struct {
+			ProjectID string `json:"projectID"`
+			Period    string `json:"period"`
+		}
+		if req != nil && req.Params != nil && len(req.Params.Arguments) > 0 {
+			if err := json.Unmarshal(req.Params.Arguments, &args); err != nil {
+				return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "Invalid arguments."}}}, nil
+			}
+		}
+		period := strings.TrimSpace(args.Period)
+		if period == "" {
+			period = "6m"
+		}
+		if period != "6m" && period != "quarter" {
+			return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "Unsupported period; expected 6m or quarter."}}}, nil
+		}
+		if rec, ok := projectForUser(user); ok && rec.ProjectID == projectID {
+			raw, err := json.Marshal(metricsForProject(rec, period))
 			if err != nil {
 				return nil, err
 			}

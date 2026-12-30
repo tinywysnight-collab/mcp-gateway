@@ -37,18 +37,18 @@ func TestVisibilityMatrix(t *testing.T) {
 		want        []string
 	}{
 		{"alex", "notes", []string{"get_note", "list_notes"}},
-		{"alex", "projects", []string{"get_project", "list_projects"}},
-		{"alex", "workspace", []string{"get_note", "get_project", "list_notes", "list_projects"}},
+		{"alex", "projects", []string{"get_project", "get_project_metrics", "list_projects"}},
+		{"alex", "workspace", []string{"get_note", "get_project", "get_project_metrics", "list_notes", "list_projects"}},
 		{"sam", "notes", []string{}},
-		{"sam", "projects", []string{"get_project", "list_projects"}},
-		{"sam", "workspace", []string{"get_project", "list_projects"}},
+		{"sam", "projects", []string{"get_project", "get_project_metrics", "list_projects"}},
+		{"sam", "workspace", []string{"get_project", "get_project_metrics", "list_projects"}},
 	} {
 		t.Run(tc.user+"-"+tc.group, func(t *testing.T) {
 			roles := accounts.Users[tc.user].Roles
 			if got := g.ListTools(tc.group, roles); !slices.Equal(got, tc.want) {
 				t.Fatalf("got %v want %v", got, tc.want)
 			}
-			for _, name := range []string{"get_note", "list_notes", "get_project", "list_projects"} {
+			for _, name := range []string{"get_note", "list_notes", "get_project", "get_project_metrics", "list_projects"} {
 				r, ok := g.Tool(tc.group, name, roles, &telemetry.Access{})
 				if ok != slices.Contains(tc.want, name) {
 					t.Fatalf("call differs from list: %s", name)
@@ -56,7 +56,7 @@ func TestVisibilityMatrix(t *testing.T) {
 				if ok && name == "get_note" && r.Service != "mcp-notes" {
 					t.Fatal("tool routed to wrong service")
 				}
-				if ok && name == "get_project" && r.Service != "mcp-projects" {
+				if ok && (name == "get_project" || name == "get_project_metrics") && r.Service != "mcp-projects" {
 					t.Fatal("tool routed to wrong service")
 				}
 			}

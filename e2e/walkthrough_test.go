@@ -92,13 +92,14 @@ func (s *stack) projectPages(t *testing.T, sam *mcp.ClientSession) {
 		definitions[tool.Name] = tool
 	}
 	params := &mcp.ListToolsParams{}
-	for i, name := range []string{"get_project", "list_projects"} {
+	wantPages := []string{"get_project", "get_project_metrics", "list_projects"}
+	for i, name := range wantPages {
 		page, err := sam.ListTools(t.Context(), params)
 		testkit.Check(t, err)
 		if len(page.Tools) != 1 || page.Tools[0].Name != name || !reflect.DeepEqual(page.Tools[0], definitions[name]) {
 			t.Fatalf("page %d must contain only the complete %s definition", i+1, name)
 		}
-		if (page.NextCursor != "") != (i == 0) {
+		if (page.NextCursor != "") != (i < len(wantPages)-1) {
 			t.Fatalf("unexpected cursor on page %d", i+1)
 		}
 		params.Cursor = page.NextCursor
@@ -150,7 +151,7 @@ func (s *stack) walkthrough(t *testing.T) {
 	workspace := s.group(t, s.alex, "workspace", "2025-11-25")
 	samNotes := s.group(t, s.sam, "notes", "2025-11-25")
 	samWorkspace := s.group(t, s.sam, "workspace", "2026-07-28")
-	waitFor(t, "initial catalogs", func() bool { return len(testkit.Tools(t, workspace)) == 4 })
+	waitFor(t, "initial catalogs", func() bool { return len(testkit.Tools(t, workspace)) == 5 })
 
 	if s.mode == "entra" {
 		s.checkEntraIdentityIsolation(t)
@@ -167,11 +168,11 @@ func (s *stack) walkthrough(t *testing.T) {
 	s.projectPages(t, samWorkspace)
 	for range 2 {
 		expectTools(t, notes, "get_note", "list_notes")
-		expectTools(t, s.group(t, s.alex, "projects", ""), "get_project", "list_projects")
-		expectTools(t, workspace, "get_note", "get_project", "list_notes", "list_projects")
+		expectTools(t, s.group(t, s.alex, "projects", ""), "get_project", "get_project_metrics", "list_projects")
+		expectTools(t, workspace, "get_note", "get_project", "get_project_metrics", "list_notes", "list_projects")
 		expectTools(t, samNotes)
-		expectTools(t, s.group(t, s.sam, "projects", ""), "get_project", "list_projects")
-		expectTools(t, samWorkspace, "get_project", "list_projects")
+		expectTools(t, s.group(t, s.sam, "projects", ""), "get_project", "get_project_metrics", "list_projects")
+		expectTools(t, samWorkspace, "get_project", "get_project_metrics", "list_projects")
 	}
 
 	before := s.apps["mcp-notes"].businessCount(t)
@@ -196,6 +197,11 @@ func (s *stack) walkthrough(t *testing.T) {
 		t.Fatalf("unexpected get_project body: %s", projBody)
 	}
 	call(t, samWorkspace, "get_project", "projectID", "PRJ-01", "failure")
+	metricsBody := call(t, samWorkspace, "get_project_metrics", "projectID", "PRJ-02", "success")
+	if !strings.Contains(string(metricsBody), `"projectID":"PRJ-02"`) || !strings.Contains(string(metricsBody), `"monthlyTrend"`) || !strings.Contains(string(metricsBody), `"budgetComparison"`) || !strings.Contains(string(metricsBody), `"taskDistribution"`) {
+		t.Fatalf("unexpected get_project_metrics body: %s", metricsBody)
+	}
+	call(t, samWorkspace, "get_project_metrics", "projectID", "PRJ-01", "failure")
 
 	// Generic resourceParam safety checks reject path separators before contacting upstreams.
 	notesBefore, projectsBefore := s.apps["mcp-notes"].businessCount(t), s.apps["mcp-projects"].businessCount(t)
@@ -305,7 +311,7 @@ func (s *stack) checkHiddenCalls(t *testing.T) {
 func (p *process) businessCount(t *testing.T) int {
 	b := p.logs(t)
 	total := 0
-	for _, op := range []string{"get_note", "list_notes", "get_project", "list_projects", "GET /profile", "GET /reports", "GET /workspaces/{workspaceID}/reports/{reportID}"} {
+	for _, op := range []string{"get_note", "list_notes", "get_project", "get_project_metrics", "list_projects", "GET /profile", "GET /reports", "GET /workspaces/{workspaceID}/reports/{reportID}"} {
 		total += strings.Count(b, `"operation":"`+op+`"`)
 	}
 	return total
